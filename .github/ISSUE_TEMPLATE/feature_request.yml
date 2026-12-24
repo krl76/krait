@@ -1,0 +1,33 @@
+name: Feature Request
+description: Suggest a new detection capability, OS optimization tool, or UX improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Core Scanner / YARA-X
+        - Anti-Miner / Idle-Trap / Process Telemetry
+        - Remediation & Persistence Audit
+        - OS Hygiene & Optimization
+        - Desktop UI (Tauri / React)
+        - Localization (en / ru / es / zh-CN)
+        - Platform Support (Windows / macOS / Linux)
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: What real-world security or OS performance problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision this feature working.
+    validations:
+      required: true

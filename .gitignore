@@ -1,0 +1,41 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Frontend / Tauri
+node_modules/
+dist/
+dist-ssr/
+*.local
+app/src-tauri/target/
+app/src-tauri/gen/
+
+# Local databases, rules cache & quarantine (never commit runtime state)
+*.db
+*.db-shm
+*.db-wal
+*.redb
+*.mdb
+*.yarc
+.krait/
+quarantine/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Editors & IDEs
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini

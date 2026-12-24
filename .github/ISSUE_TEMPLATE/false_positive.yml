@@ -1,0 +1,40 @@
+name: False Positive Report
+description: Report a legitimate file or process incorrectly flagged by Krait.
+title: "[False Positive]: "
+labels: ["false-positive", "rules"]
+body:
+  - type: markdown
+    attributes:
+      value: "**Important:** Never attach executable binaries or suspected malware to public issues. Provide metadata and SHA-256 only."
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: sha256
+    attributes:
+      label: File SHA-256 Hash
+      placeholder: "64-character hex SHA-256"
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Krait Verdict & Evidence Breakdown
+      description: Paste the threat score and triggered rules/heuristics reported by Krait.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: source
+    attributes:
+      label: Official Software Source / Vendor
+      description: Link to the official project, vendor, or package repository.
+    validations:
+      required: true
