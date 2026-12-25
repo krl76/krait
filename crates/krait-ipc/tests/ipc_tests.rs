@@ -10,10 +10,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
 use krait_common::error::{KraitError, KraitResult};
-use krait_common::guard::{DaemonMode, DaemonStatus, SmartProfile};
+use krait_common::guard::{DaemonMode, DaemonStatus, SmartProfile, TamperSeverity};
+use krait_common::i18n::LocalizedText;
 use krait_common::models::SmartHealth;
+use krait_common::privacy::{
+    ConnectionProtocol, ConnectionState, NetworkAuditFinding, NetworkAuditKind, NetworkConnection,
+    NetworkRiskKind,
+};
 use krait_ipc::client::{DaemonElevationLauncher, IpcClient};
-use krait_ipc::protocol::{IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, read_frame, write_frame};
+use krait_ipc::protocol::{
+    IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, decode_response, encode_response, read_frame,
+    write_frame,
+};
 use krait_ipc::server::{IpcHandler, IpcServer};
 use krait_ipc::transport::default_ipc_endpoint;
 use krait_platform::traits::ElevationLauncher;
@@ -98,6 +106,12 @@ impl IpcHandler for MockHandler {
                 findings: Vec::new(),
             },
             IpcRequest::AuditTampering => IpcResponse::TamperFindings {
+                findings: Vec::new(),
+            },
+            IpcRequest::ListConnections => IpcResponse::Connections {
+                connections: Vec::new(),
+            },
+            IpcRequest::AuditNetwork => IpcResponse::NetworkAudit {
                 findings: Vec::new(),
             },
             IpcRequest::RunElevated { request } => {
@@ -235,6 +249,8 @@ fn test_ipc_request_strict_serde_rejects_unknown_fields_on_unit_and_struct_varia
         r#"{"method":"Ping","extra":1}"#,
         r#"{"method":"GetStatus","extra":true}"#,
         r#"{"method":"AuditTampering","unknown":"val"}"#,
+        r#"{"method":"ListConnections","extra":1}"#,
+        r#"{"method":"AuditNetwork","extra":true}"#,
         r#"{"method":"Shutdown","force":true}"#,
         r#"{"method":"SetProfile","profile":"AfkGuard","extra":1}"#,
         r#"{"method":"GetTimeline","window_secs":3600,"extra":1}"#,
@@ -242,6 +258,8 @@ fn test_ipc_request_strict_serde_rejects_unknown_fields_on_unit_and_struct_varia
         r#"{"method":"RunElevated","request":{"type":"QuerySmart"},"extra":1}"#,
         r#"{"method":"RunElevated","request":{"type":"QuerySmart","extra":1}}"#,
         r#"{"method":"Ping","method":"Ping"}"#,
+        r#"{"method":"ListConnections","method":"ListConnections"}"#,
+        r#"{"method":"AuditNetwork","method":"AuditNetwork"}"#,
         r#"{"method":"SetProfile","profile":"Standard","profile":"AfkGuard"}"#,
         r#"{"method":"RunElevated","request":{"type":"QuerySmart","type":"QuerySmart"}}"#,
         r#"{"method":"UnknownMethod"}"#,
@@ -266,6 +284,8 @@ fn test_ipc_request_strict_serde_rejects_unknown_fields_on_unit_and_struct_varia
         IpcRequest::GetTimeline { window_secs: 86400 },
         IpcRequest::ListIdleTrapFindings { limit: 25 },
         IpcRequest::AuditTampering,
+        IpcRequest::ListConnections,
+        IpcRequest::AuditNetwork,
         IpcRequest::RunElevated {
             request: ElevatedRequest::QuerySmart,
         },
@@ -277,6 +297,46 @@ fn test_ipc_request_strict_serde_rejects_unknown_fields_on_unit_and_struct_varia
         let decoded: IpcRequest =
             serde_json::from_str(&encoded).expect("valid IpcRequest must deserialize");
         assert_eq!(decoded, req);
+    }
+
+    // Valid roundtrips for Wave 3B network responses.
+    let net_responses = [
+        IpcResponse::Connections {
+            connections: vec![NetworkConnection {
+                pid: 1337,
+                process_name: "miner.exe".to_string(),
+                exe_path: Some(PathBuf::from("C:\\Temp\\miner.exe")),
+                protocol: ConnectionProtocol::Tcp,
+                local_addr: "192.168.1.10".to_string(),
+                local_port: 55100,
+                remote_addr: Some("198.51.100.42".to_string()),
+                remote_port: Some(3333),
+                state: ConnectionState::Established,
+                risk: Some(NetworkRiskKind::MiningPoolPort),
+                risk_summary: Some(
+                    LocalizedText::new("netwatch.summary_mining_pool_port")
+                        .with_param("process", "miner.exe")
+                        .with_param("remote", "198.51.100.42")
+                        .with_param("port", "3333"),
+                ),
+            }],
+        },
+        IpcResponse::NetworkAudit {
+            findings: vec![NetworkAuditFinding {
+                id: "net_audit:proxy:0".to_string(),
+                kind: NetworkAuditKind::SystemProxy,
+                severity: TamperSeverity::Warning,
+                target: "http://proxy.example.invalid:8080".to_string(),
+                summary: LocalizedText::new("net_audit.summary_system_proxy")
+                    .with_param("proxy", "http://proxy.example.invalid:8080"),
+                technical_detail: "manual proxy".to_string(),
+            }],
+        },
+    ];
+    for resp in net_responses {
+        let wire = encode_response(&resp).expect("encode network IpcResponse");
+        let decoded = decode_response(&wire).expect("decode network IpcResponse");
+        assert_eq!(decoded, resp);
     }
 }
 

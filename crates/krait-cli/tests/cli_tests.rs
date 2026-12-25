@@ -1278,3 +1278,460 @@ fn test_chameleon_ram_elevation_selects_ipc_when_live_and_returns_none_when_offl
     let _ = krait_ipc::client::IpcClient::new(live_ep).call(&IpcRequest::Shutdown);
     handle.join().expect("join mock daemon");
 }
+
+#[test]
+fn test_cli_netwatch_audit_network_privacy_and_leftovers_json() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use krait_common::guard::TamperSeverity;
+    use krait_common::i18n::LocalizedText;
+    use krait_common::privacy::{
+        ConnectionProtocol, ConnectionState, NetworkAuditFinding, NetworkAuditKind,
+        NetworkConnection, NetworkRiskKind,
+    };
+    use krait_ipc::protocol::{IpcRequest, IpcResponse};
+    use krait_ipc::server::{IpcHandler, IpcServer};
+    use krait_ipc::transport::default_ipc_endpoint;
+
+    struct MockNetHandler;
+
+    impl IpcHandler for MockNetHandler {
+        fn handle(&self, req: IpcRequest) -> IpcResponse {
+            match req {
+                IpcRequest::ListConnections => IpcResponse::Connections {
+                    connections: vec![NetworkConnection {
+                        pid: 4321,
+                        process_name: "mock-miner".to_string(),
+                        exe_path: None,
+                        protocol: ConnectionProtocol::Tcp,
+                        local_addr: "192.168.1.20".to_string(),
+                        local_port: 50001,
+                        remote_addr: Some("198.51.100.77".to_string()),
+                        remote_port: Some(3333),
+                        state: ConnectionState::Established,
+                        risk: Some(NetworkRiskKind::MiningPoolPort),
+                        risk_summary: Some(
+                            LocalizedText::new("netwatch.summary_mining_pool_port")
+                                .with_param("process", "mock-miner")
+                                .with_param("remote", "198.51.100.77")
+                                .with_param("port", "3333"),
+                        ),
+                    }],
+                },
+                IpcRequest::AuditNetwork => IpcResponse::NetworkAudit {
+                    findings: vec![NetworkAuditFinding {
+                        id: "net_audit:mock:proxy".to_string(),
+                        kind: NetworkAuditKind::SystemProxy,
+                        severity: TamperSeverity::Warning,
+                        target: "http://127.0.0.1:8888".to_string(),
+                        summary: LocalizedText::new("net_audit.summary_system_proxy")
+                            .with_param("proxy", "http://127.0.0.1:8888"),
+                        technical_detail: "mock proxy".to_string(),
+                    }],
+                },
+                IpcRequest::Shutdown => IpcResponse::Ack,
+                _ => IpcResponse::Ack,
+            }
+        }
+    }
+
+    let data_dir = test_tempdir();
+    let leftovers_root = test_tempdir();
+    let orphan_dir = leftovers_root.path().join("SyntheticOrphanApp999");
+    let orphan_file = orphan_dir.join("cache.bin");
+    let protected_dir = leftovers_root.path().join("Microsoft");
+    let protected_file = protected_dir.join("keep.bin");
+    fs::create_dir_all(&orphan_dir).expect("create synthetic orphan dir");
+    fs::create_dir_all(&protected_dir).expect("create protected vendor dir");
+    fs::write(&orphan_file, vec![0x5Au8; 4096]).expect("write orphan payload");
+    fs::write(&protected_file, vec![0xA5u8; 2048]).expect("write protected payload");
+
+    let bin = env!("CARGO_BIN_EXE_krait");
+
+    // 1. `krait netwatch --json` (local fallback when daemon is offline)
+    let netwatch_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["netwatch", "--json"])
+        .output()
+        .expect("run krait netwatch --json");
+    assert!(
+        netwatch_out.status.success(),
+        "netwatch stderr: {}",
+        String::from_utf8_lossy(&netwatch_out.stderr)
+    );
+    let netwatch_json: Value =
+        serde_json::from_slice(&netwatch_out.stdout).expect("valid netwatch JSON");
+    assert_eq!(
+        netwatch_json.get("source").and_then(Value::as_str),
+        Some("local")
+    );
+    assert!(
+        netwatch_json
+            .get("connections")
+            .and_then(Value::as_array)
+            .is_some()
+    );
+
+    // 2. `krait audit --network --json` (local fallback when daemon is offline)
+    let net_audit_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["audit", "--network", "--json"])
+        .output()
+        .expect("run krait audit --network --json");
+    assert!(
+        net_audit_out.status.success(),
+        "audit --network stderr: {}",
+        String::from_utf8_lossy(&net_audit_out.stderr)
+    );
+    let net_audit_json: Value =
+        serde_json::from_slice(&net_audit_out.stdout).expect("valid audit --network JSON");
+    assert_eq!(
+        net_audit_json.get("source").and_then(Value::as_str),
+        Some("local")
+    );
+    assert!(
+        net_audit_json
+            .get("findings")
+            .and_then(Value::as_array)
+            .is_some()
+    );
+
+    // 3. `krait audit --system --network --json` runs BOTH system and network audits
+    let both_audit_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["audit", "--system", "--network", "--json"])
+        .output()
+        .expect("run krait audit --system --network --json");
+    assert!(
+        both_audit_out.status.success(),
+        "audit --system --network stderr: {}",
+        String::from_utf8_lossy(&both_audit_out.stderr)
+    );
+    let both_audit_json: Value =
+        serde_json::from_slice(&both_audit_out.stdout).expect("valid combined audit JSON");
+    assert!(
+        both_audit_json
+            .get("findings")
+            .and_then(Value::as_array)
+            .is_some()
+    );
+    assert!(
+        both_audit_json
+            .get("network_findings")
+            .and_then(Value::as_array)
+            .is_some()
+    );
+
+    // 4. Live IPC routing for `krait netwatch --endpoint` and `krait audit --network --endpoint`
+    let ipc_dir = test_tempdir();
+    let ipc_ep = default_ipc_endpoint(ipc_dir.path());
+    let server = IpcServer::bind(&ipc_ep).expect("bind mock net IPC server");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = Arc::clone(&shutdown);
+    let server_handle = thread::spawn(move || {
+        server
+            .serve_until_shutdown(Arc::new(MockNetHandler), shutdown_clone)
+            .expect("serve mock net IPC")
+    });
+
+    let ipc_nw_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["netwatch", "--endpoint", &ipc_ep, "--json"])
+        .output()
+        .expect("run krait netwatch via IPC");
+    assert!(
+        ipc_nw_out.status.success(),
+        "netwatch IPC stderr: {}",
+        String::from_utf8_lossy(&ipc_nw_out.stderr)
+    );
+    let ipc_nw_json: Value =
+        serde_json::from_slice(&ipc_nw_out.stdout).expect("valid IPC netwatch JSON");
+    assert_eq!(
+        ipc_nw_json.get("source").and_then(Value::as_str),
+        Some("daemon")
+    );
+    assert_eq!(
+        ipc_nw_json
+            .get("connections")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(|c| c.get("process_name"))
+            .and_then(Value::as_str),
+        Some("mock-miner")
+    );
+
+    let ipc_audit_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["audit", "--network", "--endpoint", &ipc_ep, "--json"])
+        .output()
+        .expect("run krait audit --network via IPC");
+    assert!(
+        ipc_audit_out.status.success(),
+        "audit --network IPC stderr: {}",
+        String::from_utf8_lossy(&ipc_audit_out.stderr)
+    );
+    let ipc_audit_json: Value =
+        serde_json::from_slice(&ipc_audit_out.stdout).expect("valid IPC audit --network JSON");
+    assert_eq!(
+        ipc_audit_json.get("source").and_then(Value::as_str),
+        Some("daemon")
+    );
+    assert_eq!(
+        ipc_audit_json
+            .get("findings")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first())
+            .and_then(|f| f.get("kind"))
+            .and_then(Value::as_str),
+        Some("SystemProxy")
+    );
+
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = krait_ipc::client::IpcClient::new(ipc_ep).call(&IpcRequest::Shutdown);
+    server_handle.join().expect("join mock net IPC server");
+
+    // 5. `krait privacy --json`
+    let privacy_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["privacy", "--json"])
+        .output()
+        .expect("run krait privacy --json");
+    assert!(
+        privacy_out.status.success(),
+        "privacy stderr: {}",
+        String::from_utf8_lossy(&privacy_out.stderr)
+    );
+    let privacy_json: Value =
+        serde_json::from_slice(&privacy_out.stdout).expect("valid privacy JSON");
+    assert!(
+        privacy_json
+            .get("media_usage")
+            .and_then(Value::as_array)
+            .is_some()
+    );
+    assert_eq!(
+        privacy_json
+            .get("settings")
+            .and_then(|s| s.get("clipper_guard_enabled"))
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        privacy_json
+            .get("settings")
+            .and_then(|s| s.get("sensitive_folder_watch_enabled"))
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+
+    // 6. `krait leftovers --root <synthetic-dir> --json` (strictly preview-only!)
+    let leftovers_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["leftovers", "--root"])
+        .arg(leftovers_root.path())
+        .arg("--json")
+        .output()
+        .expect("run krait leftovers --root --json");
+    assert!(
+        leftovers_out.status.success(),
+        "leftovers stderr: {}",
+        String::from_utf8_lossy(&leftovers_out.stderr)
+    );
+    let leftovers_json: Value =
+        serde_json::from_slice(&leftovers_out.stdout).expect("valid leftovers JSON");
+    let orphaned = leftovers_json
+        .get("orphaned_items")
+        .and_then(Value::as_array)
+        .expect("orphaned_items array");
+    assert!(
+        orphaned.iter().any(|item| {
+            item.get("app_name").and_then(Value::as_str) == Some("SyntheticOrphanApp999")
+                && item.get("size_bytes").and_then(Value::as_u64) == Some(4096)
+        }),
+        "expected SyntheticOrphanApp999 in orphaned_items: {leftovers_json}"
+    );
+    assert!(
+        !orphaned
+            .iter()
+            .any(|item| item.get("app_name").and_then(Value::as_str) == Some("Microsoft")),
+        "protected vendor directory Microsoft must never be reported as leftover"
+    );
+    // Zero files may ever be deleted by `krait leftovers`!
+    assert!(
+        orphan_file.is_file(),
+        "krait leftovers must be strictly read-only preview (orphan file must remain)"
+    );
+    assert!(
+        protected_file.is_file(),
+        "krait leftovers must never touch protected files"
+    );
+
+    // 6b. `krait leftovers --app <unknown>` fails cleanly without deleting anything
+    let bad_app_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["leftovers", "--root"])
+        .arg(leftovers_root.path())
+        .args([
+            "--app",
+            "__definitely_nonexistent_krait_app_xyz__",
+            "--json",
+        ])
+        .output()
+        .expect("run krait leftovers --app nonexistent");
+    assert!(
+        !bad_app_out.status.success(),
+        "unknown --app name must fail cleanly"
+    );
+
+    // 6c. If host reports at least one installed app, `--app <display_name> --json` emits valid AppFootprintReport
+    if let Some(first_app_name) = leftovers_json
+        .get("installed_apps")
+        .and_then(Value::as_array)
+        .and_then(|apps| apps.first())
+        .and_then(|app| app.get("display_name"))
+        .and_then(Value::as_str)
+    {
+        let footprint_out = Command::new(bin)
+            .env("KRAIT_DATA_DIR", data_dir.path())
+            .args(["leftovers", "--root"])
+            .arg(leftovers_root.path())
+            .args(["--app", first_app_name, "--json"])
+            .output()
+            .expect("run krait leftovers --app <installed> --json");
+        assert!(
+            footprint_out.status.success(),
+            "leftovers --app stderr: {}",
+            String::from_utf8_lossy(&footprint_out.stderr)
+        );
+        let footprint_json: Value =
+            serde_json::from_slice(&footprint_out.stdout).expect("valid footprint JSON");
+        assert!(
+            footprint_json
+                .get("data_items")
+                .and_then(Value::as_array)
+                .is_some()
+        );
+        assert!(
+            footprint_json
+                .get("startup_entries")
+                .and_then(Value::as_array)
+                .is_some()
+        );
+    }
+
+    // 6d. Verify `krait leftovers` respects `LocalStore` exclusions and `krait privacy` reads persisted settings
+    {
+        let store = krait_common::store::LocalStore::open(&data_dir.path().join("krait.db"))
+            .expect("open test LocalStore");
+        store
+            .add_exclusion(&orphan_dir)
+            .expect("add orphan dir exclusion");
+        store
+            .save_privacy_settings(&krait_common::privacy::PrivacySettings {
+                clipper_guard_enabled: true,
+                sensitive_folder_watch_enabled: false,
+                watched_folders: Vec::new(),
+            })
+            .expect("save privacy settings");
+    }
+
+    let excluded_leftovers_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["leftovers", "--root"])
+        .arg(leftovers_root.path())
+        .arg("--json")
+        .output()
+        .expect("run krait leftovers with exclusion");
+    assert!(excluded_leftovers_out.status.success());
+    let excluded_json: Value =
+        serde_json::from_slice(&excluded_leftovers_out.stdout).expect("valid excluded JSON");
+    assert!(
+        !excluded_json
+            .get("orphaned_items")
+            .and_then(Value::as_array)
+            .expect("orphaned_items")
+            .iter()
+            .any(|item| {
+                item.get("app_name").and_then(Value::as_str) == Some("SyntheticOrphanApp999")
+            }),
+        "excluded directory must be skipped by krait leftovers"
+    );
+
+    let persisted_privacy_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["privacy", "--json"])
+        .output()
+        .expect("run krait privacy after saving settings");
+    assert!(persisted_privacy_out.status.success());
+    let persisted_privacy_json: Value = serde_json::from_slice(&persisted_privacy_out.stdout)
+        .expect("valid persisted privacy JSON");
+    assert_eq!(
+        persisted_privacy_json
+            .get("settings")
+            .and_then(|s| s.get("clipper_guard_enabled"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // 7. Localized human-readable output across all 4 locales (no raw keys leaked)
+    for lang in ["en", "ru", "es", "zh-CN"] {
+        let nw_h = Command::new(bin)
+            .env("KRAIT_DATA_DIR", data_dir.path())
+            .args(["--lang", lang, "netwatch"])
+            .output()
+            .expect("run localized netwatch");
+        assert!(nw_h.status.success());
+        let nw_txt = String::from_utf8_lossy(&nw_h.stdout);
+        assert!(
+            !nw_txt.contains("netwatch.title") && !nw_txt.contains("netwatch.offline_note"),
+            "raw key leaked in netwatch for lang={lang}: {nw_txt}"
+        );
+
+        let na_h = Command::new(bin)
+            .env("KRAIT_DATA_DIR", data_dir.path())
+            .args(["--lang", lang, "audit", "--network"])
+            .output()
+            .expect("run localized audit --network");
+        assert!(na_h.status.success());
+        let na_txt = String::from_utf8_lossy(&na_h.stdout);
+        assert!(
+            !na_txt.contains("net_audit.title") && !na_txt.contains("net_audit.empty"),
+            "raw key leaked in audit --network for lang={lang}: {na_txt}"
+        );
+
+        let pr_h = Command::new(bin)
+            .env("KRAIT_DATA_DIR", data_dir.path())
+            .args(["--lang", lang, "privacy"])
+            .output()
+            .expect("run localized privacy");
+        assert!(pr_h.status.success());
+        let pr_txt = String::from_utf8_lossy(&pr_h.stdout);
+        assert!(
+            !pr_txt.contains("privacy.title")
+                && !pr_txt.contains("privacy.media_title")
+                && !pr_txt.contains("clipper.title"),
+            "raw key leaked in privacy for lang={lang}: {pr_txt}"
+        );
+
+        let lo_h = Command::new(bin)
+            .env("KRAIT_DATA_DIR", data_dir.path())
+            .args(["--lang", lang, "leftovers", "--root"])
+            .arg(leftovers_root.path())
+            .output()
+            .expect("run localized leftovers");
+        assert!(lo_h.status.success());
+        let lo_txt = String::from_utf8_lossy(&lo_h.stdout);
+        assert!(
+            !lo_txt.contains("leftovers.title")
+                && !lo_txt.contains("leftovers.orphaned_title")
+                && !lo_txt.contains("leftovers.orphaned_summary"),
+            "raw key leaked in leftovers for lang={lang}: {lo_txt}"
+        );
+    }
+    assert!(
+        orphan_file.is_file(),
+        "localized leftovers preview runs must never delete files"
+    );
+}

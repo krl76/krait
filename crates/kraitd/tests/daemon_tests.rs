@@ -519,3 +519,167 @@ fn test_kraitd_focus_game_profile_short_circuits_idle_trap_polling() {
         idle_calls.load(std::sync::atomic::Ordering::Acquire)
     );
 }
+
+#[test]
+fn test_kraitd_list_connections_and_audit_network_over_live_ipc() {
+    use std::path::PathBuf;
+
+    use krait_common::privacy::{
+        ConnectionProtocol, ConnectionState, NetworkAuditFinding, NetworkAuditKind,
+        NetworkConnection, NetworkRiskKind,
+    };
+
+    let dir = test_tempdir();
+    let data_dir = dir.path().to_path_buf();
+    let endpoint = default_ipc_endpoint(&data_dir);
+
+    let mock = MockPlatform::new();
+    mock.configure(|state| {
+        state.processes = vec![ProcessInfo {
+            pid: 7777,
+            parent_pid: Some(1),
+            name: "stealth-worker.exe".to_string(),
+            exe_path: Some(PathBuf::from("C:\\Temp\\stealth-worker.exe")),
+            cpu_percent: 45.0,
+            memory_bytes: 64 * 1024 * 1024,
+            disk_write_bytes_per_sec: 0,
+            disk_written_total_bytes: 0,
+            is_frozen: false,
+            is_throttled: false,
+            is_protected: false,
+            hogs: Vec::new(),
+        }];
+        state.network_connections = vec![
+            NetworkConnection {
+                pid: 7777,
+                process_name: String::new(),
+                exe_path: None,
+                protocol: ConnectionProtocol::Tcp,
+                local_addr: "192.168.1.50".to_string(),
+                local_port: 51000,
+                remote_addr: Some("198.51.100.10".to_string()),
+                remote_port: Some(3333),
+                state: ConnectionState::Established,
+                risk: None,
+                risk_summary: None,
+            },
+            NetworkConnection {
+                pid: 8888,
+                process_name: "open-daemon".to_string(),
+                exe_path: None,
+                protocol: ConnectionProtocol::Tcp,
+                local_addr: "0.0.0.0".to_string(),
+                local_port: 9090,
+                remote_addr: None,
+                remote_port: None,
+                state: ConnectionState::Listen,
+                risk: None,
+                risk_summary: None,
+            },
+            NetworkConnection {
+                pid: 8889,
+                process_name: "local-dev".to_string(),
+                exe_path: None,
+                protocol: ConnectionProtocol::Tcp,
+                local_addr: "127.0.0.1".to_string(),
+                local_port: 8080,
+                remote_addr: None,
+                remote_port: None,
+                state: ConnectionState::Listen,
+                risk: None,
+                risk_summary: None,
+            },
+        ];
+        state.network_audit_findings = vec![NetworkAuditFinding {
+            id: "net_audit:system_proxy:http".to_string(),
+            kind: NetworkAuditKind::SystemProxy,
+            severity: TamperSeverity::Warning,
+            target: "http://proxy.example.invalid:8080".to_string(),
+            summary: LocalizedText::new("net_audit.summary_system_proxy")
+                .with_param("proxy", "http://proxy.example.invalid:8080"),
+            technical_detail: "manual proxy configured".to_string(),
+        }];
+    });
+
+    let daemon = KraitDaemon::new(
+        mock.into_bundle(),
+        data_dir,
+        endpoint.clone(),
+        DaemonMode::Session,
+    )
+    .expect("construct KraitDaemon");
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || daemon.run(shutdown_clone));
+
+    let client = IpcClient::new(endpoint).with_timeout(Duration::from_secs(5));
+    let _ = wait_for_daemon_ping(&client);
+
+    // 1. ListConnections must enrich PID 7777 and classify Stratum port + 0.0.0.0 listener.
+    match client
+        .call(&IpcRequest::ListConnections)
+        .expect("ListConnections call must succeed")
+    {
+        IpcResponse::Connections { connections } => {
+            assert_eq!(connections.len(), 3);
+            let miner = connections
+                .iter()
+                .find(|c| c.pid == 7777)
+                .expect("enriched miner connection");
+            assert_eq!(miner.process_name, "stealth-worker.exe");
+            assert_eq!(
+                miner.exe_path,
+                Some(PathBuf::from("C:\\Temp\\stealth-worker.exe"))
+            );
+            assert_eq!(miner.risk, Some(NetworkRiskKind::MiningPoolPort));
+
+            let exposed = connections
+                .iter()
+                .find(|c| c.pid == 8888)
+                .expect("exposed listener connection");
+            assert_eq!(exposed.risk, Some(NetworkRiskKind::ExposedListener));
+
+            let loopback = connections
+                .iter()
+                .find(|c| c.pid == 8889)
+                .expect("loopback listener connection");
+            assert_eq!(loopback.risk, None);
+        }
+        other => panic!("expected IpcResponse::Connections, got {other:?}"),
+    }
+
+    // 2. AuditNetwork must combine OS config findings with 0.0.0.0 exposed listening ports.
+    match client
+        .call(&IpcRequest::AuditNetwork)
+        .expect("AuditNetwork call must succeed")
+    {
+        IpcResponse::NetworkAudit { findings } => {
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.kind == NetworkAuditKind::SystemProxy),
+                "expected SystemProxy finding, got {findings:?}"
+            );
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.kind == NetworkAuditKind::ExposedListeningPort
+                        && f.target.contains("9090")),
+                "expected ExposedListeningPort finding for port 9090, got {findings:?}"
+            );
+            assert!(
+                !findings.iter().any(|f| f.target.contains("8080")
+                    && f.kind == NetworkAuditKind::ExposedListeningPort),
+                "loopback 127.0.0.1:8080 must never produce ExposedListeningPort"
+            );
+        }
+        other => panic!("expected IpcResponse::NetworkAudit, got {other:?}"),
+    }
+
+    let _ = client.call(&IpcRequest::Shutdown).expect("Shutdown");
+    handle
+        .join()
+        .expect("daemon thread panicked")
+        .expect("daemon exited cleanly");
+}

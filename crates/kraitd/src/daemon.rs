@@ -22,6 +22,7 @@ use krait_ipc::transport::read_authorized_peer_file;
 use krait_platform::PlatformBundle;
 use krait_remediation::tamper::TamperAuditor;
 use krait_telemetry::idle_trap::{IdleObservation, IdleTrapCorrelator};
+use krait_telemetry::netwatch::{inspect_network_connections, run_network_audit};
 use krait_telemetry::timeline::{capture_timeline_sample, detect_timeline_spikes};
 
 const STORE_FILE_NAME: &str = "krait.db";
@@ -456,6 +457,27 @@ impl DaemonIpcHandler {
             Err(err) => ipc_error_from_krait(err),
         }
     }
+
+    fn handle_list_connections(&self) -> IpcResponse {
+        let processes = self.platform.processes.list_processes().unwrap_or_default();
+        match inspect_network_connections(self.platform.network.as_ref(), &processes) {
+            Ok(connections) => IpcResponse::Connections { connections },
+            Err(err) => ipc_error_from_krait(err),
+        }
+    }
+
+    fn handle_audit_network(&self) -> IpcResponse {
+        let processes = self.platform.processes.list_processes().unwrap_or_default();
+        let connections =
+            match inspect_network_connections(self.platform.network.as_ref(), &processes) {
+                Ok(connections) => connections,
+                Err(err) => return ipc_error_from_krait(err),
+            };
+        match run_network_audit(self.platform.network.as_ref(), &connections) {
+            Ok(findings) => IpcResponse::NetworkAudit { findings },
+            Err(err) => ipc_error_from_krait(err),
+        }
+    }
 }
 
 impl IpcHandler for DaemonIpcHandler {
@@ -473,6 +495,8 @@ impl IpcHandler for DaemonIpcHandler {
                 self.handle_list_idle_trap_findings(limit)
             }
             IpcRequest::AuditTampering => self.handle_audit_tampering(),
+            IpcRequest::ListConnections => self.handle_list_connections(),
+            IpcRequest::AuditNetwork => self.handle_audit_network(),
             IpcRequest::RunElevated { request } => {
                 // Delegate directly to krait-elevate's strict validator and dispatcher so
                 // elevation safety rules are never duplicated.

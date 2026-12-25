@@ -9,6 +9,7 @@ use krait_common::error::{KraitError, KraitResult};
 use krait_common::guard::{
     DaemonStatus, IdleTrapFinding, SmartProfile, TamperFinding, TimelineSample, TimelineSpike,
 };
+use krait_common::privacy::{NetworkAuditFinding, NetworkConnection};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -33,6 +34,8 @@ pub enum IpcRequest {
     GetTimeline { window_secs: u64 },
     ListIdleTrapFindings { limit: usize },
     AuditTampering,
+    ListConnections,
+    AuditNetwork,
     RunElevated { request: ElevatedRequest },
     Shutdown,
 }
@@ -202,6 +205,18 @@ impl<'de> Deserialize<'de> for IpcRequest {
                         }
                         Ok(IpcRequest::AuditTampering)
                     }
+                    "ListConnections" => {
+                        if let Some(extra) = fields.keys().next() {
+                            return Err(de::Error::unknown_field(extra, &["method"]));
+                        }
+                        Ok(IpcRequest::ListConnections)
+                    }
+                    "AuditNetwork" => {
+                        if let Some(extra) = fields.keys().next() {
+                            return Err(de::Error::unknown_field(extra, &["method"]));
+                        }
+                        Ok(IpcRequest::AuditNetwork)
+                    }
                     "Shutdown" => {
                         if let Some(extra) = fields.keys().next() {
                             return Err(de::Error::unknown_field(extra, &["method"]));
@@ -255,6 +270,8 @@ impl<'de> Deserialize<'de> for IpcRequest {
                             "GetTimeline",
                             "ListIdleTrapFindings",
                             "AuditTampering",
+                            "ListConnections",
+                            "AuditNetwork",
                             "RunElevated",
                             "Shutdown",
                         ],
@@ -287,6 +304,12 @@ pub enum IpcResponse {
     },
     TamperFindings {
         findings: Vec<TamperFinding>,
+    },
+    Connections {
+        connections: Vec<NetworkConnection>,
+    },
+    NetworkAudit {
+        findings: Vec<NetworkAuditFinding>,
     },
     Elevated {
         response: ElevatedResponse,

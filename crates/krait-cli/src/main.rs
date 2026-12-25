@@ -30,6 +30,11 @@ use krait_common::models::{
     CacheCategory, CachePreview, CleanupSummary, DiskNode, HardwareHealthReport, HogKind,
     StaleCategory, StaleFileItem, StartupOrigin,
 };
+use krait_common::privacy::{
+    ConnectionProtocol, ConnectionState, InstalledAppInfo, LeftoverKind, MediaDeviceKind,
+    MediaUsageEntry, NetworkAuditFinding, NetworkAuditKind, NetworkConnection, NetworkRiskKind,
+    PrivacySettings,
+};
 use krait_common::security::{
     DetectionLayer, RuleDbStatus, ScanMode, SecurityScanReport, SignatureStatus, ThreatVerdict,
     VerdictKind,
@@ -54,9 +59,13 @@ use krait_remediation::caches::{
 };
 use krait_remediation::disk::{DiskScanOptions, scan_disk_and_stale};
 use krait_remediation::duplicates::{DuplicateOptions, find_exact_duplicates};
+use krait_remediation::leftovers::{
+    default_app_data_roots, inspect_app_footprint, scan_orphaned_leftovers,
+};
 use krait_remediation::startup::StartupAuditor;
 use krait_remediation::tamper::TamperAuditor;
 use krait_telemetry::hardware::collect_hardware_health;
+use krait_telemetry::netwatch::{inspect_network_connections, run_network_audit};
 use krait_telemetry::processes::{ProcessMonitor, ProcessSnapshot};
 use krait_telemetry::timeline::detect_timeline_spikes;
 use serde::Serialize;
@@ -118,6 +127,12 @@ enum Commands {
     Audit(AuditArgs),
     /// Manage the opt-in kraitd background guard daemon and Smart Profiles.
     Daemon(DaemonArgs),
+    /// Inspect live per-process network connections with local Stratum/mining-pool matching.
+    Netwatch(NetwatchArgs),
+    /// Inspect active camera/microphone access and Wave 3B privacy guard preferences.
+    Privacy(PrivacyArgs),
+    /// Preview orphaned app-data leftovers or an installed app's full disk and startup footprint.
+    Leftovers(LeftoversArgs),
 }
 
 #[derive(Debug, Args)]
@@ -359,6 +374,10 @@ struct AuditArgs {
     #[arg(long = "system")]
     system: bool,
 
+    /// Audit network configuration tampering (proxy, custom DNS, user root CAs, exposed ports).
+    #[arg(long = "network")]
+    network: bool,
+
     /// Optional tampering category to repair safely.
     #[arg(long = "repair-kind", requires = "repair_target")]
     repair_kind: Option<RepairKindArg>,
@@ -378,6 +397,39 @@ struct AuditArgs {
     /// Optional kraitd IPC endpoint override.
     #[arg(long = "endpoint")]
     endpoint: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct NetwatchArgs {
+    /// Optional kraitd IPC endpoint override.
+    #[arg(long = "endpoint")]
+    endpoint: Option<String>,
+
+    /// Override Krait's local data directory.
+    #[arg(long = "data-dir")]
+    data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct PrivacyArgs {
+    /// Override Krait's local data directory.
+    #[arg(long = "data-dir")]
+    data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct LeftoversArgs {
+    /// Optional custom app-data root override(s) instead of host OS defaults.
+    #[arg(long = "root")]
+    roots: Vec<PathBuf>,
+
+    /// Inspect full disk and startup footprint for a specific installed application.
+    #[arg(long = "app")]
+    app: Option<String>,
+
+    /// Override Krait's local data directory.
+    #[arg(long = "data-dir")]
+    data_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -444,6 +496,28 @@ struct AuditJsonOutput {
     findings: Vec<TamperFinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     repair: Option<TamperRepairResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network_source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network_findings: Option<Vec<NetworkAuditFinding>>,
+}
+
+#[derive(Debug, Serialize)]
+struct NetworkAuditJsonOutput {
+    source: &'static str,
+    findings: Vec<NetworkAuditFinding>,
+}
+
+#[derive(Debug, Serialize)]
+struct NetwatchJsonOutput {
+    source: &'static str,
+    connections: Vec<NetworkConnection>,
+}
+
+#[derive(Debug, Serialize)]
+struct PrivacyJsonOutput {
+    media_usage: Vec<MediaUsageEntry>,
+    settings: PrivacySettings,
 }
 
 #[derive(Debug, Serialize)]
@@ -564,6 +638,9 @@ fn main() -> anyhow::Result<()> {
         Commands::Timeline(args) => run_timeline(args, cli.json, &bundle),
         Commands::Audit(args) => run_audit(args, cli.json, &bundle),
         Commands::Daemon(args) => run_daemon(args, cli.json, &bundle),
+        Commands::Netwatch(args) => run_netwatch(args, cli.json, &bundle),
+        Commands::Privacy(args) => run_privacy(args, cli.json, &bundle),
+        Commands::Leftovers(args) => run_leftovers(args, cli.json, &bundle),
     }
 }
 
@@ -1728,8 +1805,29 @@ fn run_timeline(args: TimelineArgs, json: bool, bundle: &Bundle) -> anyhow::Resu
 }
 
 fn run_audit(args: AuditArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()> {
-    let _system_flag = args.system;
+    let run_network = args.network;
+    let run_system = args.system || args.repair_kind.is_some() || !args.network;
     let platform = native_platform();
+
+    if !run_system && run_network {
+        let data_dir = resolve_data_dir(args.data_dir)?;
+        let endpoints = resolve_candidate_endpoints(&data_dir, args.endpoint);
+        let (source, findings) = collect_network_audit(&endpoints, &platform)?;
+
+        if json {
+            print_json(&NetworkAuditJsonOutput { source, findings })?;
+        } else {
+            print_network_audit_findings(&findings, bundle);
+        }
+        return Ok(());
+    }
+
+    let endpoints = if args.elevate || run_network {
+        let data_dir = resolve_data_dir(args.data_dir)?;
+        Some(resolve_candidate_endpoints(&data_dir, args.endpoint))
+    } else {
+        None
+    };
 
     let repair = if let (Some(kind_arg), Some(target)) = (args.repair_kind, args.repair_target) {
         let kind = match kind_arg {
@@ -1738,10 +1836,9 @@ fn run_audit(args: AuditArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()>
             RepairKindArg::LdPreload => TamperKind::LdSoPreload,
         };
         let elev_launcher: Option<Box<dyn ElevationLauncher>> = if args.elevate {
-            let data_dir = resolve_data_dir(args.data_dir)?;
-            let endpoints = resolve_candidate_endpoints(&data_dir, args.endpoint);
+            let eps = endpoints.clone().unwrap_or_default();
             Some(Box::new(SmartElevationLauncher::with_endpoints(
-                endpoints,
+                eps,
                 platform.elevation.clone(),
             )))
         } else {
@@ -1755,7 +1852,20 @@ fn run_audit(args: AuditArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()>
     };
 
     let findings = TamperAuditor::audit(&platform).context("failed to audit OS tampering")?;
-    let output = AuditJsonOutput { findings, repair };
+    let (network_source, network_findings) = if run_network {
+        let eps = endpoints.unwrap_or_default();
+        let (src, net_findings) = collect_network_audit(&eps, &platform)?;
+        (Some(src), Some(net_findings))
+    } else {
+        (None, None)
+    };
+
+    let output = AuditJsonOutput {
+        findings,
+        repair,
+        network_source,
+        network_findings,
+    };
 
     if json {
         print_json(&output)?;
@@ -1770,6 +1880,417 @@ fn run_audit(args: AuditArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()>
             println!("  {}", bundle.render(&rep.detail));
         }
         print_tamper_findings(&output.findings, bundle);
+        if let Some(ref net_findings) = output.network_findings {
+            println!();
+            print_network_audit_findings(net_findings, bundle);
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_network_connections(
+    endpoints: &[String],
+    platform: &krait_platform::PlatformBundle,
+) -> anyhow::Result<(&'static str, Vec<NetworkConnection>)> {
+    if let Ok((_, IpcResponse::Connections { connections })) = IpcClient::call_first_available(
+        endpoints,
+        Duration::from_secs(2),
+        &IpcRequest::ListConnections,
+    ) {
+        return Ok(("daemon", connections));
+    }
+
+    let processes = platform.processes.list_processes().unwrap_or_default();
+    let connections = inspect_network_connections(platform.network.as_ref(), &processes)
+        .context("failed to inspect live network connections")?;
+    Ok(("local", connections))
+}
+
+fn collect_network_audit(
+    endpoints: &[String],
+    platform: &krait_platform::PlatformBundle,
+) -> anyhow::Result<(&'static str, Vec<NetworkAuditFinding>)> {
+    if let Ok((_, IpcResponse::NetworkAudit { findings })) = IpcClient::call_first_available(
+        endpoints,
+        Duration::from_secs(2),
+        &IpcRequest::AuditNetwork,
+    ) {
+        return Ok(("daemon", findings));
+    }
+
+    let processes = platform.processes.list_processes().unwrap_or_default();
+    let connections = inspect_network_connections(platform.network.as_ref(), &processes)
+        .context("failed to inspect network connections for audit")?;
+    let findings = run_network_audit(platform.network.as_ref(), &connections)
+        .context("failed to run network tampering audit")?;
+    Ok(("local", findings))
+}
+
+fn run_netwatch(args: NetwatchArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()> {
+    let data_dir = resolve_data_dir(args.data_dir)?;
+    let endpoints = resolve_candidate_endpoints(&data_dir, args.endpoint);
+    let platform = native_platform();
+    let (source, connections) = collect_network_connections(&endpoints, &platform)?;
+
+    if json {
+        print_json(&NetwatchJsonOutput {
+            source,
+            connections,
+        })?;
+    } else {
+        println!("{}", bundle.t("netwatch.title"));
+        println!("  {}", bundle.t("netwatch.offline_note"));
+        if connections.is_empty() {
+            println!("  {}", bundle.t("netwatch.empty"));
+        } else {
+            for conn in &connections {
+                let proto = match conn.protocol {
+                    ConnectionProtocol::Tcp => "TCP",
+                    ConnectionProtocol::Udp => "UDP",
+                };
+                let state_key = match conn.state {
+                    ConnectionState::Established => "netwatch.state_established",
+                    ConnectionState::Listen => "netwatch.state_listen",
+                    ConnectionState::SynSent => "netwatch.state_syn_sent",
+                    ConnectionState::TimeWait => "netwatch.state_time_wait",
+                    ConnectionState::CloseWait => "netwatch.state_close_wait",
+                    ConnectionState::Other => "netwatch.state_other",
+                };
+                let risk_key = match conn.risk {
+                    None => "netwatch.risk_safe",
+                    Some(NetworkRiskKind::MiningPoolPort) => "netwatch.risk_mining_pool_port",
+                    Some(NetworkRiskKind::MiningPoolHost) => "netwatch.risk_mining_pool_host",
+                    Some(NetworkRiskKind::SuspiciousPort) => "netwatch.risk_suspicious_port",
+                    Some(NetworkRiskKind::ExposedListener) => "netwatch.risk_exposed_listener",
+                };
+                let local = format_host_port(&conn.local_addr, conn.local_port);
+                let remote = match (&conn.remote_addr, conn.remote_port) {
+                    (Some(addr), Some(port)) => format_host_port(addr, port),
+                    (Some(addr), None) => addr.clone(),
+                    _ => "-".to_string(),
+                };
+                let proc_name = if conn.process_name.trim().is_empty() {
+                    format!("PID {}", conn.pid)
+                } else {
+                    conn.process_name.clone()
+                };
+                println!(
+                    "- {} (PID {}) | {} {} -> {} | {} | [{}]",
+                    proc_name,
+                    conn.pid,
+                    proto,
+                    local,
+                    remote,
+                    bundle.t(state_key),
+                    bundle.t(risk_key)
+                );
+                if let Some(ref summary) = conn.risk_summary {
+                    println!("  * {}", bundle.render(summary));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn format_host_port(addr: &str, port: u16) -> String {
+    if addr.contains(':') && !addr.starts_with('[') {
+        format!("[{addr}]:{port}")
+    } else {
+        format!("{addr}:{port}")
+    }
+}
+
+fn print_network_audit_findings(findings: &[NetworkAuditFinding], bundle: &Bundle) {
+    println!("{}", bundle.t("net_audit.title"));
+    if findings.is_empty() {
+        println!("  {}", bundle.t("net_audit.empty"));
+        return;
+    }
+    for finding in findings {
+        let sev_key = match finding.severity {
+            TamperSeverity::Warning => "tamper.severity_warning",
+            TamperSeverity::Critical => "tamper.severity_critical",
+        };
+        let kind_key = match finding.kind {
+            NetworkAuditKind::SystemProxy => "net_audit.kind_system_proxy",
+            NetworkAuditKind::CustomDns => "net_audit.kind_custom_dns",
+            NetworkAuditKind::UserRootCa => "net_audit.kind_user_root_ca",
+            NetworkAuditKind::ExposedListeningPort => "net_audit.kind_exposed_port",
+        };
+        println!(
+            "- [{} | {}] {} ({})",
+            bundle.t(sev_key),
+            bundle.t(kind_key),
+            bundle.render(&finding.summary),
+            finding.target
+        );
+    }
+}
+
+fn run_privacy(args: PrivacyArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()> {
+    let platform = native_platform();
+    let media_usage = platform
+        .privacy
+        .list_media_usage()
+        .context("failed to inspect camera and microphone usage")?;
+
+    let data_dir = resolve_data_dir(args.data_dir)?;
+    let store_path = data_dir.join(STORE_FILE_NAME);
+    let settings = if store_path.is_file() {
+        let store = LocalStore::open(&store_path).context("failed to open local store")?;
+        store
+            .load_privacy_settings()
+            .context("failed to load privacy settings")?
+    } else {
+        PrivacySettings::default()
+    };
+
+    let output = PrivacyJsonOutput {
+        media_usage,
+        settings,
+    };
+
+    if json {
+        print_json(&output)?;
+    } else {
+        println!("{}", bundle.t("privacy.title"));
+        println!("  {}", bundle.t("privacy.zero_bg_banner"));
+
+        println!("{}", bundle.t("privacy.media_title"));
+        if output.media_usage.is_empty() {
+            println!("  {}", bundle.t("privacy.media_empty"));
+        } else {
+            for entry in &output.media_usage {
+                let dev_key = match entry.device {
+                    MediaDeviceKind::Camera => "privacy.device_camera",
+                    MediaDeviceKind::Microphone => "privacy.device_microphone",
+                };
+                let state_key = if entry.active {
+                    "privacy.media_active_badge"
+                } else {
+                    "privacy.media_recent_badge"
+                };
+                let pid_str = entry.pid.map(|p| format!(" (PID {p})")).unwrap_or_default();
+                println!(
+                    "- [{} | {}] {}{} — {}",
+                    bundle.t(dev_key),
+                    bundle.t(state_key),
+                    entry.app_name,
+                    pid_str,
+                    entry.detail
+                );
+            }
+        }
+
+        let clipper_state = if output.settings.clipper_guard_enabled {
+            "startup.enabled_badge"
+        } else {
+            "startup.disabled_badge"
+        };
+        println!(
+            "{}: {} ({})",
+            bundle.t("clipper.title"),
+            bundle.t(clipper_state),
+            bundle.t("clipper.zero_logging_badge")
+        );
+
+        let folder_state = if output.settings.sensitive_folder_watch_enabled {
+            "startup.enabled_badge"
+        } else {
+            "startup.disabled_badge"
+        };
+        println!(
+            "{}: {}",
+            bundle.t("privacy.folder_watch_title"),
+            bundle.t(folder_state)
+        );
+        if output.settings.watched_folders.is_empty() {
+            println!("  {}", bundle.t("privacy.folder_empty"));
+        } else {
+            for folder in &output.settings.watched_folders {
+                println!("  - {}", folder.display());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn find_matching_app<'a>(
+    apps: &'a [InstalledAppInfo],
+    query: &str,
+) -> Option<&'a InstalledAppInfo> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return None;
+    }
+
+    if let Some(exact) = apps.iter().find(|app| {
+        app.display_name.eq_ignore_ascii_case(needle)
+            || app.id.eq_ignore_ascii_case(needle)
+            || app
+                .bundle_id
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case(needle))
+    }) {
+        return Some(exact);
+    }
+
+    let needle_lower = needle.to_ascii_lowercase();
+    apps.iter().find(|app| {
+        app.display_name
+            .to_ascii_lowercase()
+            .contains(&needle_lower)
+            || app.id.to_ascii_lowercase().contains(&needle_lower)
+            || app
+                .bundle_id
+                .as_deref()
+                .is_some_and(|b| b.to_ascii_lowercase().contains(&needle_lower))
+    })
+}
+
+fn leftover_kind_key(kind: LeftoverKind) -> &'static str {
+    match kind {
+        LeftoverKind::OrphanedAppData => "leftovers.kind_orphaned_data",
+        LeftoverKind::AppCache => "leftovers.kind_app_cache",
+        LeftoverKind::AppConfig => "leftovers.kind_app_config",
+        LeftoverKind::AppStartupEntry => "leftovers.kind_app_startup",
+    }
+}
+
+fn run_leftovers(args: LeftoversArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()> {
+    let platform = native_platform();
+    let data_dir = resolve_data_dir(args.data_dir)?;
+    let store_path = data_dir.join(STORE_FILE_NAME);
+    let exclusions = if store_path.is_file() {
+        let store = LocalStore::open(&store_path).context("failed to open local store")?;
+        store
+            .list_exclusions()
+            .context("failed to load exclusions")?
+    } else {
+        Vec::new()
+    };
+
+    let data_roots = if args.roots.is_empty() {
+        default_app_data_roots()
+    } else {
+        args.roots
+    };
+
+    let installed_apps = platform
+        .apps
+        .list_installed_apps()
+        .context("failed to list installed applications")?;
+
+    if let Some(app_query) = args.app {
+        let trimmed = app_query.trim();
+        if trimmed.is_empty() {
+            bail!("--app name must not be empty");
+        }
+        let matched = find_matching_app(&installed_apps, trimmed)
+            .with_context(|| format!("no installed application matched '{trimmed}'"))?;
+        let startup_entries = StartupAuditor::new()
+            .audit(platform.startup.as_ref(), platform.signatures.as_ref())
+            .context("failed to audit startup entries for app footprint")?;
+        let footprint = inspect_app_footprint(matched, &data_roots, &startup_entries, &exclusions)
+            .context("failed to inspect installed app footprint")?;
+
+        if json {
+            print_json(&footprint)?;
+        } else {
+            println!("{}", bundle.t("leftovers.footprint_title"));
+            println!("  {}", bundle.t("leftovers.safety_note"));
+            let total_str = format_bytes(footprint.total_bytes);
+            println!(
+                "  {} — {}",
+                footprint.app.display_name,
+                bundle.format("leftovers.footprint_total", &[("size", &total_str)])
+            );
+            if footprint.data_items.is_empty() && footprint.startup_entries.is_empty() {
+                println!(
+                    "  {}",
+                    bundle.format(
+                        "leftovers.footprint_empty",
+                        &[("app", &footprint.app.display_name)]
+                    )
+                );
+            } else {
+                let data_count = footprint.data_items.len().to_string();
+                println!(
+                    "{}",
+                    bundle.format(
+                        "leftovers.footprint_data_heading",
+                        &[("count", &data_count)]
+                    )
+                );
+                for item in &footprint.data_items {
+                    println!(
+                        "- [{}] {} ({}) — {}",
+                        bundle.t(leftover_kind_key(item.kind)),
+                        item.path.display(),
+                        format_bytes(item.size_bytes),
+                        bundle.render(&item.summary)
+                    );
+                }
+
+                let startup_count = footprint.startup_entries.len().to_string();
+                println!(
+                    "{}",
+                    bundle.format(
+                        "leftovers.footprint_startup_heading",
+                        &[("count", &startup_count)]
+                    )
+                );
+                for entry in &footprint.startup_entries {
+                    println!(
+                        "- [{}] {} ({})",
+                        bundle.t("leftovers.kind_app_startup"),
+                        entry.name,
+                        entry.source_location
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let report = scan_orphaned_leftovers(&installed_apps, &data_roots, &exclusions)
+        .context("failed to scan orphaned app leftovers")?;
+
+    if json {
+        print_json(&report)?;
+    } else {
+        println!("{}", bundle.t("leftovers.title"));
+        println!("  {}", bundle.t("leftovers.safety_note"));
+        println!("{}", bundle.t("leftovers.orphaned_title"));
+        if report.orphaned_items.is_empty() {
+            println!("  {}", bundle.t("leftovers.orphaned_empty"));
+        } else {
+            let count_str = report.orphaned_items.len().to_string();
+            let size_str = format_bytes(report.total_orphaned_bytes);
+            println!(
+                "  {}",
+                bundle.format(
+                    "leftovers.orphaned_total",
+                    &[("count", &count_str), ("size", &size_str)]
+                )
+            );
+            for item in &report.orphaned_items {
+                println!(
+                    "- [{}] {} ({}) — {}",
+                    bundle.t(leftover_kind_key(item.kind)),
+                    item.path.display(),
+                    format_bytes(item.size_bytes),
+                    bundle.render(&item.summary)
+                );
+            }
+        }
+        for warning in &report.warnings {
+            println!("  ! {}", bundle.render(warning));
+        }
     }
 
     Ok(())
