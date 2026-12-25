@@ -5,12 +5,15 @@ import { kraitApi } from "./api/tauri";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { MacOsFdaBanner } from "./components/MacOsFdaBanner";
 import { Sidebar } from "./components/Sidebar";
-import { i18n, SUPPORTED_LOCALES } from "./i18n";
+import { i18n } from "./i18n";
+import { HardwarePage } from "./pages/HardwarePage";
 import { OverviewPage } from "./pages/OverviewPage";
+import { ProcessesPage } from "./pages/ProcessesPage";
+import { SettingsPage } from "./pages/SettingsPage";
+import { StartupPage } from "./pages/StartupPage";
 import { StoragePage } from "./pages/StoragePage";
 import type {
   AppSettings,
-  LocaleCode,
   NavSection,
   ThemeMode,
 } from "./types/krait";
@@ -122,13 +125,17 @@ export function App() {
   }, [settings.theme]);
 
   const updateSettings = async (next: AppSettings) => {
+    const previous = settings;
     setSettings(next);
     void i18n.changeLanguage(next.locale);
     applyTheme(next.theme);
     try {
       await kraitApi.saveSettings(next);
-    } catch {
-      // Keep UI responsive; Task 9 Settings view surfaces inline errors.
+    } catch (err) {
+      setSettings(previous);
+      void i18n.changeLanguage(previous.locale);
+      applyTheme(previous.theme);
+      throw err;
     }
   };
 
@@ -173,75 +180,19 @@ export function App() {
             <OverviewPage onNavigate={setActiveSection} />
           ) : activeSection === "storage" ? (
             <StoragePage />
-          ) : activeSection === "settings" ? (
-            <section className="space-y-6 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-              <div className="grid gap-6 sm:grid-cols-2">
-                <div>
-                  <label
-                    htmlFor="krait-language-select"
-                    className="block text-sm font-medium text-slate-700 dark:text-slate-200"
-                  >
-                    {t("settings.language")}
-                  </label>
-                  <select
-                    id="krait-language-select"
-                    value={settings.locale}
-                    onChange={(event) =>
-                      void updateSettings({
-                        ...settings,
-                        locale: event.target.value as LocaleCode,
-                      })
-                    }
-                    className="mt-2 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-brand-600 focus:outline-none focus:ring-2 focus:ring-brand-500/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                  >
-                    {SUPPORTED_LOCALES.map((loc) => (
-                      <option key={loc.code} value={loc.code}>
-                        {loc.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="krait-theme-select"
-                    className="block text-sm font-medium text-slate-700 dark:text-slate-200"
-                  >
-                    {t("settings.theme")}
-                  </label>
-                  <select
-                    id="krait-theme-select"
-                    value={settings.theme}
-                    onChange={(event) =>
-                      void updateSettings({
-                        ...settings,
-                        theme: event.target.value as ThemeMode,
-                      })
-                    }
-                    className="mt-2 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-brand-600 focus:outline-none focus:ring-2 focus:ring-brand-500/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                  >
-                    <option value="System">{t("settings.theme_system")}</option>
-                    <option value="Light">{t("settings.theme_light")}</option>
-                    <option value="Dark">{t("settings.theme_dark")}</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="rounded-xl bg-slate-50 p-4 dark:bg-slate-800/60">
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  {t("settings.about_title")}
-                </h2>
-                <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
-                  {t("settings.about_body")}
-                </p>
-              </div>
-            </section>
+          ) : activeSection === "processes" ? (
+            <ProcessesPage />
+          ) : activeSection === "startup" ? (
+            <StartupPage />
+          ) : activeSection === "hardware" ? (
+            <HardwarePage />
           ) : (
-            <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-              <p className="text-sm text-slate-600 dark:text-slate-300">
-                {t("overview.zero_background")}
-              </p>
-            </section>
+            <SettingsPage
+              settings={settings}
+              macosFdaStatus={fdaStatus}
+              onSettingsChange={updateSettings}
+              onOpenMacosFdaSettings={() => kraitApi.openMacosFdaSettings()}
+            />
           )}
         </div>
       </main>

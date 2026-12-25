@@ -13,6 +13,11 @@ const mockApi = vi.hoisted(() => ({
   onConfirmExitFrozen: vi.fn(),
   getOverviewSummary: vi.fn(),
   previewSafeCaches: vi.fn(),
+  listExclusions: vi.fn(),
+  addExclusion: vi.fn(),
+  removeExclusion: vi.fn(),
+  pickDirectory: vi.fn(),
+  getAppDataInfo: vi.fn(),
 }));
 
 vi.mock("../api/tauri", () => ({
@@ -54,6 +59,15 @@ describe("App shell", () => {
       has_critical_issue: false,
     });
     mockApi.previewSafeCaches.mockResolvedValue([]);
+    mockApi.listExclusions.mockResolvedValue([]);
+    mockApi.addExclusion.mockResolvedValue(undefined);
+    mockApi.removeExclusion.mockResolvedValue(undefined);
+    mockApi.pickDirectory.mockResolvedValue(null);
+    mockApi.getAppDataInfo.mockResolvedValue({
+      data_dir: "/tmp/krait",
+      version: "0.1.0",
+      background_service_installed: false,
+    });
   });
 
   it("renders all 6 nav sections with no locked/Pro tabs and switches across all 4 locales", async () => {
