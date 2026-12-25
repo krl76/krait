@@ -20,11 +20,12 @@ use krait_common::security::SignatureStatus;
 
 use crate::PlatformBundle;
 use crate::parsers::{
-    MACOS_LAUNCHD_LABEL, launchd_domain_for_entry, parse_btm_dump, parse_codesign_output,
-    parse_hosts_tampering, parse_ioreg_battery_plist, parse_ioreg_hid_idle_secs,
-    parse_launchd_plist, parse_macos_gpu_plist, parse_pmset_assertions, parse_smartctl_json,
-    parse_spctl_and_csrutil, remove_hosts_hijack_line, render_macos_launchd_plist,
-    validate_daemon_binary_path, validate_startup_file_in_roots, validate_startup_label,
+    MACOS_LAUNCHD_LABEL, hosts_tamper_finding_id, launchd_domain_for_entry, parse_btm_dump,
+    parse_codesign_output, parse_hosts_tampering, parse_ioreg_battery_plist,
+    parse_ioreg_hid_idle_secs, parse_launchd_plist, parse_macos_gpu_plist, parse_pmset_assertions,
+    parse_smartctl_json, parse_spctl_and_csrutil, remove_hosts_hijack_line,
+    render_macos_launchd_plist, validate_daemon_binary_path, validate_startup_file_in_roots,
+    validate_startup_label,
 };
 use crate::shared::{
     GuardedTrash, OwnerOnlySecretBackend, SysinfoProcessState, clamp_memory_limits,
@@ -691,6 +692,7 @@ impl TamperBackend for MacosTamperBackend {
         }
         match kind {
             TamperKind::HostsHijack => {
+                let finding_id = hosts_tamper_finding_id(target);
                 let hosts_path = Path::new("/etc/hosts");
                 let contents = fs::read_to_string(hosts_path).map_err(|err| {
                     if err.kind() == ErrorKind::PermissionDenied {
@@ -704,7 +706,7 @@ impl TamperBackend for MacosTamperBackend {
                 let (updated, removed) = remove_hosts_hijack_line(&contents, target);
                 if !removed {
                     return Ok(TamperRepairResult {
-                        finding_id: format!("tamper:hosts:{target}"),
+                        finding_id,
                         repaired: false,
                         detail: LocalizedText::new("error.not_found").with_param("target", target),
                     });
@@ -719,7 +721,7 @@ impl TamperBackend for MacosTamperBackend {
                     }
                 })?;
                 Ok(TamperRepairResult {
-                    finding_id: format!("tamper:hosts:{target}"),
+                    finding_id,
                     repaired: true,
                     detail: LocalizedText::new("tamper.repaired_hosts_line"),
                 })

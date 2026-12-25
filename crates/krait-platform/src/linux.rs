@@ -19,13 +19,13 @@ use krait_common::security::SignatureStatus;
 
 use crate::PlatformBundle;
 use crate::parsers::{
-    LINUX_SYSTEMD_UNIT, merge_xdg_desktop_entries, parse_gnome_idle_ms, parse_hosts_tampering,
-    parse_ld_so_preload, parse_linux_amdgpu_sysfs, parse_linux_battery_sysfs,
-    parse_linux_pkg_verify, parse_nvidia_smi_csv, parse_proc_maps_readable_regions,
-    parse_smartctl_json, parse_systemd_inhibit, parse_xdg_desktop_entry, parse_xprintidle_ms,
-    remove_hosts_hijack_line, remove_ld_so_preload_entry, render_linux_systemd_unit,
-    update_xdg_desktop_enabled, validate_daemon_binary_path, validate_startup_file_in_roots,
-    validate_systemd_unit_name,
+    LINUX_SYSTEMD_UNIT, hosts_tamper_finding_id, ld_so_preload_finding_id,
+    merge_xdg_desktop_entries, parse_gnome_idle_ms, parse_hosts_tampering, parse_ld_so_preload,
+    parse_linux_amdgpu_sysfs, parse_linux_battery_sysfs, parse_linux_pkg_verify,
+    parse_nvidia_smi_csv, parse_proc_maps_readable_regions, parse_smartctl_json,
+    parse_systemd_inhibit, parse_xdg_desktop_entry, parse_xprintidle_ms, remove_hosts_hijack_line,
+    remove_ld_so_preload_entry, render_linux_systemd_unit, update_xdg_desktop_enabled,
+    validate_daemon_binary_path, validate_startup_file_in_roots, validate_systemd_unit_name,
 };
 use crate::shared::{
     GuardedTrash, OwnerOnlySecretBackend, SysinfoProcessState, clamp_memory_limits,
@@ -876,6 +876,7 @@ impl TamperBackend for LinuxTamperBackend {
         }
         match kind {
             TamperKind::HostsHijack => {
+                let finding_id = hosts_tamper_finding_id(target);
                 let hosts_path = Path::new("/etc/hosts");
                 let contents = fs::read_to_string(hosts_path).map_err(|err| {
                     if err.kind() == ErrorKind::PermissionDenied {
@@ -889,7 +890,7 @@ impl TamperBackend for LinuxTamperBackend {
                 let (updated, removed) = remove_hosts_hijack_line(&contents, target);
                 if !removed {
                     return Ok(TamperRepairResult {
-                        finding_id: format!("tamper:hosts:{target}"),
+                        finding_id,
                         repaired: false,
                         detail: LocalizedText::new("error.not_found").with_param("target", target),
                     });
@@ -904,18 +905,19 @@ impl TamperBackend for LinuxTamperBackend {
                     }
                 })?;
                 Ok(TamperRepairResult {
-                    finding_id: format!("tamper:hosts:{target}"),
+                    finding_id,
                     repaired: true,
                     detail: LocalizedText::new("tamper.repaired_hosts_line"),
                 })
             }
             TamperKind::LdSoPreload => {
+                let finding_id = ld_so_preload_finding_id(target);
                 let preload_path = Path::new("/etc/ld.so.preload");
                 let contents = match fs::read_to_string(preload_path) {
                     Ok(c) => c,
                     Err(err) if err.kind() == ErrorKind::NotFound => {
                         return Ok(TamperRepairResult {
-                            finding_id: format!("tamper:ld_so_preload:{target}"),
+                            finding_id,
                             repaired: false,
                             detail: LocalizedText::new("error.not_found")
                                 .with_param("target", target),
@@ -931,7 +933,7 @@ impl TamperBackend for LinuxTamperBackend {
                 let (updated, removed) = remove_ld_so_preload_entry(&contents, target);
                 if !removed {
                     return Ok(TamperRepairResult {
-                        finding_id: format!("tamper:ld_so_preload:{target}"),
+                        finding_id,
                         repaired: false,
                         detail: LocalizedText::new("error.not_found").with_param("target", target),
                     });
@@ -946,7 +948,7 @@ impl TamperBackend for LinuxTamperBackend {
                     }
                 })?;
                 Ok(TamperRepairResult {
-                    finding_id: format!("tamper:ld_so_preload:{target}"),
+                    finding_id,
                     repaired: true,
                     detail: LocalizedText::new("tamper.repaired_ld_so_preload")
                         .with_param("target", target),

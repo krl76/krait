@@ -12,18 +12,21 @@ use krait_platform::mock::MockPlatform;
 use krait_platform::native_platform;
 use krait_platform::parsers::{
     LINUX_SYSTEMD_UNIT, MACOS_LAUNCHD_LABEL, WINDOWS_SERVICE_NAME, classify_startup_origin,
-    classify_wintrust_status, decode_windows_cmd_output, extract_executable_path,
-    launchd_domain_for_entry, merge_xdg_desktop_entries, parse_ata_smart_return_status,
-    parse_btm_dump, parse_codesign_output, parse_defender_exclusions, parse_gnome_idle_ms,
-    parse_hosts_tampering, parse_ioreg_battery_plist, parse_ioreg_hid_idle_secs,
-    parse_launchd_plist, parse_ld_so_preload, parse_linux_amdgpu_sysfs, parse_linux_battery_sysfs,
-    parse_linux_pkg_verify, parse_macos_gpu_plist, parse_nvidia_smi_csv, parse_nvme_health_log,
-    parse_pmset_assertions, parse_powercfg_requests, parse_proc_maps_readable_regions,
-    parse_schtasks_xml, parse_smartctl_json, parse_spctl_and_csrutil, parse_systemd_inhibit,
-    parse_windows_sc_query, parse_xdg_desktop_entry, parse_xprintidle_ms, remove_hosts_hijack_line,
+    classify_wintrust_status, decode_windows_cmd_output, defender_ps_param_for_category,
+    defender_tamper_finding_id, extract_executable_path, hosts_tamper_finding_id,
+    launchd_domain_for_entry, ld_so_preload_finding_id, merge_xdg_desktop_entries,
+    parse_ata_smart_return_status, parse_btm_dump, parse_codesign_output,
+    parse_defender_exclusions, parse_gnome_idle_ms, parse_hosts_tampering,
+    parse_ioreg_battery_plist, parse_ioreg_hid_idle_secs, parse_launchd_plist, parse_ld_so_preload,
+    parse_linux_amdgpu_sysfs, parse_linux_battery_sysfs, parse_linux_pkg_verify,
+    parse_macos_gpu_plist, parse_nvidia_smi_csv, parse_nvme_health_log, parse_pmset_assertions,
+    parse_powercfg_requests, parse_proc_maps_readable_regions, parse_schtasks_xml,
+    parse_smartctl_json, parse_spctl_and_csrutil, parse_systemd_inhibit, parse_windows_sc_query,
+    parse_xdg_desktop_entry, parse_xprintidle_ms, remove_hosts_hijack_line,
     remove_ld_so_preload_entry, render_linux_systemd_unit, render_macos_launchd_plist,
-    update_xdg_desktop_enabled, validate_daemon_binary_path, validate_scheduled_task_uri,
-    validate_startup_file_in_roots, validate_startup_label, validate_systemd_unit_name,
+    resolve_defender_exclusion_categories, update_xdg_desktop_enabled, validate_daemon_binary_path,
+    validate_scheduled_task_uri, validate_startup_file_in_roots, validate_startup_label,
+    validate_systemd_unit_name,
 };
 
 #[test]
@@ -1525,10 +1528,31 @@ fn test_wave3a_auxiliary_parsers_service_manifest_validation_and_native_smoke() 
     assert_eq!(amd_gpu.utilization_percent, Some(55.0));
     assert_eq!(amd_gpu.temperature_celsius, Some(63));
 
-    // Windows sc.exe query parser.
+    // Windows sc.exe query parser (English, Russian, Spanish, and 1060 missing service).
     assert_eq!(
         parse_windows_sc_query(
             "SERVICE_NAME: KraitGuard\n        STATE              : 4  RUNNING\n",
+            Some(0)
+        ),
+        (true, true)
+    );
+    assert_eq!(
+        parse_windows_sc_query(
+            "ИМЯ_СЛУЖБЫ: KraitGuard\n        СОСТОЯНИЕ          : 4  RUNNING\n",
+            Some(0)
+        ),
+        (true, true)
+    );
+    assert_eq!(
+        parse_windows_sc_query(
+            "ИМЯ_СЛУЖБЫ: KraitGuard\n        СОСТОЯНИЕ          : 1  STOPPED\n",
+            Some(0)
+        ),
+        (true, false)
+    );
+    assert_eq!(
+        parse_windows_sc_query(
+            "NOMBRE_SERVICIO: KraitGuard\n        ESTADO             : 4  RUNNING\n",
             Some(0)
         ),
         (true, true)
@@ -1547,6 +1571,86 @@ fn test_wave3a_auxiliary_parsers_service_manifest_validation_and_native_smoke() 
         ),
         (false, false)
     );
+    assert_eq!(parse_windows_sc_query("", Some(0)), (false, false));
+
+    // Defender exclusion category resolution avoids misclassifying dotless extensions,
+    // full-path processes, and wildcard entries.
+    let def_entries = vec![
+        ("Extensions".to_string(), "exe".to_string()),
+        (
+            "Processes".to_string(),
+            r"C:\Windows\System32\powershell.exe".to_string(),
+        ),
+        ("Extensions".to_string(), "*".to_string()),
+        ("Paths".to_string(), r"C:\".to_string()),
+    ];
+    let resolved_ext = resolve_defender_exclusion_categories(&def_entries, "", "exe");
+    assert_eq!(
+        resolved_ext,
+        vec![("Extensions".to_string(), "exe".to_string())]
+    );
+    assert_eq!(
+        defender_ps_param_for_category(&resolved_ext[0].0),
+        Some("-ExclusionExtension")
+    );
+
+    let resolved_proc = resolve_defender_exclusion_categories(
+        &def_entries,
+        "",
+        r"c:\windows\system32\powershell.exe",
+    );
+    assert_eq!(
+        resolved_proc,
+        vec![(
+            "Processes".to_string(),
+            r"C:\Windows\System32\powershell.exe".to_string()
+        )]
+    );
+    assert_eq!(
+        defender_ps_param_for_category(&resolved_proc[0].0),
+        Some("-ExclusionProcess")
+    );
+
+    let resolved_star = resolve_defender_exclusion_categories(&def_entries, "", "*");
+    assert_eq!(
+        resolved_star,
+        vec![("Extensions".to_string(), "*".to_string())]
+    );
+    assert!(resolve_defender_exclusion_categories(&def_entries, "", r"D:\missing").is_empty());
+
+    // Deterministic finding ID parity between parsers and repair_tampering.
+    let hosts_findings = parse_hosts_tampering("0.0.0.0 virustotal.com\n");
+    assert_eq!(hosts_findings.len(), 1);
+    assert_eq!(
+        hosts_findings[0].id,
+        hosts_tamper_finding_id(&hosts_findings[0].target)
+    );
+
+    let def_findings = parse_defender_exclusions(&def_entries);
+    let drive_finding = def_findings
+        .iter()
+        .find(|f| f.target == r"C:\")
+        .expect("drive root finding");
+    assert_eq!(
+        drive_finding.id,
+        defender_tamper_finding_id("Paths", &drive_finding.target)
+    );
+
+    let ld_findings = parse_ld_so_preload("/usr/local/lib/libevil_hook.so\n");
+    assert_eq!(ld_findings.len(), 1);
+    assert_eq!(
+        ld_findings[0].id,
+        ld_so_preload_finding_id(&ld_findings[0].target)
+    );
+
+    // Native hosts repair on an absent hijack entry returns matching finding_id and repaired=false.
+    let no_op_repair = native_platform()
+        .tamper
+        .repair_tampering(TamperKind::HostsHijack, "0.0.0.0 virustotal.com")
+        .expect("absent hosts hijack repair should succeed cleanly as no-op");
+    if !no_op_repair.repaired {
+        assert_eq!(no_op_repair.finding_id, hosts_findings[0].id);
+    }
 
     // Service manifest rendering & path validation reject injection/relative/missing paths.
     assert!(validate_daemon_binary_path(Path::new("relative/kraitd")).is_err());

@@ -1764,6 +1764,71 @@ fn is_protected_security_domain(host: &str) -> bool {
     })
 }
 
+/// Deterministic finding ID for a `HostsHijack` tamper finding or repair target.
+///
+/// Accepts either `"<ip> <domain>"` (canonical [`TamperFinding::target`]) or `"<domain>"`.
+#[must_use]
+pub fn hosts_tamper_finding_id(target_entry: &str) -> String {
+    let tokens: Vec<&str> = target_entry.split_whitespace().collect();
+    match tokens.as_slice() {
+        [ip, host] => format!("tamper:hosts:{}:{}", normalize_domain(host), ip.trim()),
+        [host] => format!("tamper:hosts:{}", normalize_domain(host)),
+        _ => format!("tamper:hosts:{}", target_entry.trim()),
+    }
+}
+
+/// Deterministic finding ID for a `DefenderExclusion` tamper finding or repair target.
+#[must_use]
+pub fn defender_tamper_finding_id(category: &str, value: &str) -> String {
+    let norm_cat = category.trim().to_ascii_lowercase();
+    let norm_val = value.trim().to_ascii_lowercase();
+    if norm_cat.is_empty() {
+        format!("tamper:defender:{norm_val}")
+    } else {
+        format!("tamper:defender:{norm_cat}:{norm_val}")
+    }
+}
+
+/// Deterministic finding ID for an `LdSoPreload` tamper finding or repair target.
+#[must_use]
+pub fn ld_so_preload_finding_id(entry: &str) -> String {
+    format!("tamper:ld_so_preload:{}", entry.trim())
+}
+
+/// Resolves which Defender exclusion `(category, exact_value)` entries match `target`
+/// (optionally filtered by `requested_category`), matching values case-insensitively.
+#[must_use]
+pub fn resolve_defender_exclusion_categories(
+    entries: &[(String, String)],
+    requested_category: &str,
+    target: &str,
+) -> Vec<(String, String)> {
+    let req_cat = requested_category.trim();
+    let clean_target = target.trim();
+    if clean_target.is_empty() {
+        return Vec::new();
+    }
+    entries
+        .iter()
+        .filter(|(cat, val)| {
+            (req_cat.is_empty() || cat.trim().eq_ignore_ascii_case(req_cat))
+                && val.trim().eq_ignore_ascii_case(clean_target)
+        })
+        .map(|(cat, val)| (cat.trim().to_string(), val.clone()))
+        .collect()
+}
+
+/// Maps a Windows Defender exclusion category name to its `Remove-MpPreference` parameter flag.
+#[must_use]
+pub fn defender_ps_param_for_category(category: &str) -> Option<&'static str> {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "path" | "paths" | "exclusionpath" => Some("-ExclusionPath"),
+        "extension" | "extensions" | "exclusionextension" => Some("-ExclusionExtension"),
+        "process" | "processes" | "exclusionprocess" => Some("-ExclusionProcess"),
+        _ => None,
+    }
+}
+
 /// Parses an OS `hosts` file and flags redirects of security, antivirus, or OS-update domains.
 ///
 /// Comments, blank lines, and standard `localhost` mappings are ignored.
@@ -1790,11 +1855,12 @@ pub fn parse_hosts_tampering(contents: &str) -> Vec<TamperFinding> {
             if !is_protected_security_domain(&domain) {
                 continue;
             }
+            let target = format!("{ip_str} {domain}");
             findings.push(TamperFinding {
-                id: format!("tamper:hosts:{domain}:{ip_str}"),
+                id: hosts_tamper_finding_id(&target),
                 kind: TamperKind::HostsHijack,
                 severity: TamperSeverity::Critical,
-                target: format!("{ip_str} {domain}"),
+                target,
                 repairable: true,
                 summary: LocalizedText::new("tamper.hosts_hijack")
                     .with_param("domain", &domain)
@@ -2322,10 +2388,8 @@ pub fn parse_defender_exclusions(entries: &[(String, String)]) -> Vec<TamperFind
         if value.is_empty() || !is_high_risk_defender_exclusion(category, value) {
             continue;
         }
-        let norm_cat = category.trim().to_ascii_lowercase();
-        let value_lower = value.to_ascii_lowercase();
         findings.push(TamperFinding {
-            id: format!("tamper:defender:{norm_cat}:{value_lower}"),
+            id: defender_tamper_finding_id(category, value),
             kind: TamperKind::DefenderExclusion,
             severity: TamperSeverity::Critical,
             target: value.to_string(),
@@ -2398,7 +2462,7 @@ pub fn parse_ld_so_preload(contents: &str) -> Vec<TamperFinding> {
                 continue;
             }
             findings.push(TamperFinding {
-                id: format!("tamper:ld_so_preload:{trimmed}"),
+                id: ld_so_preload_finding_id(trimmed),
                 kind: TamperKind::LdSoPreload,
                 severity: TamperSeverity::Critical,
                 target: trimmed.to_string(),
@@ -2508,6 +2572,10 @@ pub fn parse_gnome_idle_ms(output: &str) -> Option<u64> {
 }
 
 /// Parses Windows `sc.exe query KraitGuard` output and exit code into `(installed, running)`.
+///
+/// Works across localized Windows editions (English `STATE`, Russian `СОСТОЯНИЕ`, Spanish
+/// `ESTADO`, etc.) by inspecting the invariant numeric state code and English enum token
+/// (`: 4  RUNNING`) rather than matching localized field labels.
 #[must_use]
 pub fn parse_windows_sc_query(output: &str, exit_code: Option<i32>) -> (bool, bool) {
     if exit_code == Some(1060) {
@@ -2517,14 +2585,20 @@ pub fn parse_windows_sc_query(output: &str, exit_code: Option<i32>) -> (bool, bo
     if upper.contains("1060:") || upper.contains("FAILED 1060") {
         return (false, false);
     }
-    let has_service_name = upper.contains(WINDOWS_SERVICE_NAME.to_ascii_uppercase().as_str())
-        || upper.contains("STATE");
-    if !has_service_name {
+    let installed = !upper.trim().is_empty()
+        && (exit_code == Some(0)
+            || upper.contains(WINDOWS_SERVICE_NAME.to_ascii_uppercase().as_str()));
+    if !installed {
         return (false, false);
     }
-    let running = upper
-        .lines()
-        .any(|line| line.contains("STATE") && (line.contains(" 4 ") || line.contains("RUNNING")));
+    let running = upper.lines().any(|line| {
+        let Some((_, rhs)) = line.split_once(':') else {
+            return false;
+        };
+        let mut tokens = rhs.split_whitespace();
+        matches!((tokens.next(), tokens.next()), (Some("4"), Some("RUNNING")))
+            || rhs.split_whitespace().any(|tok| tok == "RUNNING")
+    });
     (true, running)
 }
 
