@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse, extract_startup_folder_new_path};
 use krait_common::error::KraitError;
+use krait_common::guard::{ServiceAction, TamperKind};
 use krait_common::i18n::LocalizedText;
 use krait_common::models::{StartupEntry, StartupScope};
 use krait_common::safety::validate_controllable_process;
@@ -16,7 +17,8 @@ use krait_common::security::{RamRuleMatch, SignatureStatus};
 use krait_engine::yara_engine::YaraEngine;
 use krait_platform::PlatformBundle;
 use krait_platform::parsers::{
-    validate_scheduled_task_uri, validate_startup_label, validate_systemd_unit_name,
+    validate_daemon_binary_path, validate_scheduled_task_uri, validate_startup_label,
+    validate_systemd_unit_name,
 };
 
 /// Maximum serialized request payload accepted by `krait-elevate` (64 KiB).
@@ -54,6 +56,17 @@ pub fn parse_request_bytes(bytes: &[u8]) -> Result<ElevatedRequest, ElevatedResp
 /// Validates and dispatches a single allowlisted [`ElevatedRequest`].
 #[must_use]
 pub fn handle_request(req: ElevatedRequest, platform: &PlatformBundle) -> ElevatedResponse {
+    handle_request_with_daemon_path(req, platform, None)
+}
+
+/// Validates and dispatches a single allowlisted [`ElevatedRequest`], optionally accepting a
+/// Rust-only `daemon_binary_override` for unit tests (never exposed to JSON or CLI input).
+#[must_use]
+pub fn handle_request_with_daemon_path(
+    req: ElevatedRequest,
+    platform: &PlatformBundle,
+    daemon_binary_override: Option<&Path>,
+) -> ElevatedResponse {
     match req {
         ElevatedRequest::QuerySmart => match platform.hardware.query_smart() {
             Ok(items) => ElevatedResponse::Smart { items },
@@ -107,13 +120,134 @@ pub fn handle_request(req: ElevatedRequest, platform: &PlatformBundle) -> Elevat
             max_region_bytes,
             max_total_bytes,
         } => handle_scan_process_memory(pid, &name, max_region_bytes, max_total_bytes, platform),
-        ElevatedRequest::ManageDaemonService { .. } | ElevatedRequest::RepairTampering { .. } => {
-            ElevatedResponse::Error {
-                code: "not_implemented".to_string(),
-                message: LocalizedText::new("error.not_implemented"),
+        ElevatedRequest::ManageDaemonService { action } => {
+            handle_manage_daemon_service(action, platform, daemon_binary_override)
+        }
+        ElevatedRequest::RepairTampering { kind, target } => {
+            handle_repair_tampering(kind, &target, platform)
+        }
+    }
+}
+
+fn handle_manage_daemon_service(
+    action: ServiceAction,
+    platform: &PlatformBundle,
+    daemon_binary_override: Option<&Path>,
+) -> ElevatedResponse {
+    match action {
+        ServiceAction::InstallAndStart => {
+            let daemon_bin = match daemon_binary_override {
+                Some(path) => match validate_daemon_binary_path(path) {
+                    Ok(valid) => valid,
+                    Err(err) => return error_from_krait(err),
+                },
+                None => match resolve_sibling_daemon_binary() {
+                    Ok(valid) => valid,
+                    Err(err) => return error_from_krait(err),
+                },
+            };
+            if let Err(err) = platform.service.install_and_start_service(&daemon_bin) {
+                return error_from_krait(err);
+            }
+        }
+        ServiceAction::StopAndUninstall => {
+            if let Err(err) = platform.service.stop_and_uninstall_service() {
+                return error_from_krait(err);
             }
         }
     }
+
+    match platform.service.service_status() {
+        Ok((installed, running)) => ElevatedResponse::ServiceManaged { installed, running },
+        Err(err) => error_from_krait(err),
+    }
+}
+
+fn resolve_sibling_daemon_binary() -> Result<PathBuf, KraitError> {
+    let exe = std::env::current_exe()?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| KraitError::NotFound("current executable has no parent directory".into()))?;
+
+    let exact_name = if cfg!(windows) {
+        "kraitd.exe"
+    } else {
+        "kraitd"
+    };
+    let exact = dir.join(exact_name);
+    if fs::symlink_metadata(&exact).is_ok() {
+        return validate_daemon_binary_path(&exact);
+    }
+
+    // Fallback: Tauri target-tripled sidecar in the exact same directory.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let stem = if cfg!(windows) {
+            name.strip_prefix("kraitd-")
+                .and_then(|rest| rest.strip_suffix(".exe"))
+        } else {
+            name.strip_prefix("kraitd-")
+        };
+        let is_sidecar = stem.is_some_and(|triple| {
+            triple.split('-').count() >= 3
+                && triple
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+        if is_sidecar && validate_daemon_binary_path(&path).is_ok() {
+            candidates.push(path);
+        }
+    }
+    candidates.sort();
+    if let Some(first) = candidates.into_iter().next() {
+        return Ok(first);
+    }
+
+    Err(KraitError::NotFound(format!(
+        "sibling kraitd binary not found in {}",
+        dir.display()
+    )))
+}
+
+fn handle_repair_tampering(
+    kind: TamperKind,
+    target: &str,
+    platform: &PlatformBundle,
+) -> ElevatedResponse {
+    if target.trim().is_empty() || target.len() > MAX_FIELD_BYTES || has_control_char(target) {
+        return invalid_input_response(
+            "tamper repair target must be non-empty, <= 4096 bytes, and contain no control characters",
+        );
+    }
+
+    if kind == TamperKind::HostsHijack && targets_localhost_hosts_entry(target) {
+        return error_from_krait(KraitError::SafetyViolation {
+            reason: LocalizedText::new("safety.protected_path").with_param("target", target),
+        });
+    }
+
+    match platform.tamper.repair_tampering(kind, target) {
+        Ok(result) => ElevatedResponse::TamperingRepaired { result },
+        Err(err) => error_from_krait(err),
+    }
+}
+
+fn targets_localhost_hosts_entry(target: &str) -> bool {
+    const PROTECTED_LOCALHOST_TOKENS: &[&str] = &[
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+        "broadcasthost",
+    ];
+    target.split_whitespace().any(|tok| {
+        let norm = tok.trim().trim_end_matches('.').to_ascii_lowercase();
+        PROTECTED_LOCALHOST_TOKENS.contains(&norm.as_str()) || norm.ends_with(".localhost")
+    })
 }
 
 fn handle_scan_process_memory(

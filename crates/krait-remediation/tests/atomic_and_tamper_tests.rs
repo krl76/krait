@@ -1,0 +1,652 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+use krait_common::error::{KraitError, KraitResult};
+use krait_common::guard::{
+    AtomicRemediationPlan, AtomicRemediationStep, AtomicRemediationTarget, TamperFinding,
+    TamperKind, TamperRepairResult, TamperSeverity,
+};
+use krait_common::i18n::LocalizedText;
+use krait_common::models::{
+    ProcessControlAction, ProcessInfo, StartupEntry, StartupImpact, StartupOrigin, StartupScope,
+};
+use krait_common::security::SignatureStatus;
+use krait_common::store::LocalStore;
+use krait_engine::quarantine::QuarantineVault;
+use krait_platform::PlatformBundle;
+use krait_platform::mock::MockPlatform;
+use krait_platform::traits::{ProcessBackend, StartupBackend, TamperBackend};
+use krait_remediation::atomic::{build_atomic_remediation_plan, execute_atomic_remediation};
+use krait_remediation::tamper::TamperAuditor;
+use tempfile::TempDir;
+
+fn test_tempdir() -> TempDir {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(base).expect("create target tmpdir");
+    tempfile::Builder::new()
+        .prefix("krait-atomic-tamper-")
+        .tempdir_in(base)
+        .expect("create tempdir in CARGO_TARGET_TMPDIR")
+}
+
+fn sample_process(
+    pid: u32,
+    parent_pid: Option<u32>,
+    name: &str,
+    exe: Option<PathBuf>,
+) -> ProcessInfo {
+    ProcessInfo {
+        pid,
+        parent_pid,
+        name: name.to_string(),
+        exe_path: exe,
+        cpu_percent: 25.0,
+        memory_bytes: 32 * 1024 * 1024,
+        disk_write_bytes_per_sec: 0,
+        disk_written_total_bytes: 0,
+        is_frozen: false,
+        is_throttled: false,
+        is_protected: false,
+        hogs: Vec::new(),
+    }
+}
+
+fn sample_startup(id: &str, name: &str, exe: &Path, enabled: bool) -> StartupEntry {
+    StartupEntry {
+        id: id.to_string(),
+        name: name.to_string(),
+        command: format!("\"{}\" --hidden", exe.display()),
+        executable_path: Some(exe.to_path_buf()),
+        declared_publisher: None,
+        verified_signature: false,
+        signature_status: SignatureStatus::Unsigned,
+        origin: StartupOrigin::UserTempOrDownloads,
+        impact: StartupImpact::High,
+        impact_is_estimate: true,
+        scope: StartupScope::User,
+        source_kind: "registry_run".to_string(),
+        source_location: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
+        enabled,
+        requires_elevation: false,
+    }
+}
+
+struct RecordingPlatform {
+    events: Arc<Mutex<Vec<String>>>,
+    watched_binary: PathBuf,
+    tamper_findings: Vec<TamperFinding>,
+    exited_pids: Vec<u32>,
+}
+
+impl RecordingPlatform {
+    fn record(&self, event: impl Into<String>) {
+        if let Ok(mut guard) = self.events.lock() {
+            guard.push(event.into());
+        }
+    }
+}
+
+impl ProcessBackend for RecordingPlatform {
+    fn list_processes(&self) -> KraitResult<Vec<ProcessInfo>> {
+        Ok(Vec::new())
+    }
+
+    fn apply_control(
+        &self,
+        pid: u32,
+        _name: &str,
+        action: ProcessControlAction,
+    ) -> KraitResult<()> {
+        if self.exited_pids.contains(&pid) {
+            return Err(KraitError::NotFound(format!("pid {pid} exited")));
+        }
+        let binary_present = self.watched_binary.exists();
+        match action {
+            ProcessControlAction::Freeze => {
+                self.record(format!("freeze:{pid}:binary_present={binary_present}"));
+            }
+            ProcessControlAction::Terminate => {
+                self.record(format!("terminate:{pid}:binary_present={binary_present}"));
+            }
+            other => {
+                self.record(format!("control:{pid}:{other:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn reveal_path(&self, _path: &Path) -> KraitResult<()> {
+        Ok(())
+    }
+}
+
+impl StartupBackend for RecordingPlatform {
+    fn list_startup_entries(&self) -> KraitResult<Vec<StartupEntry>> {
+        Ok(Vec::new())
+    }
+
+    fn set_startup_enabled(&self, entry: &StartupEntry, enabled: bool) -> KraitResult<String> {
+        let binary_present = self.watched_binary.exists();
+        self.record(format!(
+            "startup:{}:enabled={enabled}:binary_present={binary_present}",
+            entry.id
+        ));
+        Ok(serde_json::json!({ "kind": "mock", "id": entry.id, "enabled": enabled }).to_string())
+    }
+}
+
+impl TamperBackend for RecordingPlatform {
+    fn audit_tampering(&self) -> KraitResult<Vec<TamperFinding>> {
+        let binary_present = self.watched_binary.exists();
+        self.record(format!("tamper_audit:binary_present={binary_present}"));
+        Ok(self.tamper_findings.clone())
+    }
+
+    fn repair_tampering(&self, kind: TamperKind, target: &str) -> KraitResult<TamperRepairResult> {
+        self.record(format!("tamper_repair:{kind:?}:{target}"));
+        Ok(TamperRepairResult {
+            finding_id: target.to_string(),
+            repaired: true,
+            detail: LocalizedText::new("tamper.repaired_hosts_line"),
+        })
+    }
+}
+
+fn bundle_with_recording(recording: Arc<RecordingPlatform>) -> PlatformBundle {
+    let mut bundle = MockPlatform::new().into_bundle();
+    bundle.processes = recording.clone();
+    bundle.startup = recording.clone();
+    bundle.tamper = recording;
+    bundle
+}
+
+#[test]
+fn test_atomic_remediation_executes_exact_five_step_order_for_watchdog_pair() {
+    let dir = test_tempdir();
+    let binary_path = dir.path().join("synthetic_miner_watchdog.bin");
+    let unrelated_path = dir.path().join("innocent_editor.bin");
+    fs::write(
+        &binary_path,
+        b"synthetic-benign-miner-payload-for-atomic-test",
+    )
+    .expect("write synthetic binary");
+    fs::write(&unrelated_path, b"benign-editor").expect("write unrelated binary");
+
+    let processes = vec![
+        sample_process(
+            2000,
+            Some(500),
+            "miner_parent.exe",
+            Some(binary_path.clone()),
+        ),
+        sample_process(
+            2001,
+            Some(2000),
+            "miner_child.exe",
+            Some(binary_path.clone()),
+        ),
+        sample_process(
+            2002,
+            Some(777),
+            "miner_watchdog.exe",
+            Some(binary_path.clone()),
+        ),
+        sample_process(3000, Some(500), "editor.exe", Some(unrelated_path.clone())),
+        // Critical OS child under root must be excluded from plan automatically.
+        sample_process(4, Some(2000), "System", None),
+    ];
+
+    let matching_startup = sample_startup("run:miner", "MinerAutostart", &binary_path, true);
+    let already_disabled_startup =
+        sample_startup("run:miner_disabled", "MinerDisabled", &binary_path, false);
+    let unrelated_startup = sample_startup("run:editor", "EditorAutostart", &unrelated_path, true);
+
+    let plan = build_atomic_remediation_plan(
+        2000,
+        &processes,
+        &[
+            matching_startup.clone(),
+            already_disabled_startup,
+            unrelated_startup,
+        ],
+    )
+    .expect("build atomic plan");
+
+    let planned_pids: Vec<u32> = plan.process_tree.iter().map(|t| t.pid).collect();
+    assert_eq!(planned_pids, vec![2000, 2001, 2002]);
+    assert_eq!(plan.matching_startup_entries.len(), 1);
+    assert_eq!(plan.matching_startup_entries[0].id, "run:miner");
+    assert_eq!(plan.binaries_to_quarantine.len(), 1);
+
+    let tamper_finding = TamperFinding {
+        id: "tamper:hosts:virustotal.com:0.0.0.0".to_string(),
+        kind: TamperKind::HostsHijack,
+        severity: TamperSeverity::Critical,
+        target: "0.0.0.0 virustotal.com".to_string(),
+        repairable: true,
+        summary: LocalizedText::new("tamper.hosts_hijack")
+            .with_param("domain", "virustotal.com")
+            .with_param("ip", "0.0.0.0"),
+        technical_detail: "0.0.0.0 virustotal.com".to_string(),
+    };
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recording = Arc::new(RecordingPlatform {
+        events: events.clone(),
+        watched_binary: binary_path.clone(),
+        tamper_findings: vec![tamper_finding.clone()],
+        exited_pids: Vec::new(),
+    });
+    let bundle = bundle_with_recording(recording);
+
+    let store = LocalStore::open(&dir.path().join("krait.db")).expect("open store");
+    let vault =
+        QuarantineVault::open(&dir.path().join("vault"), bundle.secrets.clone()).expect("vault");
+
+    let report = execute_atomic_remediation(&plan, &bundle, None, &vault, &store)
+        .expect("execute atomic remediation");
+
+    assert_eq!(
+        report.steps_executed,
+        vec![
+            AtomicRemediationStep::FreezeTree,
+            AtomicRemediationStep::RemovePersistence,
+            AtomicRemediationStep::QuarantineBinaries,
+            AtomicRemediationStep::TerminateTree,
+            AtomicRemediationStep::AuditTampering,
+        ]
+    );
+    assert_eq!(report.frozen_pids, vec![2000, 2001, 2002]);
+    assert_eq!(report.disabled_startup_ids, vec!["run:miner".to_string()]);
+    assert_eq!(report.quarantined_ids.len(), 1);
+    assert_eq!(report.terminated_pids, vec![2000, 2001, 2002]);
+    assert_eq!(report.tamper_findings, vec![tamper_finding]);
+    assert!(report.warnings.is_empty());
+
+    // Original binary must have been removed into encrypted quarantine; unrelated binary untouched.
+    assert!(!binary_path.exists());
+    assert!(unrelated_path.exists());
+    assert_eq!(
+        store
+            .list_quarantine_entries()
+            .expect("list quarantine")
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .take_startup_undo("run:miner")
+            .expect("startup undo")
+            .is_some()
+    );
+
+    // Exact causal ordering check:
+    // 1) ALL 3 PIDs frozen while binary still exists
+    // 2) Startup entry disabled while binary still exists
+    // 3) Binary quarantined BEFORE any PID is terminated (binary_present=false at terminate!)
+    // 4) ALL 3 PIDs terminated
+    // 5) Tamper audit runs strictly last
+    let log = events.lock().expect("events lock").clone();
+    assert_eq!(
+        log,
+        vec![
+            "freeze:2000:binary_present=true",
+            "freeze:2001:binary_present=true",
+            "freeze:2002:binary_present=true",
+            "startup:run:miner:enabled=false:binary_present=true",
+            "terminate:2000:binary_present=false",
+            "terminate:2001:binary_present=false",
+            "terminate:2002:binary_present=false",
+            "tamper_audit:binary_present=false",
+        ]
+    );
+}
+
+#[test]
+fn test_atomic_remediation_refuses_critical_os_process_before_touching_anything() {
+    let dir = test_tempdir();
+    let binary_path = dir.path().join("should_not_be_touched.bin");
+    fs::write(&binary_path, b"untouched").expect("write binary");
+
+    let store = LocalStore::open(&dir.path().join("krait.db")).expect("open store");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recording = Arc::new(RecordingPlatform {
+        events: events.clone(),
+        watched_binary: binary_path.clone(),
+        tamper_findings: Vec::new(),
+        exited_pids: Vec::new(),
+    });
+    let bundle = bundle_with_recording(recording);
+    let vault =
+        QuarantineVault::open(&dir.path().join("vault"), bundle.secrets.clone()).expect("vault");
+
+    // 1. Planning against critical OS PIDs/names must immediately fail closed with SafetyViolation.
+    let critical_procs = vec![
+        sample_process(1, None, "init", None),
+        sample_process(600, Some(4), "lsass.exe", None),
+        sample_process(601, Some(4), "csrss.exe", None),
+    ];
+    for pid in [1_u32, 600, 601] {
+        let err = build_atomic_remediation_plan(pid, &critical_procs, &[])
+            .expect_err("critical OS root must fail");
+        assert!(
+            matches!(err, KraitError::SafetyViolation { .. }),
+            "expected SafetyViolation for pid {pid}, got {err:?}"
+        );
+    }
+
+    // 2. Executing a hand-crafted plan containing ANY critical OS target must fail with ZERO side effects.
+    for (crit_pid, crit_name) in [(1_u32, "init"), (600, "lsass.exe"), (601, "csrss.exe")] {
+        let plan = AtomicRemediationPlan {
+            root_pid: 2000,
+            process_tree: vec![
+                AtomicRemediationTarget {
+                    pid: 2000,
+                    name: "miner.exe".to_string(),
+                    exe_path: Some(binary_path.clone()),
+                },
+                AtomicRemediationTarget {
+                    pid: crit_pid,
+                    name: crit_name.to_string(),
+                    exe_path: None,
+                },
+            ],
+            matching_startup_entries: vec![sample_startup(
+                "run:miner",
+                "Miner",
+                &binary_path,
+                true,
+            )],
+            binaries_to_quarantine: vec![binary_path.clone()],
+        };
+
+        let err = execute_atomic_remediation(&plan, &bundle, None, &vault, &store)
+            .expect_err("critical OS target in plan must be rejected");
+        assert!(
+            matches!(err, KraitError::SafetyViolation { .. }),
+            "expected SafetyViolation for ({crit_pid}, {crit_name}), got {err:?}"
+        );
+    }
+
+    // 3. Empty process_tree must fail with InvalidInput and zero side effects.
+    let empty_plan = AtomicRemediationPlan {
+        root_pid: 2000,
+        process_tree: Vec::new(),
+        matching_startup_entries: vec![sample_startup("run:miner", "Miner", &binary_path, true)],
+        binaries_to_quarantine: vec![binary_path.clone()],
+    };
+    let err = execute_atomic_remediation(&empty_plan, &bundle, None, &vault, &store)
+        .expect_err("empty plan must be rejected");
+    assert!(matches!(err, KraitError::InvalidInput(_)));
+
+    // Verify ZERO side effects happened across all rejected calls.
+    assert!(events.lock().expect("events").is_empty());
+    assert!(binary_path.exists());
+    assert!(
+        store
+            .list_quarantine_entries()
+            .expect("list quarantine")
+            .is_empty()
+    );
+}
+
+#[test]
+fn test_tamper_auditor_routes_elevation_required_through_launcher() {
+    let mock = MockPlatform::new();
+    let finding = TamperFinding {
+        id: "tamper:hosts:virustotal.com:0.0.0.0".to_string(),
+        kind: TamperKind::HostsHijack,
+        severity: TamperSeverity::Critical,
+        target: "0.0.0.0 virustotal.com".to_string(),
+        repairable: true,
+        summary: LocalizedText::new("tamper.hosts_hijack")
+            .with_param("domain", "virustotal.com")
+            .with_param("ip", "0.0.0.0"),
+        technical_detail: "0.0.0.0 virustotal.com".to_string(),
+    };
+    let expected_result = TamperRepairResult {
+        finding_id: finding.id.clone(),
+        repaired: true,
+        detail: LocalizedText::new("tamper.repaired_hosts_line"),
+    };
+
+    mock.configure(|state| {
+        state.is_elevated = false;
+        state.tamper_repair_requires_elevation = true;
+        state.tamper_findings = vec![finding.clone()];
+        state
+            .elevation_responses
+            .push_back(ElevatedResponse::TamperingRepaired {
+                result: expected_result.clone(),
+            });
+    });
+
+    let bundle = mock.clone().into_bundle();
+
+    // Audit returns findings cleanly.
+    let audited = TamperAuditor::audit(&bundle).expect("audit tampering");
+    assert_eq!(audited, vec![finding]);
+
+    // Validation rejects empty, overlong, and control-char targets before touching backend/launcher.
+    assert!(matches!(
+        TamperAuditor::repair(
+            &bundle,
+            Some(&*bundle.elevation),
+            TamperKind::HostsHijack,
+            "   "
+        ),
+        Err(KraitError::InvalidInput(_))
+    ));
+    let overlong = "a".repeat(4097);
+    assert!(matches!(
+        TamperAuditor::repair(
+            &bundle,
+            Some(&*bundle.elevation),
+            TamperKind::HostsHijack,
+            &overlong
+        ),
+        Err(KraitError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        TamperAuditor::repair(
+            &bundle,
+            Some(&*bundle.elevation),
+            TamperKind::HostsHijack,
+            "0.0.0.0\nvirustotal.com"
+        ),
+        Err(KraitError::InvalidInput(_))
+    ));
+    assert!(mock.snapshot().elevated_requests.is_empty());
+
+    // Without launcher, ElevationRequired propagates.
+    let err = TamperAuditor::repair(
+        &bundle,
+        None,
+        TamperKind::HostsHijack,
+        "0.0.0.0 virustotal.com",
+    )
+    .expect_err("must require elevation when launcher is None");
+    assert!(matches!(err, KraitError::ElevationRequired { .. }));
+
+    // With launcher, routes through ElevatedRequest::RepairTampering.
+    let repaired = TamperAuditor::repair(
+        &bundle,
+        Some(&*bundle.elevation),
+        TamperKind::HostsHijack,
+        "0.0.0.0 virustotal.com",
+    )
+    .expect("elevated tamper repair");
+    assert_eq!(repaired, expected_result);
+    assert_eq!(
+        mock.snapshot().elevated_requests,
+        vec![ElevatedRequest::RepairTampering {
+            kind: TamperKind::HostsHijack,
+            target: "0.0.0.0 virustotal.com".to_string(),
+        }]
+    );
+
+    // Localhost entries must fail closed with SafetyViolation before touching backend/launcher.
+    let localhost_err = TamperAuditor::repair(
+        &bundle,
+        Some(&*bundle.elevation),
+        TamperKind::HostsHijack,
+        "127.0.0.1 localhost",
+    )
+    .expect_err("localhost hosts repair must fail closed");
+    assert!(matches!(localhost_err, KraitError::SafetyViolation { .. }));
+    assert_eq!(mock.snapshot().elevated_requests.len(), 1);
+}
+
+#[test]
+fn test_atomic_remediation_ignores_exited_child_and_warns_on_protected_binary_without_leaving_frozen_tree()
+ {
+    let dir = test_tempdir();
+    let binary_path = dir.path().join("miner_payload.bin");
+    fs::write(&binary_path, b"synthetic-miner-bytes").expect("write payload");
+
+    let protected_path = if cfg!(windows) {
+        PathBuf::from(r"C:\Windows\System32\cmd.exe")
+    } else {
+        PathBuf::from("/usr/bin/env")
+    };
+
+    let plan = AtomicRemediationPlan {
+        root_pid: 4100,
+        process_tree: vec![
+            AtomicRemediationTarget {
+                pid: 4100,
+                name: "miner.exe".to_string(),
+                exe_path: Some(binary_path.clone()),
+            },
+            AtomicRemediationTarget {
+                pid: 4101,
+                name: "miner_exited_child.exe".to_string(),
+                exe_path: Some(binary_path.clone()),
+            },
+        ],
+        matching_startup_entries: Vec::new(),
+        binaries_to_quarantine: vec![protected_path, binary_path.clone()],
+    };
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recording = Arc::new(RecordingPlatform {
+        events: events.clone(),
+        watched_binary: binary_path.clone(),
+        tamper_findings: Vec::new(),
+        exited_pids: vec![4101],
+    });
+    let bundle = bundle_with_recording(recording);
+    let store = LocalStore::open(&dir.path().join("krait.db")).expect("open store");
+    let vault =
+        QuarantineVault::open(&dir.path().join("vault"), bundle.secrets.clone()).expect("vault");
+
+    let report = execute_atomic_remediation(&plan, &bundle, None, &vault, &store)
+        .expect("execute atomic remediation");
+
+    assert_eq!(report.steps_executed.len(), 5);
+    assert_eq!(report.frozen_pids, vec![4100]);
+    assert_eq!(report.terminated_pids, vec![4100]);
+    assert_eq!(report.quarantined_ids.len(), 1);
+    assert!(!binary_path.exists());
+    // Protected binary was refused safely with a step-3 warning, without aborting Step 4 TerminateTree.
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(report.warnings[0].key, "atomic.warning_step_partial");
+    assert_eq!(
+        report.warnings[0].params.get("step").map(String::as_str),
+        Some("3")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_atomic_remediation_windows_locked_binary_retries_after_terminate() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    struct LockReleasingPlatform {
+        lock_handle: Arc<Mutex<Option<fs::File>>>,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ProcessBackend for LockReleasingPlatform {
+        fn list_processes(&self) -> KraitResult<Vec<ProcessInfo>> {
+            Ok(Vec::new())
+        }
+
+        fn apply_control(
+            &self,
+            pid: u32,
+            _name: &str,
+            action: ProcessControlAction,
+        ) -> KraitResult<()> {
+            if let Ok(mut ev) = self.events.lock() {
+                ev.push(format!("{action:?}:{pid}"));
+            }
+            if action == ProcessControlAction::Terminate
+                && let Ok(mut guard) = self.lock_handle.lock()
+            {
+                // Simulates Windows releasing the executable image lock on process termination.
+                guard.take();
+            }
+            Ok(())
+        }
+
+        fn reveal_path(&self, _path: &Path) -> KraitResult<()> {
+            Ok(())
+        }
+    }
+
+    let dir = test_tempdir();
+    let binary_path = dir.path().join("locked_miner.exe");
+    fs::write(&binary_path, b"synthetic-locked-windows-binary").expect("write locked binary");
+
+    // Open with FILE_SHARE_READ | FILE_SHARE_WRITE (omitting FILE_SHARE_DELETE) so `remove_file`
+    // fails with ERROR_SHARING_VIOLATION while frozen, then succeeds once Terminate drops it.
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2)
+        .open(&binary_path)
+        .expect("lock binary against delete");
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let proc_backend = Arc::new(LockReleasingPlatform {
+        lock_handle: Arc::new(Mutex::new(Some(lock_file))),
+        events: events.clone(),
+    });
+    let mut bundle = MockPlatform::new().into_bundle();
+    bundle.processes = proc_backend;
+
+    let store = LocalStore::open(&dir.path().join("krait.db")).expect("open store");
+    let vault =
+        QuarantineVault::open(&dir.path().join("vault"), bundle.secrets.clone()).expect("vault");
+
+    let plan = AtomicRemediationPlan {
+        root_pid: 5100,
+        process_tree: vec![AtomicRemediationTarget {
+            pid: 5100,
+            name: "locked_miner.exe".to_string(),
+            exe_path: Some(binary_path.clone()),
+        }],
+        matching_startup_entries: Vec::new(),
+        binaries_to_quarantine: vec![binary_path.clone()],
+    };
+
+    let report = execute_atomic_remediation(&plan, &bundle, None, &vault, &store)
+        .expect("execute atomic remediation with locked Windows binary");
+
+    assert_eq!(report.steps_executed.len(), 5);
+    assert_eq!(report.frozen_pids, vec![5100]);
+    assert_eq!(report.terminated_pids, vec![5100]);
+    assert_eq!(report.quarantined_ids.len(), 1);
+    assert!(report.warnings.is_empty());
+    assert!(!binary_path.exists());
+    assert_eq!(
+        store
+            .list_quarantine_entries()
+            .expect("list quarantine")
+            .len(),
+        1
+    );
+}

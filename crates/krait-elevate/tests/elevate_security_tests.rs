@@ -6,12 +6,15 @@ use std::sync::Arc;
 
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
 use krait_common::error::KraitResult;
+use krait_common::guard::{ServiceAction, TamperFinding, TamperKind, TamperSeverity};
+use krait_common::i18n::LocalizedText;
 use krait_common::models::{
     ProcessControlAction, SleepBlocker, SmartHealth, StartupEntry, StartupImpact, StartupOrigin,
     StartupScope,
 };
 use krait_elevate::dispatch::{
-    MAX_REQUEST_BYTES, handle_request, parse_request_bytes, run_file_exchange,
+    MAX_REQUEST_BYTES, handle_request, handle_request_with_daemon_path, parse_request_bytes,
+    run_file_exchange,
 };
 use krait_platform::mock::MockPlatform;
 use krait_platform::traits::{MemoryChunk, StartupBackend};
@@ -753,4 +756,156 @@ fn test_elevate_scan_process_memory_bounds_and_yara_match() {
     );
     let parsed: ElevatedResponse = serde_json::from_slice(&disk_resp).expect("parse ram response");
     assert_eq!(parsed, resp);
+}
+
+#[test]
+fn test_elevate_service_management_and_tamper_repair_validation() {
+    // 1. Unknown fields on ManageDaemonService (including arbitrary binary_path injection)
+    //    and RepairTampering must be rejected strictly at parse time.
+    let bad_json_payloads = [
+        r#"{"type":"ManageDaemonService","action":"InstallAndStart","binary_path":"C:\\evil.exe"}"#,
+        r#"{"type":"ManageDaemonService","action":"StopAndUninstall","extra":true}"#,
+        r#"{"type":"RepairTampering","kind":"HostsHijack","target":"0.0.0.0 virustotal.com","extra":1}"#,
+    ];
+    for payload in bad_json_payloads {
+        let resp = parse_request_bytes(payload.as_bytes())
+            .expect_err(&format!("expected unknown field rejected: {payload}"));
+        match resp {
+            ElevatedResponse::Error { code, .. } => assert_eq!(code, "invalid_input"),
+            other => panic!("expected invalid_input for {payload}, got {other:?}"),
+        }
+    }
+
+    let mock = MockPlatform::new();
+    let finding = TamperFinding {
+        id: "tamper:hosts:virustotal.com:0.0.0.0".to_string(),
+        kind: TamperKind::HostsHijack,
+        severity: TamperSeverity::Critical,
+        target: "0.0.0.0 virustotal.com".to_string(),
+        repairable: true,
+        summary: LocalizedText::new("tamper.hosts_hijack")
+            .with_param("domain", "virustotal.com")
+            .with_param("ip", "0.0.0.0"),
+        technical_detail: "0.0.0.0 virustotal.com".to_string(),
+    };
+    mock.configure(|state| {
+        state.is_elevated = true;
+        state.tamper_findings = vec![finding.clone()];
+    });
+    let bundle = mock.clone().into_bundle();
+
+    // 2. RepairTampering rejects invalid targets (empty, overlong, control chars).
+    let overlong = "x".repeat(4097);
+    for bad_target in ["", "   ", overlong.as_str(), "0.0.0.0\nvirustotal.com"] {
+        let resp = handle_request(
+            ElevatedRequest::RepairTampering {
+                kind: TamperKind::HostsHijack,
+                target: bad_target.to_string(),
+            },
+            &bundle,
+        );
+        match resp {
+            ElevatedResponse::Error { code, .. } => assert_eq!(code, "invalid_input"),
+            other => panic!("expected invalid_input for {bad_target:?}, got {other:?}"),
+        }
+    }
+
+    // 3. RepairTampering rejects HostsHijack targeting localhost / ip6-localhost / ip6-loopback
+    //    as SafetyViolation without invoking the platform backend.
+    for protected_target in [
+        "127.0.0.1 localhost",
+        "::1 ip6-localhost",
+        "::1 ip6-loopback",
+        "LOCALHOST",
+    ] {
+        let resp = handle_request(
+            ElevatedRequest::RepairTampering {
+                kind: TamperKind::HostsHijack,
+                target: protected_target.to_string(),
+            },
+            &bundle,
+        );
+        match resp {
+            ElevatedResponse::Error { code, .. } => assert_eq!(code, "safety_violation"),
+            other => panic!("expected safety_violation for {protected_target}, got {other:?}"),
+        }
+    }
+    assert!(mock.snapshot().tamper_repairs.is_empty());
+
+    // 4. Valid RepairTampering dispatches cleanly to MockPlatform.
+    let repair_resp = handle_request(
+        ElevatedRequest::RepairTampering {
+            kind: TamperKind::HostsHijack,
+            target: "0.0.0.0 virustotal.com".to_string(),
+        },
+        &bundle,
+    );
+    match repair_resp {
+        ElevatedResponse::TamperingRepaired { result } => {
+            assert!(result.repaired);
+            assert_eq!(result.finding_id, finding.id);
+        }
+        other => panic!("expected TamperingRepaired, got {other:?}"),
+    }
+    assert_eq!(
+        mock.snapshot().tamper_repairs,
+        vec![(
+            TamperKind::HostsHijack,
+            "0.0.0.0 virustotal.com".to_string()
+        )]
+    );
+
+    // 5. ManageDaemonService dispatches InstallAndStart and StopAndUninstall cleanly against MockPlatform.
+    let dir = test_tempdir();
+    let missing_daemon = dir.path().join("does_not_exist.exe");
+    let missing_resp = handle_request_with_daemon_path(
+        ElevatedRequest::ManageDaemonService {
+            action: ServiceAction::InstallAndStart,
+        },
+        &bundle,
+        Some(&missing_daemon),
+    );
+    assert!(matches!(
+        missing_resp,
+        ElevatedResponse::Error { ref code, .. } if code == "not_found"
+    ));
+
+    let fake_daemon = dir.path().join(if cfg!(windows) {
+        "kraitd.exe"
+    } else {
+        "kraitd"
+    });
+    fs::write(&fake_daemon, b"synthetic-kraitd-stub").expect("write synthetic daemon stub");
+
+    let install_resp = handle_request_with_daemon_path(
+        ElevatedRequest::ManageDaemonService {
+            action: ServiceAction::InstallAndStart,
+        },
+        &bundle,
+        Some(&fake_daemon),
+    );
+    assert_eq!(
+        install_resp,
+        ElevatedResponse::ServiceManaged {
+            installed: true,
+            running: true,
+        }
+    );
+    assert_eq!(mock.snapshot().service_installed_binary, Some(fake_daemon));
+
+    let uninstall_resp = handle_request_with_daemon_path(
+        ElevatedRequest::ManageDaemonService {
+            action: ServiceAction::StopAndUninstall,
+        },
+        &bundle,
+        None,
+    );
+    assert_eq!(
+        uninstall_resp,
+        ElevatedResponse::ServiceManaged {
+            installed: false,
+            running: false,
+        }
+    );
+    assert_eq!(mock.snapshot().service_installed_binary, None);
 }

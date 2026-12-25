@@ -1963,6 +1963,7 @@ dependencies = [
  "blake3",
  "jwalk",
  "krait-common",
+ "krait-engine",
  "krait-platform",
  "same-file",
  "serde_json",
