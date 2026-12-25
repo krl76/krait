@@ -16,7 +16,7 @@ import {
   Snowflake,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { kraitApi } from "../api/tauri";
@@ -137,24 +137,53 @@ export function NetPrivacyPage({
 
   const effectiveClipperAlerts = externalClipperAlerts ?? localClipperAlerts;
   const effectiveFolderAlerts = externalFolderAlerts ?? localFolderAlerts;
+  const shouldFetchLocalAlerts =
+    externalClipperAlerts === undefined && externalFolderAlerts === undefined;
+
+  const mountedRef = useRef(true);
+  const auditAutoLoadedRef = useRef(false);
+  const connReqSeqRef = useRef(0);
+  const auditReqSeqRef = useRef(0);
+  const mediaReqSeqRef = useRef(0);
+  const privacySettingsRef = useRef<PrivacySettings>(DEFAULT_PRIVACY_SETTINGS);
+  const privacySaveSeqRef = useRef(0);
+
+  const setPrivacySettingsTracked = useCallback((next: PrivacySettings) => {
+    privacySettingsRef.current = next;
+    setPrivacySettings(next);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadConnections = useCallback(
     async (silent = false) => {
+      const seq = ++connReqSeqRef.current;
       if (!silent) {
         setConnLoading(true);
       }
       setConnError(null);
       try {
         const items = await kraitApi.listNetworkConnections();
+        if (!mountedRef.current || seq !== connReqSeqRef.current) {
+          return;
+        }
         setConnections(items);
       } catch (err) {
+        if (!mountedRef.current || seq !== connReqSeqRef.current) {
+          return;
+        }
         setConnError(
           t("netwatch.load_failed", {
             detail: formatErrorDetail(err, t("error.unknown")),
           }),
         );
       } finally {
-        if (!silent) {
+        if (!silent && mountedRef.current && seq === connReqSeqRef.current) {
           setConnLoading(false);
         }
       }
@@ -163,58 +192,86 @@ export function NetPrivacyPage({
   );
 
   const loadNetworkAudit = useCallback(async () => {
+    const seq = ++auditReqSeqRef.current;
     setAuditLoading(true);
     setAuditError(null);
     try {
       const findings = await kraitApi.auditNetworkConfig();
+      if (!mountedRef.current || seq !== auditReqSeqRef.current) {
+        return;
+      }
       setAuditFindings(findings);
       setAuditLoaded(true);
     } catch (err) {
+      if (!mountedRef.current || seq !== auditReqSeqRef.current) {
+        return;
+      }
       setAuditError(
         t("net_audit.load_failed", {
           detail: formatErrorDetail(err, t("error.unknown")),
         }),
       );
     } finally {
-      setAuditLoading(false);
+      if (mountedRef.current && seq === auditReqSeqRef.current) {
+        setAuditLoading(false);
+      }
     }
   }, [t]);
 
   const loadMediaUsage = useCallback(async () => {
+    const seq = ++mediaReqSeqRef.current;
     setMediaLoading(true);
     setMediaError(null);
     try {
       const entries = await kraitApi.listMediaUsage();
+      if (!mountedRef.current || seq !== mediaReqSeqRef.current) {
+        return;
+      }
       setMediaUsage(entries);
     } catch (err) {
+      if (!mountedRef.current || seq !== mediaReqSeqRef.current) {
+        return;
+      }
       setMediaError(
         t("privacy.media_load_failed", {
           detail: formatErrorDetail(err, t("error.unknown")),
         }),
       );
     } finally {
-      setMediaLoading(false);
+      if (mountedRef.current && seq === mediaReqSeqRef.current) {
+        setMediaLoading(false);
+      }
     }
   }, [t]);
 
   const loadPrivacyData = useCallback(async () => {
+    const saveSeqAtStart = privacySaveSeqRef.current;
     await Promise.all([
       loadMediaUsage(),
       kraitApi
         .getPrivacySettings()
-        .then((loaded) => setPrivacySettings(loaded))
+        .then((loaded) => {
+          if (
+            mountedRef.current &&
+            privacySaveSeqRef.current === saveSeqAtStart
+          ) {
+            setPrivacySettingsTracked(loaded);
+          }
+        })
         .catch(() => {}),
-      externalClipperAlerts === undefined && externalFolderAlerts === undefined
+      shouldFetchLocalAlerts
         ? kraitApi
             .listPrivacyAlerts()
             .then((snapshot) => {
-              setLocalClipperAlerts(snapshot.clipper_alerts);
-              setLocalFolderAlerts(snapshot.folder_alerts);
+              if (mountedRef.current) {
+                setLocalClipperAlerts(snapshot.clipper_alerts);
+                setLocalFolderAlerts(snapshot.folder_alerts);
+              }
             })
             .catch(() => {})
         : Promise.resolve(),
     ]);
-  }, [externalClipperAlerts, externalFolderAlerts, loadMediaUsage]);
+  }, [shouldFetchLocalAlerts, loadMediaUsage, setPrivacySettingsTracked]);
 
   // Initial connections load + 5s live polling while on connections tab
   useEffect(() => {
@@ -231,14 +288,15 @@ export function NetPrivacyPage({
     return () => window.clearInterval(timer);
   }, [activeTab, pollingPaused, loadConnections]);
 
-  // Load audit or privacy tabs on switch
+  // Load audit once automatically on first tab visit; load privacy data on privacy tab visit
   useEffect(() => {
-    if (activeTab === "audit" && !auditLoaded && !auditLoading) {
+    if (activeTab === "audit" && !auditAutoLoadedRef.current) {
+      auditAutoLoadedRef.current = true;
       void loadNetworkAudit();
     } else if (activeTab === "privacy") {
       void loadPrivacyData();
     }
-  }, [activeTab, auditLoaded, auditLoading, loadNetworkAudit, loadPrivacyData]);
+  }, [activeTab, loadNetworkAudit, loadPrivacyData]);
 
   const filteredConnections = useMemo(() => {
     const query = connSearch.trim().toLowerCase();
@@ -312,58 +370,71 @@ export function NetPrivacyPage({
   };
 
   const persistPrivacySettings = async (next: PrivacySettings) => {
-    const previous = privacySettings;
-    setPrivacySettings(next);
+    const seq = ++privacySaveSeqRef.current;
+    const previous = privacySettingsRef.current;
+    setPrivacySettingsTracked(next);
     setPrivacyBusy(true);
     setPrivacyError(null);
     setPrivacyNotice(null);
     try {
       const saved = await kraitApi.savePrivacySettings(next);
-      setPrivacySettings(saved);
+      if (!mountedRef.current || seq !== privacySaveSeqRef.current) {
+        return;
+      }
+      setPrivacySettingsTracked(saved);
       setPrivacyNotice(t("privacy.settings_saved"));
     } catch (err) {
-      setPrivacySettings(previous);
+      if (!mountedRef.current || seq !== privacySaveSeqRef.current) {
+        return;
+      }
+      setPrivacySettingsTracked(previous);
       setPrivacyError(
         t("privacy.settings_save_failed", {
           detail: formatErrorDetail(err, t("error.unknown")),
         }),
       );
     } finally {
-      setPrivacyBusy(false);
+      if (mountedRef.current && seq === privacySaveSeqRef.current) {
+        setPrivacyBusy(false);
+      }
     }
   };
 
   const handleAddWatchedFolder = async (folder: string) => {
     const trimmed = folder.trim();
-    if (!trimmed || privacySettings.watched_folders.includes(trimmed)) {
+    const current = privacySettingsRef.current;
+    if (!trimmed || current.watched_folders.includes(trimmed)) {
       return;
     }
     setManualFolder("");
     await persistPrivacySettings({
-      ...privacySettings,
-      watched_folders: [...privacySettings.watched_folders, trimmed],
+      ...current,
+      watched_folders: [...current.watched_folders, trimmed],
     });
   };
 
   const handlePickWatchedFolder = async () => {
     try {
       const picked = await kraitApi.pickDirectory();
-      if (picked) {
+      if (picked && mountedRef.current) {
         await handleAddWatchedFolder(picked);
       }
     } catch (err) {
-      setPrivacyError(
-        t("privacy.settings_save_failed", {
-          detail: formatErrorDetail(err, t("error.unknown")),
-        }),
-      );
+      if (mountedRef.current) {
+        setPrivacyError(
+          t("privacy.settings_save_failed", {
+            detail: formatErrorDetail(err, t("error.unknown")),
+          }),
+        );
+      }
     }
   };
 
   const handleRemoveWatchedFolder = async (folder: string) => {
+    const current = privacySettingsRef.current;
     await persistPrivacySettings({
-      ...privacySettings,
-      watched_folders: privacySettings.watched_folders.filter(
+      ...current,
+      watched_folders: current.watched_folders.filter(
         (item) => item !== folder,
       ),
     });
@@ -675,7 +746,7 @@ export function NetPrivacyPage({
             <div className="rounded-2xl border border-slate-200 bg-white p-6 text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
               {t("net_audit.auditing")}
             </div>
-          ) : auditFindings.length === 0 ? (
+          ) : auditLoaded && !auditError && auditFindings.length === 0 ? (
             <div
               role="status"
               className="flex items-center gap-3 rounded-2xl border border-emerald-200 bg-emerald-50/80 p-5 text-sm text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-100"
@@ -686,7 +757,7 @@ export function NetPrivacyPage({
               />
               <span>{t("net_audit.empty")}</span>
             </div>
-          ) : (
+          ) : auditFindings.length > 0 ? (
             <div className="space-y-3">
               {auditFindings.map((finding) => {
                 const expanded = expandedAuditIds.has(finding.id);
@@ -756,7 +827,7 @@ export function NetPrivacyPage({
                 );
               })}
             </div>
-          )}
+          ) : null}
         </section>
       ) : null}
 

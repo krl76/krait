@@ -405,4 +405,206 @@ describe("Wave 3B: NetPrivacyPage & App Leftovers", () => {
       ),
     ).toBeInTheDocument();
   });
+
+  it("test_network_audit_failure_does_not_loop_and_hides_clean_banner", async () => {
+    mockApi.auditNetworkConfig.mockRejectedValueOnce({
+      code: "io",
+      message: { key: "error.io", params: { detail: "net audit unavailable" } },
+    });
+
+    const user = userEvent.setup();
+    render(<NetPrivacyPage />);
+
+    await user.click(screen.getByRole("tab", { name: "Network Audit" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "net audit unavailable",
+      );
+    });
+
+    // Must NOT show the green clean-state banner when audit failed
+    expect(
+      screen.queryByText(
+        "No suspicious proxy, DNS, root certificate, or open-port issues detected.",
+      ),
+    ).not.toBeInTheDocument();
+
+    // Must NOT loop retrying after failure (called exactly once until user manually clicks Run)
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(mockApi.auditNetworkConfig).toHaveBeenCalledTimes(1);
+
+    // Manual retry succeeds and then renders findings cleanly
+    mockApi.auditNetworkConfig.mockResolvedValueOnce([]);
+    await user.click(
+      screen.getByRole("button", { name: "Run Network Audit" }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "No suspicious proxy, DNS, root certificate, or open-port issues detected.",
+        ),
+      ).toBeInTheDocument();
+    });
+    expect(mockApi.auditNetworkConfig).toHaveBeenCalledTimes(2);
+  });
+
+  it("test_incoming_privacy_alerts_do_not_trigger_media_refetch_storm_and_picker_uses_latest_settings", async () => {
+    let resolvePicker!: (path: string | null) => void;
+    mockApi.pickDirectory.mockReturnValueOnce(
+      new Promise<string | null>((resolve) => {
+        resolvePicker = resolve;
+      }),
+    );
+
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <NetPrivacyPage clipperAlerts={[]} folderAlerts={[]} />,
+    );
+
+    await user.click(
+      screen.getByRole("tab", { name: "Privacy & Clipper Guard" }),
+    );
+    await waitFor(() => {
+      expect(screen.getByText("MeetApp")).toBeInTheDocument();
+    });
+    expect(mockApi.listMediaUsage).toHaveBeenCalledTimes(1);
+    expect(mockApi.getPrivacySettings).toHaveBeenCalledTimes(1);
+
+    // Live krait://privacy-alert updates arrive with new array references -> must NOT refetch media/settings
+    rerender(
+      <NetPrivacyPage
+        clipperAlerts={[SAMPLE_CLIPPER_ALERT]}
+        folderAlerts={[]}
+      />,
+    );
+    rerender(
+      <NetPrivacyPage
+        clipperAlerts={[
+          { ...SAMPLE_CLIPPER_ALERT, id: "clipper-2" },
+          SAMPLE_CLIPPER_ALERT,
+        ]}
+        folderAlerts={[]}
+      />,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(mockApi.listMediaUsage).toHaveBeenCalledTimes(1);
+    expect(mockApi.getPrivacySettings).toHaveBeenCalledTimes(1);
+
+    // Open folder picker, toggle clipper ON while picker is open, then resolve picker:
+    // picked folder must merge with latest clipper_guard_enabled=true (no stale closure clobber).
+    await user.click(screen.getByRole("button", { name: "Add folder" }));
+    const clipperToggle = screen.getByRole("checkbox", {
+      name: "Enable Clipboard Crypto-Clipper Guard while Krait is open",
+    });
+    await user.click(clipperToggle);
+    await waitFor(() => {
+      expect(mockApi.savePrivacySettings).toHaveBeenCalledWith({
+        clipper_guard_enabled: true,
+        sensitive_folder_watch_enabled: false,
+        watched_folders: [],
+      });
+    });
+
+    resolvePicker("C:\\Users\\alice\\.ssh");
+    await waitFor(() => {
+      expect(mockApi.savePrivacySettings).toHaveBeenLastCalledWith({
+        clipper_guard_enabled: true,
+        sensitive_folder_watch_enabled: false,
+        watched_folders: ["C:\\Users\\alice\\.ssh"],
+      });
+    });
+  });
+
+  it("test_partial_skip_leftover_cleanup_refreshes_list_and_footprint_switch_clears_stale_state", async () => {
+    mockApi.cleanLeftoverItems.mockResolvedValueOnce({
+      removed_count: 1,
+      freed_bytes: 0,
+      moved_to_trash_bytes: 24 * MIB,
+      skipped_count: 1,
+      skipped_reasons: [{ key: "cleanup.skipped_locked" }],
+    } satisfies CleanupSummary);
+    mockApi.scanOrphanedLeftovers
+      .mockResolvedValueOnce(SAMPLE_LEFTOVER_REPORT)
+      .mockResolvedValueOnce({
+        ...SAMPLE_LEFTOVER_REPORT,
+        orphaned_items: [SAMPLE_LEFTOVER_REPORT.orphaned_items[1]!],
+        total_orphaned_bytes: 40 * MIB,
+      });
+
+    const user = userEvent.setup();
+    render(<StoragePage />);
+
+    await user.click(screen.getByRole("tab", { name: "App Leftovers" }));
+    await user.click(
+      screen.getByRole("button", { name: "Scan for Leftovers" }),
+    );
+    await waitFor(() => {
+      expect(screen.getByText("OldUninstalledTool")).toBeInTheDocument();
+      expect(screen.getByText("LegacyGameLauncher")).toBeInTheDocument();
+    });
+
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "Select leftover C:\\Users\\alice\\AppData\\Roaming\\OldUninstalledTool",
+      }),
+    );
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "Select leftover C:\\Users\\alice\\AppData\\Local\\LegacyGameLauncher",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Move to Trash" }));
+
+    // Partial skip refreshes list in place while preserving CleanupSummaryCard
+    await waitFor(() => {
+      expect(mockApi.scanOrphanedLeftovers).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("Cleanup Summary")).toBeInTheDocument();
+      expect(
+        screen.queryByText("OldUninstalledTool"),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("LegacyGameLauncher")).toBeInTheDocument();
+
+    // Footprint switch: selecting App B after App A fails -> must clear App A's footprint report
+    mockApi.scanOrphanedLeftovers.mockResolvedValueOnce({
+      ...SAMPLE_LEFTOVER_REPORT,
+      installed_apps: [
+        SAMPLE_LEFTOVER_REPORT.installed_apps[0]!,
+        {
+          id: "broken-app",
+          display_name: "Broken App",
+          publisher: null,
+          install_location: null,
+          bundle_id: null,
+        },
+      ],
+    });
+    await user.click(
+      screen.getByRole("button", { name: "Scan for Leftovers" }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Installed App Footprint Inspector" }),
+    );
+
+    const select = await screen.findByLabelText("Select an installed app");
+    await user.selectOptions(select, "acme-editor");
+    await waitFor(() => {
+      expect(
+        screen.getByText("C:\\Users\\alice\\AppData\\Roaming\\AcmeEditor"),
+      ).toBeInTheDocument();
+    });
+
+    mockApi.inspectAppFootprint.mockRejectedValueOnce({
+      code: "not_found",
+      message: { key: "error.not_found", params: { target: "broken-app" } },
+    });
+    await user.selectOptions(select, "broken-app");
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("broken-app");
+    });
+    expect(
+      screen.queryByText("C:\\Users\\alice\\AppData\\Roaming\\AcmeEditor"),
+    ).not.toBeInTheDocument();
+  });
 });

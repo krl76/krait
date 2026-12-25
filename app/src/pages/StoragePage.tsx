@@ -13,7 +13,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { kraitApi } from "../api/tauri";
@@ -264,6 +264,15 @@ export function StoragePage() {
   const [leftoverSummary, setLeftoverSummary] = useState<SummaryState | null>(
     null,
   );
+  const mountedRef = useRef(true);
+  const footprintReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Irreversible permanent deletion confirmation modal
   const [pendingPermanent, setPendingPermanent] =
@@ -745,25 +754,35 @@ export function StoragePage() {
   };
 
   const handleSelectFootprintApp = async (appId: string) => {
+    const seq = ++footprintReqSeqRef.current;
     setSelectedAppId(appId);
     setSelectedLeftoverPaths(new Set());
+    setFootprintReport(null);
     setLeftoverError(null);
     if (!appId) {
-      setFootprintReport(null);
+      setFootprintLoading(false);
       return;
     }
     setFootprintLoading(true);
     try {
       const report = await kraitApi.inspectAppFootprint(appId);
+      if (!mountedRef.current || seq !== footprintReqSeqRef.current) {
+        return;
+      }
       setFootprintReport(report);
     } catch (err) {
+      if (!mountedRef.current || seq !== footprintReqSeqRef.current) {
+        return;
+      }
       setLeftoverError(
         t("leftovers.footprint_failed", {
           detail: formatErrorDetail(err, t("error.unknown")),
         }),
       );
     } finally {
-      setFootprintLoading(false);
+      if (mountedRef.current && seq === footprintReqSeqRef.current) {
+        setFootprintLoading(false);
+      }
     }
   };
 
@@ -867,6 +886,41 @@ export function StoragePage() {
             ),
           };
         });
+      } else if (summary.removed_count > 0) {
+        // Partial skip: refresh the active leftovers view in place without clearing
+        // leftoverSummary so removed items disappear while skipped items remain visible.
+        if (leftoversMode === "orphaned") {
+          try {
+            const refreshed = await kraitApi.scanOrphanedLeftovers();
+            if (mountedRef.current) {
+              setLeftoverReport(refreshed);
+            }
+          } catch (refreshErr) {
+            if (mountedRef.current) {
+              setLeftoverError(
+                t("leftovers.scan_failed", {
+                  detail: formatErrorDetail(refreshErr, t("error.unknown")),
+                }),
+              );
+            }
+          }
+        } else if (selectedAppId) {
+          const seq = ++footprintReqSeqRef.current;
+          try {
+            const refreshed = await kraitApi.inspectAppFootprint(selectedAppId);
+            if (mountedRef.current && seq === footprintReqSeqRef.current) {
+              setFootprintReport(refreshed);
+            }
+          } catch (refreshErr) {
+            if (mountedRef.current && seq === footprintReqSeqRef.current) {
+              setLeftoverError(
+                t("leftovers.footprint_failed", {
+                  detail: formatErrorDetail(refreshErr, t("error.unknown")),
+                }),
+              );
+            }
+          }
+        }
       }
     } catch (err) {
       setLeftoverError(

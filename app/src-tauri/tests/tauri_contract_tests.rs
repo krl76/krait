@@ -1385,6 +1385,22 @@ fn test_wave3b_netwatch_privacy_and_leftovers_handlers() {
             .any(|e| matches!(e, PrivacyAlertEvent::Clipper(_)))
     );
 
+    // Invalid watched_folder must be rejected BEFORE tearing down active watchers or mutating SQLite.
+    let invalid_privacy = PrivacySettings {
+        clipper_guard_enabled: false,
+        sensitive_folder_watch_enabled: true,
+        watched_folders: vec![PathBuf::from("   ")],
+    };
+    let invalid_err = save_privacy_settings_core(&state, invalid_privacy, |_| {})
+        .expect_err("blank watched folder must be rejected");
+    assert_eq!(invalid_err.code, "invalid_input");
+    assert_eq!(
+        get_privacy_settings_core(&state).expect("settings preserved"),
+        enabled_privacy
+    );
+    assert!(state.is_clipper_guard_running());
+    assert!(state.is_sensitive_folder_watcher_running());
+
     // Toggling both OFF stops both watchers immediately with zero lingering threads.
     let disabled_privacy = PrivacySettings::default();
     let saved_off = save_privacy_settings_core(&state, disabled_privacy.clone(), |_| {})

@@ -1679,14 +1679,11 @@ fn sanitize_privacy_settings(settings: PrivacySettings) -> Result<PrivacySetting
     })
 }
 
-fn sync_privacy_watchers_unlocked<F>(
+fn sync_privacy_watchers_unlocked(
     state: &AppState,
     settings: &PrivacySettings,
-    on_event: F,
-) -> Result<(), ApiError>
-where
-    F: Fn(PrivacyAlertEvent) + Send + Sync + 'static,
-{
+    on_event: Arc<dyn Fn(PrivacyAlertEvent) + Send + Sync>,
+) -> Result<(), ApiError> {
     state.stop_privacy_watchers_unlocked();
 
     if !settings.clipper_guard_enabled
@@ -1694,8 +1691,6 @@ where
     {
         return Ok(());
     }
-
-    let on_event: Arc<dyn Fn(PrivacyAlertEvent) + Send + Sync> = Arc::new(on_event);
 
     if settings.clipper_guard_enabled {
         let stop = Arc::new(AtomicBool::new(false));
@@ -1780,7 +1775,7 @@ where
     F: Fn(PrivacyAlertEvent) + Send + Sync + 'static,
 {
     let _lifecycle = lock_mutex(&state.privacy_lifecycle_lock, "privacy_lifecycle_lock")?;
-    sync_privacy_watchers_unlocked(state, settings, on_event)
+    sync_privacy_watchers_unlocked(state, settings, Arc::new(on_event))
 }
 
 pub fn list_network_connections_core(state: &AppState) -> Result<Vec<NetworkConnection>, ApiError> {
@@ -1827,13 +1822,18 @@ pub fn get_privacy_settings_core(state: &AppState) -> Result<PrivacySettings, Ap
     Ok(store.load_privacy_settings()?)
 }
 
-pub fn save_privacy_settings_core<F>(
+fn save_privacy_settings_with_sync<S>(
     state: &AppState,
     settings: PrivacySettings,
-    on_event: F,
+    on_event: Arc<dyn Fn(PrivacyAlertEvent) + Send + Sync>,
+    sync_new: S,
 ) -> Result<PrivacySettings, ApiError>
 where
-    F: Fn(PrivacyAlertEvent) + Send + Sync + 'static,
+    S: FnOnce(
+        &AppState,
+        &PrivacySettings,
+        Arc<dyn Fn(PrivacyAlertEvent) + Send + Sync>,
+    ) -> Result<(), ApiError>,
 {
     let sanitized = sanitize_privacy_settings(settings)?;
     let _lifecycle = lock_mutex(&state.privacy_lifecycle_lock, "privacy_lifecycle_lock")?;
@@ -1845,14 +1845,31 @@ where
         prev
     };
 
-    if let Err(err) = sync_privacy_watchers_unlocked(state, &sanitized, on_event) {
+    if let Err(err) = sync_new(state, &sanitized, Arc::clone(&on_event)) {
         if let Ok(store) = state.store.lock() {
             let _ = store.save_privacy_settings(&previous);
         }
+        let _ = sync_privacy_watchers_unlocked(state, &previous, on_event);
         return Err(err);
     }
 
     Ok(sanitized)
+}
+
+pub fn save_privacy_settings_core<F>(
+    state: &AppState,
+    settings: PrivacySettings,
+    on_event: F,
+) -> Result<PrivacySettings, ApiError>
+where
+    F: Fn(PrivacyAlertEvent) + Send + Sync + 'static,
+{
+    save_privacy_settings_with_sync(
+        state,
+        settings,
+        Arc::new(on_event),
+        sync_privacy_watchers_unlocked,
+    )
 }
 
 pub fn list_privacy_alerts_core(state: &AppState) -> Result<PrivacyAlertsSnapshot, ApiError> {
@@ -2562,4 +2579,56 @@ pub async fn clean_leftover_items(
 ) -> Result<CleanupSummary, ApiError> {
     let shared = Arc::clone(state.inner());
     run_blocking(move || clean_leftover_items_core(&shared, paths, mode)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krait_platform::mock::MockPlatform;
+
+    #[test]
+    fn test_save_privacy_settings_rollback_restarts_previous_watchers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store_path = tmp.path().join("krait-rollback").join("krait.db");
+        let mock = MockPlatform::new();
+        let state =
+            AppState::new_with_platform(mock.into_bundle(), &store_path).expect("build AppState");
+
+        let previous = PrivacySettings {
+            clipper_guard_enabled: true,
+            sensitive_folder_watch_enabled: false,
+            watched_folders: Vec::new(),
+        };
+        save_privacy_settings_core(&state, previous.clone(), |_| {})
+            .expect("enable previous clipper guard");
+        assert!(state.is_clipper_guard_running());
+
+        let next = PrivacySettings {
+            clipper_guard_enabled: true,
+            sensitive_folder_watch_enabled: true,
+            watched_folders: vec![tmp.path().join("sensitive")],
+        };
+
+        let err =
+            save_privacy_settings_with_sync(&state, next, Arc::new(|_| {}), |st, _cfg, _cb| {
+                // Simulate partial teardown before failure inside watcher sync.
+                st.stop_privacy_watchers_unlocked();
+                Err(ApiError::internal("simulated watcher start failure"))
+            })
+            .expect_err("simulated sync failure must return Err");
+        assert_eq!(err.code, "io");
+
+        // SQLite and live watcher state must both be rolled back to `previous`.
+        assert_eq!(
+            get_privacy_settings_core(&state).expect("reloaded settings"),
+            previous
+        );
+        assert!(
+            state.is_clipper_guard_running(),
+            "rollback must restart previously running Clipper Guard watcher"
+        );
+        assert!(!state.is_sensitive_folder_watcher_running());
+
+        state.stop_privacy_watchers();
+    }
 }
