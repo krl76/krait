@@ -544,3 +544,59 @@ fn test_detect_native_initializes_allowlist_and_respects_protected_roots() {
     assert_eq!(summary.freed_bytes, 0);
     assert!(summary.skipped_count >= 1);
 }
+
+#[test]
+fn test_ancestor_link_to_protected_canonical_root_is_rejected() {
+    let target_parent = TempDir::new().unwrap_or_else(|e| panic!("target tempdir failed: {e}"));
+    let host_dir = TempDir::new().unwrap_or_else(|e| panic!("host tempdir failed: {e}"));
+
+    let real_ssh_subdir = target_parent.path().join(".ssh").join("nested_cache");
+    let secret_file = real_ssh_subdir.join("id_ed25519");
+    write_bytes_file(&secret_file, b"SECRET_KEY_SENTINEL");
+
+    // `alias` points to `<target_parent>/.ssh`, so `alias/nested_cache` contains no `.ssh`
+    // segment lexically and is itself a real directory — only canonicalization reveals `.ssh`.
+    let alias_parent = host_dir.path().join("alias");
+    create_dir_link(&alias_parent, &target_parent.path().join(".ssh"));
+    let aliased_root = alias_parent.join("nested_cache");
+
+    let cfg = CacheTargetConfig {
+        targets: vec![make_entry(
+            "aliased-protected",
+            CacheCategory::OsTemp,
+            "cache.os_temp.label",
+            "cache.os_temp.desc",
+            false,
+            vec![aliased_root],
+        )],
+        docker_probe: None,
+        dev_cache_min_bytes: DEV_CACHE_MIN_BYTES,
+    };
+
+    let previews = preview_safe_caches(&cfg, &[]).unwrap_or_else(|e| panic!("preview failed: {e}"));
+    assert!(
+        previews.is_empty(),
+        "preview must reject root whose canonical path contains .ssh"
+    );
+
+    let summary = apply_safe_caches(&cfg, &["aliased-protected".to_string()], false, &[])
+        .unwrap_or_else(|e| panic!("apply failed: {e}"));
+    assert_eq!(summary.removed_count, 0);
+    assert_eq!(summary.freed_bytes, 0);
+    assert!(summary.skipped_count >= 1);
+    assert!(
+        summary
+            .skipped_reasons
+            .iter()
+            .any(|r| r.key == "cleanup.skipped_protected"),
+        "expected cleanup.skipped_protected in {:?}",
+        summary.skipped_reasons
+    );
+    assert!(secret_file.exists(), "secret file under .ssh must remain");
+    assert_eq!(
+        fs::read(&secret_file).unwrap_or_else(|e| panic!("read secret failed: {e}")),
+        b"SECRET_KEY_SENTINEL"
+    );
+
+    let _ = fs::remove_dir(&alias_parent);
+}

@@ -397,7 +397,11 @@ fn scan_target(target: &CacheTargetEntry, exclusions: &[NormalizedExclusion]) ->
         if !seen_roots.insert(canonical_root.clone()) {
             continue;
         }
-        let enforce_uid = current_uid.filter(|_| is_shared_unix_tmp(&canonical_root));
+        let enforce_uid =
+            match resolve_enforce_uid(is_shared_unix_tmp(&canonical_root), current_uid) {
+                Ok(uid) => uid,
+                Err(()) => continue,
+            };
         walk_root_readonly(
             root,
             &canonical_root,
@@ -508,11 +512,22 @@ fn clean_target(
                 continue;
             }
         };
+        if !is_root_allowed(&canonical_root) {
+            record_skip(summary, recorded_reasons, REASON_SKIPPED_PROTECTED);
+            continue;
+        }
         if !seen_roots.insert(canonical_root.clone()) {
             continue;
         }
 
-        let enforce_uid = current_uid.filter(|_| is_shared_unix_tmp(&canonical_root));
+        let enforce_uid =
+            match resolve_enforce_uid(is_shared_unix_tmp(&canonical_root), current_uid) {
+                Ok(uid) => uid,
+                Err(()) => {
+                    record_skip(summary, recorded_reasons, REASON_SKIPPED_PERMISSION);
+                    continue;
+                }
+            };
         clean_root(
             root,
             &canonical_root,
@@ -541,6 +556,38 @@ fn clean_root(
         if depth > MAX_WALK_DEPTH {
             continue;
         }
+        // Re-verify directory metadata and confinement immediately before listing
+        // to narrow directory-swap TOCTOU windows.
+        let dir_meta = match fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                record_skip(summary, recorded_reasons, classify_io_error(&err));
+                continue;
+            }
+        };
+        if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+            record_skip(summary, recorded_reasons, REASON_SKIPPED_PROTECTED);
+            continue;
+        }
+        let canonical_dir = match fs::canonicalize(&dir) {
+            Ok(path) => path,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                record_skip(summary, recorded_reasons, classify_io_error(&err));
+                continue;
+            }
+        };
+        let is_valid_dir = if depth == 0 {
+            canonical_dir == canonical_root
+        } else {
+            canonical_dir.starts_with(canonical_root) && canonical_dir != canonical_root
+        };
+        if !is_valid_dir {
+            record_skip(summary, recorded_reasons, REASON_SKIPPED_PROTECTED);
+            continue;
+        }
+
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
@@ -590,7 +637,9 @@ fn clean_root(
 
             if meta.is_dir() {
                 if depth < MAX_WALK_DEPTH {
-                    subdirs.push(path.clone());
+                    if enforce_uid.is_none_or(|uid| file_owned_by_uid(&meta, uid)) {
+                        subdirs.push(path.clone());
+                    }
                     stack.push((path, depth + 1));
                 }
             } else if meta.is_file() {
@@ -645,6 +694,9 @@ fn clean_root(
         if is_symlink_or_reparse(&meta) || !meta.is_dir() {
             continue;
         }
+        if enforce_uid.is_some_and(|uid| !file_owned_by_uid(&meta, uid)) {
+            continue;
+        }
         let Ok(canonical_dir) = fs::canonicalize(&dir) else {
             continue;
         };
@@ -664,7 +716,11 @@ fn validate_live_root(root: &Path) -> Option<PathBuf> {
     if is_symlink_or_reparse(&meta) || !meta.is_dir() {
         return None;
     }
-    fs::canonicalize(root).ok()
+    let canonical_root = fs::canonicalize(root).ok()?;
+    if !is_root_allowed(&canonical_root) {
+        return None;
+    }
+    Some(canonical_root)
 }
 
 fn is_root_allowed(root: &Path) -> bool {
@@ -722,9 +778,15 @@ fn has_parent_traversal(path: &Path) -> bool {
 }
 
 fn has_protected_credential_segment(path: &Path) -> bool {
-    path.to_str().is_some_and(|raw| {
-        raw.split(['/', '\\']).any(|seg| {
-            let normalized = seg.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    path.components().any(|component| {
+        let Component::Normal(os_seg) = component else {
+            return false;
+        };
+        let Some(seg) = os_seg.to_str() else {
+            return false;
+        };
+        seg.split(['/', '\\']).any(|part| {
+            let normalized = part.trim_end_matches(['.', ' ']).to_ascii_lowercase();
             PROTECTED_CREDENTIAL_SEGMENTS.contains(&normalized.as_str())
         })
     })
@@ -841,8 +903,20 @@ fn record_skip(
     }
 }
 
+fn is_shared_unix_tmp_path(canonical_root: &Path) -> bool {
+    canonical_root == Path::new("/tmp") || canonical_root == Path::new("/private/tmp")
+}
+
 fn is_shared_unix_tmp(canonical_root: &Path) -> bool {
-    cfg!(unix) && canonical_root == Path::new("/tmp")
+    cfg!(unix) && is_shared_unix_tmp_path(canonical_root)
+}
+
+fn resolve_enforce_uid(is_shared_tmp: bool, current_uid: Option<u32>) -> Result<Option<u32>, ()> {
+    if is_shared_tmp {
+        current_uid.map(Some).ok_or(())
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(unix)]
@@ -1491,5 +1565,31 @@ mod tests {
             CacheCategory::BrowserCache,
             Path::new("Default/Cache/data_0")
         ));
+    }
+
+    #[test]
+    fn test_shared_tmp_uid_fails_closed() {
+        assert!(is_shared_unix_tmp_path(Path::new("/tmp")));
+        assert!(is_shared_unix_tmp_path(Path::new("/private/tmp")));
+        assert!(!is_shared_unix_tmp_path(Path::new("/tmp/my-app")));
+        assert!(!is_shared_unix_tmp_path(Path::new("/var/folders/ab/cd/T")));
+
+        assert_eq!(resolve_enforce_uid(true, None), Err(()));
+        assert_eq!(resolve_enforce_uid(true, Some(1000)), Ok(Some(1000)));
+        assert_eq!(resolve_enforce_uid(false, None), Ok(None));
+        assert_eq!(resolve_enforce_uid(false, Some(1000)), Ok(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_credential_guard_handles_non_utf8_unix_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"/tmp/\xff/.ssh/id_rsa"));
+        assert!(has_protected_credential_segment(path));
+
+        let safe_path = Path::new(OsStr::from_bytes(b"/tmp/\xff/cache/item.tmp"));
+        assert!(!has_protected_credential_segment(safe_path));
     }
 }
