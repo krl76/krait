@@ -721,3 +721,80 @@ fn test_canonicalized_symlink_alias_exclusions_honored_by_both_scanners() {
         footprint.data_items
     );
 }
+
+#[test]
+fn test_linux_applications_and_macos_non_apple_preferences_are_protected() {
+    let must_protect = [
+        "applications",
+        "Applications",
+        ".GlobalPreferences",
+        ".GlobalPreferences.plist",
+        ".GlobalPreferences_m.plist",
+        "MobileMeAccounts",
+        "MobileMeAccounts.plist",
+        "loginwindow",
+        "loginwindow.plist",
+        "pbs",
+        "pbs.plist",
+        "ContextStoreAgent",
+        "SystemPreferences",
+        "SystemPreferences.plist",
+        "Spotlight",
+        "CallHistoryDB",
+        "CallHistoryTransactions",
+        "DifferentialPrivacy",
+        "FaceTime",
+        "Mail",
+        "Messages",
+        "Siri",
+        "Translation",
+    ];
+    for name in must_protect {
+        assert!(
+            is_protected_leftover_name(name),
+            "expected '{name}' to be protected by Clean Uninstaller denylist"
+        );
+    }
+
+    let tmp = make_tempdir();
+    let xdg_data = tmp.path().join(".local").join("share");
+    let mac_prefs = tmp.path().join("Library").join("Preferences");
+    let mac_support = tmp.path().join("Library").join("Application Support");
+    fs::create_dir_all(&xdg_data).unwrap_or_else(|e| panic!("mkdir xdg_data failed: {e}"));
+    fs::create_dir_all(&mac_prefs).unwrap_or_else(|e| panic!("mkdir mac_prefs failed: {e}"));
+    fs::create_dir_all(&mac_support).unwrap_or_else(|e| panic!("mkdir mac_support failed: {e}"));
+
+    // Protected Linux ~/.local/share/applications user shortcuts folder
+    write_sized_file(&xdg_data.join("applications").join("mytool.desktop"), 512);
+
+    // Protected macOS non-com.apple.* preferences & dot-prefixed preference files
+    write_sized_file(&mac_prefs.join(".GlobalPreferences.plist"), 1_024);
+    write_sized_file(&mac_prefs.join(".GlobalPreferences_m.plist"), 512);
+    write_sized_file(&mac_prefs.join(".hidden-system.plist"), 256);
+    write_sized_file(&mac_prefs.join("loginwindow.plist"), 512);
+    write_sized_file(&mac_prefs.join("MobileMeAccounts.plist"), 512);
+    write_sized_file(&mac_prefs.join("pbs.plist"), 256);
+
+    // Protected macOS Application Support system databases
+    write_sized_file(&mac_support.join("CallHistoryDB").join("store.db"), 2_048);
+    write_sized_file(&mac_support.join("Spotlight").join("index.dat"), 1_024);
+
+    // Genuine orphaned items that MUST still be reported
+    let real_orphan_dir = xdg_data.join("RemovedLinuxApp");
+    let real_orphan_plist = mac_prefs.join("com.example.removedtool.plist");
+    write_sized_file(&real_orphan_dir.join("state.bin"), 4_096);
+    write_sized_file(&real_orphan_plist, 768);
+
+    let report = scan_orphaned_leftovers(&[], &[xdg_data, mac_prefs, mac_support], &[])
+        .unwrap_or_else(|e| panic!("scan_orphaned_leftovers failed: {e}"));
+
+    let flagged: Vec<&Path> = report
+        .orphaned_items
+        .iter()
+        .map(|item| item.path.as_path())
+        .collect();
+    assert_eq!(
+        flagged,
+        vec![real_orphan_dir.as_path(), real_orphan_plist.as_path()]
+    );
+}

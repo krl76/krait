@@ -126,6 +126,22 @@ const PROTECTED_EXACT_NAMES: &[&str] = &[
     "fileprovider",
     "knowledge",
     "syncservices",
+    ".globalpreferences",
+    "mobilemeaccounts",
+    "loginwindow",
+    "pbs",
+    "contextstoreagent",
+    "systempreferences",
+    "spotlight",
+    "callhistorydb",
+    "callhistorytransactions",
+    "differentialprivacy",
+    "facetime",
+    "mail",
+    "messages",
+    "siri",
+    "translation",
+    "applications",
     "programs",
     "common",
     "common files",
@@ -199,6 +215,7 @@ const PROTECTED_EXACT_NAMES: &[&str] = &[
 ];
 
 const PROTECTED_PREFIXES: &[&str] = &[
+    ".globalpreferences",
     "com.apple.",
     "org.freedesktop.",
     "org.gnome.",
@@ -686,6 +703,10 @@ fn validate_candidate(
 ) -> Option<ValidatedCandidate> {
     let entry_name = file_name.to_str()?.trim();
     if entry_name.is_empty() {
+        return None;
+    }
+
+    if allow_plist_files && entry_name.starts_with('.') {
         return None;
     }
 

@@ -16,7 +16,7 @@ use krait_common::models::{
     StartupEntry, StartupScope,
 };
 use krait_common::privacy::{
-    InstalledAppInfo, MediaDeviceKind, MediaUsageEntry, NetworkAuditFinding, NetworkConnection,
+    InstalledAppInfo, MediaUsageEntry, NetworkAuditFinding, NetworkConnection,
 };
 use krait_common::safety::validate_controllable_process;
 use krait_common::security::SignatureStatus;
@@ -28,10 +28,11 @@ use crate::parsers::{
     launchd_domain_for_entry, parse_btm_dump, parse_codesign_output, parse_hosts_tampering,
     parse_ioreg_battery_plist, parse_ioreg_hid_idle_secs, parse_launchd_plist,
     parse_lsof_network_output, parse_macos_app_plist_bytes, parse_macos_gpu_plist,
-    parse_macos_trust_settings_subjects, parse_pmset_assertions, parse_scutil_proxy_and_dns,
-    parse_smartctl_json, parse_spctl_and_csrutil, parse_user_root_ca_names,
-    remove_hosts_hijack_line, render_macos_launchd_plist, truncate_clipboard_transient,
-    validate_daemon_binary_path, validate_startup_file_in_roots, validate_startup_label,
+    parse_macos_pmset_media_assertions, parse_macos_trust_settings_subjects,
+    parse_pmset_assertions, parse_scutil_proxy_and_dns, parse_smartctl_json,
+    parse_spctl_and_csrutil, parse_user_root_ca_names, remove_hosts_hijack_line,
+    render_macos_launchd_plist, truncate_clipboard_transient, validate_daemon_binary_path,
+    validate_startup_file_in_roots, validate_startup_label,
 };
 use crate::shared::{
     GuardedTrash, OwnerOnlySecretBackend, SysinfoProcessState, clamp_memory_limits,
@@ -932,51 +933,9 @@ impl PrivacyBackend for MacosPrivacyBackend {
             Ok(out) if out.status.success() => out,
             _ => return Ok(Vec::new()),
         };
-        let blockers = parse_pmset_assertions(&String::from_utf8_lossy(&output.stdout));
-        let mut entries = Vec::new();
-        for blocker in blockers {
-            let combined = format!(
-                "{} {} {}",
-                blocker.process_or_source, blocker.category, blocker.reason
-            )
-            .to_ascii_lowercase();
-            let device = if combined.contains("camera")
-                || combined.contains("avcapture")
-                || combined.contains("vdcassistant")
-            {
-                Some(MediaDeviceKind::Camera)
-            } else if combined.contains("com.apple.audio")
-                || combined.contains("coreaudio")
-                || combined.contains("microphone")
-            {
-                Some(MediaDeviceKind::Microphone)
-            } else {
-                None
-            };
-            let Some(device) = device else {
-                continue;
-            };
-            let app_name = blocker
-                .process_or_source
-                .split_once(" (pid ")
-                .map_or(blocker.process_or_source.as_str(), |(name, _)| name)
-                .trim()
-                .to_string();
-            let pid = blocker
-                .process_or_source
-                .split_once(" (pid ")
-                .and_then(|(_, rest)| rest.strip_suffix(')'))
-                .and_then(|digits| digits.trim().parse::<u32>().ok());
-            entries.push(MediaUsageEntry {
-                device,
-                pid,
-                app_name,
-                exe_path: None,
-                active: true,
-                detail: format!("{}: {}", blocker.category, blocker.reason),
-            });
-        }
-        Ok(entries)
+        Ok(parse_macos_pmset_media_assertions(
+            &String::from_utf8_lossy(&output.stdout),
+        ))
     }
 
     fn read_clipboard_text_transient(&self) -> KraitResult<Option<String>> {

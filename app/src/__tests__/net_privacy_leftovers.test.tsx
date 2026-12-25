@@ -17,11 +17,24 @@ import type {
   MediaUsageEntry,
   NetworkAuditFinding,
   NetworkConnection,
+  PrivacyAlertEvent,
   PrivacyAlertsSnapshot,
   PrivacySettings,
 } from "../types/krait";
 
 const mockApi = vi.hoisted(() => ({
+  // App shell hydration
+  getSettings: vi.fn(),
+  saveSettings: vi.fn(),
+  getMacosFdaStatus: vi.fn(),
+  openMacosFdaSettings: vi.fn(),
+  onConfirmExitFrozen: vi.fn(),
+  onGuardAlert: vi.fn(),
+  getDaemonStatus: vi.fn(),
+  setSmartProfile: vi.fn(),
+  unfreezeAllAndQuit: vi.fn(),
+  forceQuitApp: vi.fn(),
+  getOverviewSummary: vi.fn(),
   // NetWatch & Privacy Wave 3B
   listNetworkConnections: vi.fn(),
   auditNetworkConfig: vi.fn(),
@@ -54,6 +67,7 @@ vi.mock("../api/tauri", () => ({
   kraitApi: mockApi,
 }));
 
+import { App } from "../App";
 import { i18n } from "../i18n";
 import { NetPrivacyPage } from "../pages/NetPrivacyPage";
 import { StoragePage } from "../pages/StoragePage";
@@ -216,6 +230,55 @@ describe("Wave 3B: NetPrivacyPage & App Leftovers", () => {
 
   beforeEach(async () => {
     await i18n.changeLanguage("en");
+    mockApi.getSettings.mockResolvedValue({
+      locale: "en",
+      theme: "System",
+      stale_days_threshold: 30,
+      large_file_min_mb: 100,
+      duplicate_min_mb: 1,
+    });
+    mockApi.saveSettings.mockResolvedValue(undefined);
+    mockApi.getMacosFdaStatus.mockResolvedValue(null);
+    mockApi.openMacosFdaSettings.mockResolvedValue(undefined);
+    mockApi.onConfirmExitFrozen.mockResolvedValue(() => {});
+    mockApi.onGuardAlert.mockResolvedValue(() => {});
+    mockApi.getDaemonStatus.mockResolvedValue({
+      mode: "Off",
+      running: false,
+      service_installed: false,
+      pid: null,
+      profile: "Standard",
+      ipc_endpoint: "",
+      uptime_secs: 0,
+    });
+    mockApi.setSmartProfile.mockResolvedValue({
+      mode: "Off",
+      running: false,
+      service_installed: false,
+      pid: null,
+      profile: "Standard",
+      ipc_endpoint: "",
+      uptime_secs: 0,
+    });
+    mockApi.unfreezeAllAndQuit.mockResolvedValue([]);
+    mockApi.forceQuitApp.mockResolvedValue(undefined);
+    mockApi.getOverviewSummary.mockResolvedValue({
+      reclaimable_cache_bytes: 0,
+      cache_categories_count: 0,
+      active_startup_count: 0,
+      total_processes: 10,
+      resource_hog_count: 0,
+      cpu_usage_percent: 5,
+      memory_used_bytes: 1024,
+      memory_total_bytes: 4096,
+      drives: [],
+      battery: null,
+      has_critical_issue: false,
+      security_rule_count: 14,
+      security_using_bundled_starter: true,
+      download_usb_guard_enabled: true,
+      quarantine_count: 0,
+    });
     mockApi.listNetworkConnections.mockResolvedValue(SAMPLE_CONNECTIONS);
     mockApi.auditNetworkConfig.mockResolvedValue(SAMPLE_AUDIT_FINDINGS);
     mockApi.listMediaUsage.mockResolvedValue(SAMPLE_MEDIA_USAGE);
@@ -644,5 +707,102 @@ describe("Wave 3B: NetPrivacyPage & App Leftovers", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("test_netwatch_conn_error_hides_empty_banner_and_early_live_privacy_alerts_survive_hydration", async () => {
+    // 1. Connection-load error must hide the empty-connections banner
+    mockApi.listNetworkConnections.mockRejectedValueOnce({
+      code: "io",
+      message: { key: "error.io", params: { detail: "netwatch offline" } },
+    });
+
+    const { unmount } = render(<NetPrivacyPage />);
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("netwatch offline");
+    });
+    expect(
+      screen.queryByText("No active network connections match your filter."),
+    ).not.toBeInTheDocument();
+    unmount();
+
+    // 2. Early live krait://privacy-alert arriving before listPrivacyAlerts resolves must survive hydration
+    let resolveSnapshot!: (snap: PrivacyAlertsSnapshot) => void;
+    mockApi.listPrivacyAlerts.mockReturnValueOnce(
+      new Promise<PrivacyAlertsSnapshot>((resolve) => {
+        resolveSnapshot = resolve;
+      }),
+    );
+    let emitPrivacyAlert: ((event: PrivacyAlertEvent) => void) | undefined;
+    mockApi.onPrivacyAlert.mockImplementationOnce(
+      async (cb: (event: PrivacyAlertEvent) => void) => {
+        emitPrivacyAlert = cb;
+        return () => {};
+      },
+    );
+
+    const earlyLiveAlert: ClipperAlert = {
+      id: "clipper-early-live",
+      asset: "Ethereum",
+      original_redacted: "0x1111…aaaa",
+      replaced_redacted: "0x9999…evil",
+      swap_latency_ms: 95,
+      detected_unix_secs: 1766666500,
+      summary: {
+        key: "clipper.alert_summary",
+        params: {
+          asset: "Ethereum",
+          original: "0x1111…aaaa",
+          replaced: "0x9999…evil",
+          ms: "95",
+        },
+      },
+    };
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(emitPrivacyAlert).toBeDefined();
+    });
+
+    // Live alert arrives BEFORE initial snapshot hydration completes
+    act(() => {
+      emitPrivacyAlert?.({ kind: "Clipper", alert: earlyLiveAlert });
+    });
+
+    // Snapshot resolves with an older alert + duplicate of earlyLiveAlert
+    await act(async () => {
+      resolveSnapshot({
+        clipper_alerts: [SAMPLE_CLIPPER_ALERT, earlyLiveAlert],
+        folder_alerts: [],
+      });
+      await Promise.resolve();
+    });
+
+    await user.click(
+      within(screen.getByRole("navigation")).getByRole("button", {
+        name: /Network & Privacy/i,
+      }),
+    );
+    await user.click(
+      screen.getByRole("tab", { name: "Privacy & Clipper Guard" }),
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Possible crypto-clipper replaced a Ethereum address (0x1111…aaaa → 0x9999…evil) in 95 ms. Double-check before pasting!",
+        ),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "Possible crypto-clipper replaced a Bitcoin address (bc1q…9xyz → bc1q…evil) in 140 ms. Double-check before pasting!",
+        ),
+      ).toBeInTheDocument();
+    });
+    // Deduplicated: earlyLiveAlert appears exactly once
+    expect(
+      screen.getAllByText(/0x1111…aaaa → 0x9999…evil/),
+    ).toHaveLength(1);
   });
 });

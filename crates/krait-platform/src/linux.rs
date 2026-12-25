@@ -1259,17 +1259,19 @@ impl PrivacyBackend for LinuxPrivacyBackend {
     }
 
     fn read_clipboard_text_transient(&self) -> KraitResult<Option<String>> {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
             && let Some(text) =
                 Self::run_clip_cmd("wl-paste", &["--no-newline", "--type", "text/plain"])
         {
             return Ok(Some(text));
         }
-        if let Some(text) = Self::run_clip_cmd("xclip", &["-o", "-selection", "clipboard"]) {
-            return Ok(Some(text));
-        }
-        if let Some(text) = Self::run_clip_cmd("xsel", &["--clipboard", "--output"]) {
-            return Ok(Some(text));
+        if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+            if let Some(text) = Self::run_clip_cmd("xclip", &["-o", "-selection", "clipboard"]) {
+                return Ok(Some(text));
+            }
+            if let Some(text) = Self::run_clip_cmd("xsel", &["--clipboard", "--output"]) {
+                return Ok(Some(text));
+            }
         }
         Ok(None)
     }

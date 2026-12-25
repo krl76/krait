@@ -329,12 +329,26 @@ pub fn resolve_elevate_binary() -> KraitResult<PathBuf> {
 }
 
 /// Reads a file while enforcing an explicit upper byte limit (`max_bytes`),
-/// guarding against both upfront oversized files and TOCTOU file growth.
+/// rejecting symlinks and non-regular files (such as FIFOs) via `symlink_metadata`
+/// before opening, and guarding against both upfront oversized files and TOCTOU file growth.
 #[cfg_attr(
     not(any(target_os = "windows", target_os = "macos", target_os = "linux")),
     allow(dead_code)
 )]
 pub fn read_bounded_file_with_limit(path: &Path, max_bytes: u64) -> KraitResult<Vec<u8>> {
+    let pre_meta = fs::symlink_metadata(path)?;
+    if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+        return Err(KraitError::InvalidInput(format!(
+            "expected regular file: {}",
+            path.display()
+        )));
+    }
+    if pre_meta.len() > max_bytes {
+        return Err(KraitError::InvalidInput(
+            "file exceeds maximum allowed size".into(),
+        ));
+    }
+
     let file = File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -373,9 +387,14 @@ pub fn read_bounded_file(path: &Path) -> KraitResult<Vec<u8>> {
     })
 }
 
-/// Spawns a Unix helper command with piped stdout and reads at most `max_bytes` bytes,
-/// closing the pipe and reaping the child so huge outputs (such as large clipboards)
-/// cannot spike memory or leave zombie processes.
+/// Maximum total wall-clock wait for transient Unix helper commands (such as clipboard readers).
+#[cfg(unix)]
+const COMMAND_STDOUT_TIMEOUT_MS: u64 = 1_500;
+
+/// Spawns a Unix helper command with piped stdout and reads at most `max_bytes` bytes
+/// within a bounded timeout (`1_500 ms` total), killing and reaping the child immediately
+/// on timeout or cap overflow so unresponsive clipboard owners can never hang callers or leave
+/// zombie processes.
 #[cfg(unix)]
 pub fn read_command_stdout_bounded(
     program: &str,
@@ -383,6 +402,12 @@ pub fn read_command_stdout_bounded(
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
     use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let timeout = Duration::from_millis(COMMAND_STDOUT_TIMEOUT_MS);
+    let deadline = Instant::now() + timeout;
 
     let mut child = Command::new(program)
         .args(args)
@@ -392,15 +417,63 @@ pub fn read_command_stdout_bounded(
         .spawn()
         .ok()?;
 
-    let mut buf = Vec::with_capacity(max_bytes.min(4096));
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
-    }
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    let Ok(reader) = thread::Builder::new()
+        .name("krait-cmd-stdout".to_string())
+        .spawn(move || {
+            let mut buf = Vec::with_capacity(max_bytes.min(4096));
+            let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        })
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    let buf = match rx.recv_timeout(timeout) {
+        Ok(bytes) => {
+            let _ = reader.join();
+            bytes
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
 
     if buf.len() < max_bytes {
-        let status = child.wait().ok()?;
-        if !status.success() {
-            return None;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return None;
+                    }
+                    break;
+                }
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
         }
     } else {
         // Pipe closed after hitting cap; terminate if still writing excess output and reap.
@@ -464,4 +537,74 @@ pub fn create_secure_unix_temp_pair(
     resp_file.sync_all()?;
 
     Ok((dir, req_path, resp_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_read_bounded_file_with_limit_rejects_non_regular_and_oversized_before_open() {
+        let base_tmp = option_env!("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
+            .prefix("krait-shared-bounded-")
+            .tempdir_in(base_tmp)
+            .unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+
+        let good_file = dir.path().join("good.txt");
+        fs::write(&good_file, b"hello").unwrap_or_else(|e| panic!("write failed: {e}"));
+        let bytes = read_bounded_file_with_limit(&good_file, 16)
+            .unwrap_or_else(|e| panic!("regular file within limit should succeed: {e}"));
+        assert_eq!(bytes, b"hello");
+
+        // Oversized file rejected before reading.
+        let err = read_bounded_file_with_limit(&good_file, 4)
+            .expect_err("oversized file must be rejected");
+        assert!(matches!(err, KraitError::InvalidInput(_)));
+
+        // Directory rejected as non-regular.
+        let sub_dir = dir.path().join("subdir");
+        fs::create_dir(&sub_dir).unwrap_or_else(|e| panic!("mkdir failed: {e}"));
+        let dir_err =
+            read_bounded_file_with_limit(&sub_dir, 64).expect_err("directory must be rejected");
+        assert!(matches!(dir_err, KraitError::InvalidInput(_)));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&good_file, &link)
+                .unwrap_or_else(|e| panic!("symlink failed: {e}"));
+            let sym_err = read_bounded_file_with_limit(&link, 64)
+                .expect_err("symlink must be rejected before open");
+            assert!(matches!(sym_err, KraitError::InvalidInput(_)));
+
+            // Named FIFO must be rejected before File::open so it never blocks.
+            let fifo = dir.path().join("crafted.desktop");
+            let c_path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes())
+                .unwrap_or_else(|e| panic!("CString failed: {e}"));
+            // SAFETY: `c_path` is a valid NUL-terminated path inside our temp directory.
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            let fifo_err = read_bounded_file_with_limit(&fifo, 64)
+                .expect_err("FIFO must be rejected before open without blocking");
+            assert!(matches!(fifo_err, KraitError::InvalidInput(_)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_command_stdout_bounded_enforces_timeout() {
+        let start = Instant::now();
+        let res = read_command_stdout_bounded("sleep", &["10"], 64);
+        assert!(
+            res.is_none(),
+            "hanging command must time out and return None"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "timeout must return promptly without waiting for full sleep"
+        );
+    }
 }

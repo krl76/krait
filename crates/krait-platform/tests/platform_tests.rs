@@ -2129,3 +2129,51 @@ fn test_mock_platform_wave3b_backends_roundtrip() {
     assert_eq!(truncated.len(), MAX_CLIPBOARD_TRANSIENT_BYTES - 2);
     assert!(truncate_clipboard_transient("").is_none());
 }
+
+#[test]
+fn test_parse_macos_pmset_media_assertions_excludes_playback_and_detects_capture() {
+    use krait_common::privacy::MediaDeviceKind;
+    use krait_platform::parsers::parse_macos_pmset_media_assertions;
+
+    let playback_only = "\
+2026-12-26 00:00:00 +0000
+Assertion status system-wide:
+   PreventUserIdleSystemSleep     1
+Listed by owning process:
+   pid 185(coreaudiod): [0x0000001000018001] 00:05:12 PreventUserIdleSystemSleep named: \"com.apple.audio.AppleHDAEngineOutput:1B,0,1,1:0.context.preventuseridlesleep\"
+   pid 185(coreaudiod): [0x0000001000018002] 00:02:10 NoIdleSleepAssertion named: \"com.apple.audio.context99.preventuseridlesleep\"
+   pid 512(Spotify): [0x0000001000018003] 00:15:00 NoDisplaySleepAssertion named: \"Audio playback active\"
+   pid 620(Google Chrome): [0x0000001000018004] 00:03:00 PreventUserIdleSystemSleep named: \"CoreAudio AudioOutput stream\"
+";
+    let playback_entries = parse_macos_pmset_media_assertions(playback_only);
+    assert!(
+        playback_entries.is_empty(),
+        "speaker playback / generic coreaudio assertions must produce zero media entries, got: {playback_entries:?}"
+    );
+
+    let mixed_capture = "\
+2026-12-26 00:05:00 +0000
+Listed by owning process:
+   pid 185(coreaudiod): [0x0000001000018001] 00:05:12 PreventUserIdleSystemSleep named: \"com.apple.audio.AppleHDAEngineOutput:1B,0,1,1:0.context.preventuseridlesleep\"
+   pid 185(coreaudiod): [0x0000001000018005] 00:01:22 PreventUserIdleSystemSleep named: \"com.apple.audio.AppleHDAEngineInput:1B,0,1,0:1.context.preventuseridlesleep\"
+   pid 310(VDCAssistant): [0x0000001000018006] 00:00:45 PreventUserIdleSystemSleep named: \"VDCAssistant camera stream\"
+   pid 412(FaceTime): [0x0000001000018007] 00:00:30 PreventUserIdleSystemSleep named: \"VoiceChat audio capture\"
+";
+    let entries = parse_macos_pmset_media_assertions(mixed_capture);
+    assert_eq!(entries.len(), 3);
+
+    assert_eq!(entries[0].device, MediaDeviceKind::Microphone);
+    assert_eq!(entries[0].pid, Some(185));
+    assert_eq!(entries[0].app_name, "coreaudiod");
+    assert!(entries[0].active);
+
+    assert_eq!(entries[1].device, MediaDeviceKind::Camera);
+    assert_eq!(entries[1].pid, Some(310));
+    assert_eq!(entries[1].app_name, "VDCAssistant");
+    assert!(entries[1].active);
+
+    assert_eq!(entries[2].device, MediaDeviceKind::Microphone);
+    assert_eq!(entries[2].pid, Some(412));
+    assert_eq!(entries[2].app_name, "FaceTime");
+    assert!(entries[2].active);
+}

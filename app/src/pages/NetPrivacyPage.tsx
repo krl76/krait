@@ -590,11 +590,11 @@ export function NetPrivacyPage({
             <div className="rounded-2xl border border-slate-200 bg-white p-6 text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
               {t("netwatch.loading")}
             </div>
-          ) : filteredConnections.length === 0 ? (
+          ) : !connError && filteredConnections.length === 0 ? (
             <div className="rounded-2xl border border-slate-200 bg-white p-6 text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
               {t("netwatch.empty")}
             </div>
-          ) : (
+          ) : filteredConnections.length > 0 ? (
             <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
               <table className="min-w-full divide-y divide-slate-200 text-left text-xs dark:divide-slate-800">
                 <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:bg-slate-800/60 dark:text-slate-400">
@@ -701,7 +701,7 @@ export function NetPrivacyPage({
                 </tbody>
               </table>
             </div>
-          )}
+          ) : null}
         </section>
       ) : null}
 

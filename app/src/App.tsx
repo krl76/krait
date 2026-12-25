@@ -66,6 +66,26 @@ function applyTheme(theme: ThemeMode): void {
   document.documentElement.classList.toggle("dark", useDark);
 }
 
+function mergeAlertsById<T extends { id: string }>(
+  existing: T[],
+  incoming: T[],
+  limit = 50,
+): T[] {
+  const seen = new Set<string>();
+  const merged: T[] = [];
+  for (const item of [...existing, ...incoming]) {
+    if (seen.has(item.id)) {
+      continue;
+    }
+    seen.add(item.id);
+    merged.push(item);
+    if (merged.length >= limit) {
+      break;
+    }
+  }
+  return merged;
+}
+
 export function App() {
   const { t } = useTranslation();
   const [activeSection, setActiveSection] = useState<NavSection>("overview");
@@ -131,8 +151,12 @@ export function App() {
       .listPrivacyAlerts?.()
       .then((snapshot) => {
         if (active) {
-          setClipperAlerts(snapshot.clipper_alerts.slice(0, 50));
-          setFolderAlerts(snapshot.folder_alerts.slice(0, 50));
+          setClipperAlerts((prev) =>
+            mergeAlertsById(prev, snapshot.clipper_alerts, 50),
+          );
+          setFolderAlerts((prev) =>
+            mergeAlertsById(prev, snapshot.folder_alerts, 50),
+          );
         }
       })
       .catch(() => {});

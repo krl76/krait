@@ -3530,3 +3530,88 @@ pub fn parse_windows_capability_media_entries(
 
     sortable.into_iter().map(|(_, _, entry)| entry).collect()
 }
+
+const MACOS_CAMERA_ASSERTION_MARKERS: &[&str] = &[
+    "vdcassistant",
+    "applecamera",
+    "appleh13cam",
+    "cmio",
+    "camera",
+];
+
+const MACOS_MIC_ASSERTION_MARKERS: &[&str] = &[
+    "applehdaengineinput",
+    "audioinput",
+    "microphone",
+    "coreaudio.input",
+    "audio-input",
+    "audiocapture",
+    "voicechat",
+];
+
+const MACOS_OUTPUT_ONLY_ASSERTION_MARKERS: &[&str] =
+    &["applehdaengineoutput", "audiooutput", "playback"];
+
+/// Parses macOS `pmset -g assertions` output into active camera and microphone usage entries.
+///
+/// Only explicit capture/input markers match [`MediaDeviceKind::Microphone`] and camera markers
+/// match [`MediaDeviceKind::Camera`]. Generic audio assertions (such as `com.apple.audio` or
+/// `coreaudio` playback) and explicit output-only markers (`AppleHDAEngineOutput`, `audiooutput`,
+/// `playback`) are excluded so speaker playback never false-positives as Microphone usage.
+#[must_use]
+pub fn parse_macos_pmset_media_assertions(output: &str) -> Vec<MediaUsageEntry> {
+    let blockers = parse_pmset_assertions(output);
+    let mut entries = Vec::new();
+    for blocker in blockers {
+        let combined = format!(
+            "{} {} {}",
+            blocker.process_or_source, blocker.category, blocker.reason
+        )
+        .to_ascii_lowercase();
+
+        if MACOS_OUTPUT_ONLY_ASSERTION_MARKERS
+            .iter()
+            .any(|marker| combined.contains(marker))
+        {
+            continue;
+        }
+
+        let device = if MACOS_CAMERA_ASSERTION_MARKERS
+            .iter()
+            .any(|marker| combined.contains(marker))
+        {
+            Some(MediaDeviceKind::Camera)
+        } else if MACOS_MIC_ASSERTION_MARKERS
+            .iter()
+            .any(|marker| combined.contains(marker))
+        {
+            Some(MediaDeviceKind::Microphone)
+        } else {
+            None
+        };
+        let Some(device) = device else {
+            continue;
+        };
+
+        let app_name = blocker
+            .process_or_source
+            .split_once(" (pid ")
+            .map_or(blocker.process_or_source.as_str(), |(name, _)| name)
+            .trim()
+            .to_string();
+        let pid = blocker
+            .process_or_source
+            .split_once(" (pid ")
+            .and_then(|(_, rest)| rest.strip_suffix(')'))
+            .and_then(|digits| digits.trim().parse::<u32>().ok());
+        entries.push(MediaUsageEntry {
+            device,
+            pid,
+            app_name,
+            exe_path: None,
+            active: true,
+            detail: format!("{}: {}", blocker.category, blocker.reason),
+        });
+    }
+    entries
+}
