@@ -1980,8 +1980,11 @@ dependencies = [
  "hex",
  "krait-common",
  "krait-platform",
+ "notify",
+ "serde_json",
  "sha2 0.11.3",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]

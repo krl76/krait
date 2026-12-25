@@ -10,7 +10,10 @@ description = "Live process telemetry, sustained resource hog detection, and har
 hex.workspace = true
 krait-common = { path = "../krait-common" }
 krait-platform = { path = "../krait-platform" }
+notify.workspace = true
 sha2.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
