@@ -68,8 +68,8 @@ use windows::core::{PCWSTR, PWSTR, s, w};
 use crate::PlatformBundle;
 use crate::parsers::{
     classify_startup_origin, decode_windows_cmd_output_strict, extract_executable_path,
-    parse_nvme_health_log, parse_powercfg_requests, parse_schtasks_xml,
-    validate_scheduled_task_uri, validate_startup_file_in_roots,
+    parse_ata_smart_return_status, parse_nvme_health_log, parse_powercfg_requests,
+    parse_schtasks_xml, validate_scheduled_task_uri, validate_startup_file_in_roots,
 };
 use crate::shared::{
     GuardedTrash, SysinfoProcessState, list_drives_sysinfo, read_bounded_file,
@@ -547,8 +547,7 @@ fn enumerate_registry_values(hkey: HKEY) -> Vec<RawRegValue> {
             continue;
         }
         if status.is_err() {
-            index += 1;
-            continue;
+            break;
         }
 
         let name = String::from_utf16_lossy(name_buf.get(..name_len as usize).unwrap_or(&[]));
@@ -1397,12 +1396,7 @@ impl WindowsHardwareBackend {
         if ok.is_err() || (returned as usize) < size_of::<ATA_PASS_THROUGH_EX>() {
             return None;
         }
-        let &[_, _, _, cyl_low, cyl_high, _, _, _] = &cmd.CurrentTaskFile;
-        match (cyl_low, cyl_high) {
-            (0x4F, 0xC2) => Some(true),
-            (0xF4, 0x2C) => Some(false),
-            _ => None,
-        }
+        parse_ata_smart_return_status(&cmd.CurrentTaskFile)
     }
 
     fn query_ata_smart_attributes(

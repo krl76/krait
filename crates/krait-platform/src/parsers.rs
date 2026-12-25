@@ -1121,6 +1121,24 @@ pub struct NvmeHealthLog {
     pub media_errors: Option<u64>,
 }
 
+/// Interprets the 8-byte output `CurrentTaskFile` returned by `ATA_PASS_THROUGH_EX` for
+/// ATA `SMART_RETURN_STATUS` (`0xDA`).
+///
+/// Rejects responses where the ATA Status register (`task_file[6]`) still holds the input
+/// command byte (`0xB0`) or reports `BSY` (`0x80`), `DF` (`0x20`), or `ERR` (`0x01`).
+#[must_use]
+pub fn parse_ata_smart_return_status(task_file: &[u8; 8]) -> Option<bool> {
+    let &[_, _, _, cyl_low, cyl_high, _, status, _] = task_file;
+    if status == 0xB0 || (status & (0x80 | 0x20 | 0x01)) != 0 {
+        return None;
+    }
+    match (cyl_low, cyl_high) {
+        (0x4F, 0xC2) => Some(true),
+        (0xF4, 0x2C) => Some(false),
+        _ => None,
+    }
+}
+
 /// Parses a raw NVMe Health Information Log buffer (log page `0x02`).
 ///
 /// Returns `None` when `log` is shorter than the 168 bytes required for media error counters.

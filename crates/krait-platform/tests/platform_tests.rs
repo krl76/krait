@@ -9,11 +9,12 @@ use krait_platform::mock::MockPlatform;
 use krait_platform::native_platform;
 use krait_platform::parsers::{
     classify_startup_origin, decode_windows_cmd_output, extract_executable_path,
-    merge_xdg_desktop_entries, parse_btm_dump, parse_ioreg_battery_plist, parse_launchd_plist,
-    parse_linux_battery_sysfs, parse_nvme_health_log, parse_pmset_assertions,
-    parse_powercfg_requests, parse_schtasks_xml, parse_smartctl_json, parse_systemd_inhibit,
-    parse_xdg_desktop_entry, update_xdg_desktop_enabled, validate_scheduled_task_uri,
-    validate_startup_file_in_roots, validate_startup_label, validate_systemd_unit_name,
+    merge_xdg_desktop_entries, parse_ata_smart_return_status, parse_btm_dump,
+    parse_ioreg_battery_plist, parse_launchd_plist, parse_linux_battery_sysfs,
+    parse_nvme_health_log, parse_pmset_assertions, parse_powercfg_requests, parse_schtasks_xml,
+    parse_smartctl_json, parse_systemd_inhibit, parse_xdg_desktop_entry,
+    update_xdg_desktop_enabled, validate_scheduled_task_uri, validate_startup_file_in_roots,
+    validate_startup_label, validate_systemd_unit_name,
 };
 
 #[test]
@@ -714,4 +715,36 @@ fn test_honest_smart_and_nvme_and_windows_cmd_decoding() {
     let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
     utf8_bom.extend_from_slice(sample_xml.as_bytes());
     assert_eq!(decode_windows_cmd_output(&utf8_bom), sample_xml);
+}
+
+#[test]
+fn test_parse_ata_smart_return_status() {
+    assert_eq!(
+        parse_ata_smart_return_status(&[0, 0, 0, 0x4F, 0xC2, 0, 0x50, 0]),
+        Some(true)
+    );
+    assert_eq!(
+        parse_ata_smart_return_status(&[0, 0, 0, 0xF4, 0x2C, 0, 0x50, 0]),
+        Some(false)
+    );
+    // Unchanged input task file (Status still holds command byte 0xB0 with BSY bit set).
+    assert_eq!(
+        parse_ata_smart_return_status(&[0xDA, 0, 0, 0x4F, 0xC2, 0, 0xB0, 0]),
+        None
+    );
+    // ERR bit set (0x01) even when cylinder bytes still read 0x4F/0xC2.
+    assert_eq!(
+        parse_ata_smart_return_status(&[0, 0, 0, 0x4F, 0xC2, 0, 0x51, 0]),
+        None
+    );
+    // DF bit set (0x20).
+    assert_eq!(
+        parse_ata_smart_return_status(&[0, 0, 0, 0x4F, 0xC2, 0, 0x70, 0]),
+        None
+    );
+    // BSY bit set (0x80).
+    assert_eq!(
+        parse_ata_smart_return_status(&[0, 0, 0, 0x4F, 0xC2, 0, 0xD0, 0]),
+        None
+    );
 }
