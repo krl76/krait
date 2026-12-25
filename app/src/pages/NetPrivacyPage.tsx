@@ -183,7 +183,7 @@ export function NetPrivacyPage({
           }),
         );
       } finally {
-        if (!silent && mountedRef.current && seq === connReqSeqRef.current) {
+        if (mountedRef.current && seq === connReqSeqRef.current) {
           setConnLoading(false);
         }
       }

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  act,
   cleanup,
   render,
   screen,
@@ -606,5 +607,42 @@ describe("Wave 3B: NetPrivacyPage & App Leftovers", () => {
     expect(
       screen.queryByText("C:\\Users\\alice\\AppData\\Roaming\\AcmeEditor"),
     ).not.toBeInTheDocument();
+  });
+
+  it("test_silent_poll_overlapping_initial_load_clears_conn_loading", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveFirst!: (conns: NetworkConnection[]) => void;
+      const firstReq = new Promise<NetworkConnection[]>((resolve) => {
+        resolveFirst = resolve;
+      });
+      mockApi.listNetworkConnections
+        .mockReturnValueOnce(firstReq)
+        .mockResolvedValueOnce(SAMPLE_CONNECTIONS);
+
+      render(<NetPrivacyPage />);
+
+      const refreshBtn = screen.getByRole("button", { name: "Refresh" });
+      expect(refreshBtn).toBeDisabled();
+      expect(mockApi.listNetworkConnections).toHaveBeenCalledTimes(1);
+
+      // Advance 5s so the silent poll (seq=2) fires and resolves BEFORE seq=1 finishes
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(mockApi.listNetworkConnections).toHaveBeenCalledTimes(2);
+      expect(refreshBtn).toBeEnabled();
+      expect(screen.getByText("hidden-miner.exe")).toBeInTheDocument();
+
+      // Resolving stale seq=1 afterwards must not re-lock or overwrite newer state
+      await act(async () => {
+        resolveFirst([]);
+        await Promise.resolve();
+      });
+      expect(refreshBtn).toBeEnabled();
+      expect(screen.getByText("hidden-miner.exe")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
