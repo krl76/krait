@@ -4,16 +4,17 @@
   <Keywords>rust,tauri-2,react,anti-malware,anti-miner,storage-hygiene,process-control,startup-audit,smart-health,i18n</Keywords>
   <Goals>
     <Goal>Deliver a calm, plain-language, local-first desktop app and CLI in 4 languages (en, ru, es, zh-CN) with zero paywalls, zero telemetry, and zero background footprint by default.</Goal>
-    <Goal>Wave 1 provides allowlisted safe cache cleanup, stale/large/duplicate discovery, live process Freeze/Eco-Throttle control, reversible startup auditing with explicit unverified metadata, hardware/power health inspection, and scoped on-demand elevation (krait-elevate).</Goal>
-    <Goal>Reserve clean architectural seams for Wave 2 (YARA-X AV, OS signature trust verification, encrypted quarantine) and Wave 3 (optional kraitd daemon, Idle-Trap, NetWatch, Clean Uninstaller).</Goal>
+    <Goal>Wave 1 provides allowlisted safe cache cleanup, stale/large/duplicate discovery, live process Freeze/Eco-Throttle control, reversible startup auditing, hardware/power health inspection, and scoped on-demand elevation (krait-elevate).</Goal>
+    <Goal>Wave 2 delivers krait-engine (Bloom+redb SHA-256 IOCs, YARA-X rules, goblin static heuristics, script de-obfuscation, anti-zip-bomb archive inspection, on-demand process/RAM scanning), real OS cryptographic signature verification, ChaCha20-Poly1305 encrypted quarantine with Zeroizing key material, Ed25519-signed offline DB updates, opt-in hash-only cloud lookup, and foreground Download &amp; USB Guard.</Goal>
+    <Goal>Reserve clean architectural seams for Wave 3 (optional kraitd daemon, Idle-Trap, NetWatch, Chameleon Rescue CLI, Clean Uninstaller).</Goal>
   </Goals>
   <Users>
     <User>Everyday Windows 10/11, macOS 13+, and Linux users who want safe disk cleanup, responsive process/startup control, and transparent security without scareware or bloat.</User>
   </Users>
   <Constraints>
-    <Constraint>Local-first and zero telemetry by default; no network calls in Wave 1.</Constraint>
-    <Constraint>Strict privilege separation: Desktop UI always runs unprivileged; Wave 1 privileged actions run exclusively via one-shot allowlisted krait-elevate sidecar.</Constraint>
-    <Constraint>Zero unwrap/expect or unchecked slice indexing on untrusted input in core crates; thiserror in libraries, anyhow only in binaries.</Constraint>
+    <Constraint>Local-first and zero telemetry by default; cloud hash lookups (MalwareBazaar / VirusTotal) are strictly opt-in, disabled by default, and hash-only (64 ASCII hex SHA-256 chars).</Constraint>
+    <Constraint>Strict privilege separation: Desktop UI always runs unprivileged; privileged actions run exclusively via one-shot allowlisted krait-elevate sidecar (including bounded ScanProcessMemory).</Constraint>
+    <Constraint>Zero unwrap/expect or unchecked slice indexing on untrusted input in core crates; thiserror in libraries, anyhow only in binaries; sensitive keys wrapped in zeroize::Zeroizing.</Constraint>
     <Constraint>All unsafe OS FFI is isolated inside crates/krait-platform behind safe traits with SAFETY comments.</Constraint>
     <Constraint>Four synchronized locales (en, ru, es, zh-CN); core crates emit structured LocalizedText keys and parameters.</Constraint>
   </Constraints>

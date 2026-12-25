@@ -115,6 +115,64 @@ jobs:
           print(f".grace XML well-formedness OK: {len(xml_files)} files parsed.")
           PY
 
+      - name: Verify YARA rules and absence of live binaries or raw EICAR strings
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+
+          required_rules = [
+              Path("rules/miners/krait_miners.yar"),
+              Path("rules/scripts/krait_scripts.yar"),
+              Path("rules/persistence/krait_persistence.yar"),
+              Path("rules/test/eicar.yar"),
+          ]
+          errors = []
+          for rule in required_rules:
+              if not rule.is_file():
+                  errors.append(f"Missing required YARA rule pack: {rule}")
+
+          eicar_bytes = (
+              "X5O!P%@AP" + "[4\\PZX54(P^)7CC)7}$"
+              + "EICAR-STANDARD-" + "ANTIVIRUS-TEST-FILE!$H+H*"
+          ).encode("ascii")
+
+          scan_roots = [Path("rules"), *sorted(Path("crates").glob("*/tests"))]
+          checked = 0
+          for root in scan_roots:
+              if not root.exists():
+                  continue
+              for path in sorted(root.rglob("*")):
+                  if not path.is_file():
+                      continue
+                  checked += 1
+                  data = path.read_bytes()
+                  if eicar_bytes in data:
+                      errors.append(f"Raw ASCII EICAR string found in {path}")
+                  if data.startswith(b"MZ") and len(data) > 64:
+                      pe_off = int.from_bytes(data[0x3C:0x40], "little")
+                      if 0 < pe_off + 4 <= len(data) and data[pe_off:pe_off + 4] == b"PE\x00\x00":
+                          errors.append(f"Live PE executable binary found in {path}")
+                  elif data.startswith(b"\x7fELF"):
+                      errors.append(f"Live ELF executable binary found in {path}")
+                  elif data[:4] in (
+                      b"\xfe\xed\xfa\xce",
+                      b"\xfe\xed\xfa\xcf",
+                      b"\xce\xfa\xed\xfe",
+                      b"\xcf\xfa\xed\xfe",
+                      b"\xca\xfe\xba\xbe",
+                  ):
+                      errors.append(f"Live Mach-O executable binary found in {path}")
+
+          if errors:
+              for err in errors:
+                  print(err, file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Rules & sample hygiene OK: {len(required_rules)} rule packs present, {checked} files scanned.")
+          PY
+
   rust-matrix:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

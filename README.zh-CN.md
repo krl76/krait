@@ -94,9 +94,9 @@ flowchart LR
 
 - [x] 系统架构与面向普通用户的平台规范（[ARCHITECTURE.md](ARCHITECTURE.md)）
 - [x] 多语言文档、开源仓库与 `.grace/` 治理（`en`、`ru`、`es`、`zh-CN`）
-- [ ] **Wave 1 — 日常电脑养护桌面端与 CLI（零后台驻留）：** Rust Workspace、`krait-common`、`krait-platform`（Windows 10/11、macOS 13+ 含 IOKit/TCC、Linux）、一次性提权助手 `krait-elevate`、安全缓存 / 旧文件 / 重复文件清理与磁盘图、进程冻结/节能限流、可逆启动项管理（来源 + 未验证元数据）、S.M.A.R.T./电池/阻止睡眠项、Tauri 2 + React 界面、`krait-cli` 及分离的 `ci.yml`/`release.yml`（未签名/ad-hoc 预览安装包，ID `io.github.krl76.krait`）
-- [ ] **Wave 2 — 反恶意软件与威胁防护：** 6 层 `krait-engine` 扫描器（`redb` + Bloom + `goblin` + `yara-x`）、系统数字签名验证、Ed25519 签名更新器、ChaCha20-Poly1305 隔离区、按需 RAM YARA-X 扫描、下载与 USB 防护、Chameleon 救援模式
-- [ ] **Wave 3 — 可选后台守护（`kraitd`）、反挖矿与进阶工具：** 可选 `kraitd` + `krait-ipc`、24 小时性能时间线、Idle-Trap 关联器、GPU 监控、原子级 Watchdog 清除、NetWatch 与代理/DNS/DoH/根证书审计、隐私与剪贴板防护、纯净卸载器及智能模式（`AFK Guard`、`Focus/Game`）
+- [x] **Wave 1 — 日常电脑养护桌面端与 CLI（零后台驻留）：** Rust Workspace、`krait-common`、`krait-platform`（Windows 10/11、macOS 13+ 含 IOKit/TCC、Linux）、一次性提权助手 `krait-elevate`、安全缓存 / 旧文件 / 重复文件清理与磁盘图、进程冻结/节能限流、可逆启动项管理（来源 + 未验证元数据）、S.M.A.R.T./电池/阻止睡眠项、Tauri 2 + React 界面、`krait-cli` 及分离的 `ci.yml`/`release.yml`（未签名/ad-hoc 预览安装包，ID `io.github.krl76.krait`）
+- [x] **Wave 2 — 反恶意软件与威胁防护：** 6 层 `krait-engine` 扫描器（`redb` + Bloom + `goblin` + `yara-x`）、系统数字签名验证、Ed25519 签名更新器、ChaCha20-Poly1305 隔离区、按需 RAM YARA-X 扫描、下载与 USB 防护、可选仅哈希云查
+- [ ] **Wave 3 — 可选后台守护（`kraitd`）、反挖矿与进阶工具：** 可选 `kraitd` + `krait-ipc`、Chameleon 救援 CLI、24 小时性能时间线、Idle-Trap 关联器、GPU 监控、原子级 Watchdog 清除、NetWatch 与代理/DNS/DoH/根证书审计、隐私与剪贴板防护、纯净卸载器及智能模式（`AFK Guard`、`Focus/Game`）
 
 ---
 

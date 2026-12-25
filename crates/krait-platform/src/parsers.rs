@@ -1616,3 +1616,67 @@ pub fn parse_proc_maps_readable_regions(raw: &str) -> Vec<(u64, u64)> {
     }
     regions
 }
+
+/// Classifies a non-zero Windows `WinVerifyTrust` HRESULT status code into a [`SignatureStatus`].
+///
+/// File access/locking errors (`CRYPT_E_FILE_ERROR`) and unknown trust providers
+/// (`TRUST_E_PROVIDER_UNKNOWN`) map to [`SignatureStatus::Unknown`] rather than
+/// [`SignatureStatus::InvalidOrTampered`]. Missing or unsupported subject formats
+/// (`TRUST_E_NOSIGNATURE`, `TRUST_E_SUBJECT_FORM_UNKNOWN`) map to [`SignatureStatus::Unsigned`].
+#[must_use]
+pub fn classify_wintrust_status(status: i32) -> SignatureStatus {
+    const CRYPT_E_FILE_ERROR: i32 = 0x8009_2003_u32 as i32;
+    const TRUST_E_PROVIDER_UNKNOWN: i32 = 0x800B_0001_u32 as i32;
+    const TRUST_E_SUBJECT_FORM_UNKNOWN: i32 = 0x800B_0003_u32 as i32;
+    const TRUST_E_SUBJECT_NOT_TRUSTED: i32 = 0x800B_0004_u32 as i32;
+    const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100_u32 as i32;
+    const TRUST_E_BAD_DIGEST: i32 = 0x8009_6010_u32 as i32;
+    const TRUST_E_EXPLICIT_DISTRUST: i32 = 0x800B_0111_u32 as i32;
+    const CERT_E_REVOKED: i32 = 0x800B_010C_u32 as i32;
+    const CERT_E_UNTRUSTEDROOT: i32 = 0x800B_0109_u32 as i32;
+    const CRYPT_E_SECURITY_SETTINGS: i32 = 0x8009_2026_u32 as i32;
+    const TRUST_E_TIME_STAMP: i32 = 0x8009_6005_u32 as i32;
+    const CERT_E_EXPIRED: i32 = 0x800B_0101_u32 as i32;
+    const CERT_E_CHAINING: i32 = 0x800B_010A_u32 as i32;
+    const TRUST_E_COUNTER_SIGNER: i32 = 0x8009_6003_u32 as i32;
+
+    match status {
+        CRYPT_E_FILE_ERROR | TRUST_E_PROVIDER_UNKNOWN => SignatureStatus::Unknown,
+        TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN => SignatureStatus::Unsigned,
+        TRUST_E_BAD_DIGEST => SignatureStatus::InvalidOrTampered {
+            reason: "File digest mismatch (TRUST_E_BAD_DIGEST)".to_string(),
+        },
+        TRUST_E_EXPLICIT_DISTRUST => SignatureStatus::InvalidOrTampered {
+            reason: "Explicitly distrusted signature (TRUST_E_EXPLICIT_DISTRUST)".to_string(),
+        },
+        TRUST_E_SUBJECT_NOT_TRUSTED => SignatureStatus::InvalidOrTampered {
+            reason: "Signature is not trusted (TRUST_E_SUBJECT_NOT_TRUSTED)".to_string(),
+        },
+        CERT_E_REVOKED => SignatureStatus::InvalidOrTampered {
+            reason: "Signing certificate was revoked (CERT_E_REVOKED)".to_string(),
+        },
+        CERT_E_UNTRUSTEDROOT => SignatureStatus::InvalidOrTampered {
+            reason: "Signing certificate chains to an untrusted root (CERT_E_UNTRUSTEDROOT)"
+                .to_string(),
+        },
+        CRYPT_E_SECURITY_SETTINGS => SignatureStatus::InvalidOrTampered {
+            reason: "Signature blocked by security settings (CRYPT_E_SECURITY_SETTINGS)"
+                .to_string(),
+        },
+        TRUST_E_TIME_STAMP => SignatureStatus::InvalidOrTampered {
+            reason: "Invalid signature timestamp (TRUST_E_TIME_STAMP)".to_string(),
+        },
+        CERT_E_EXPIRED => SignatureStatus::InvalidOrTampered {
+            reason: "Signing certificate has expired (CERT_E_EXPIRED)".to_string(),
+        },
+        CERT_E_CHAINING => SignatureStatus::InvalidOrTampered {
+            reason: "Signing certificate chain could not be built (CERT_E_CHAINING)".to_string(),
+        },
+        TRUST_E_COUNTER_SIGNER => SignatureStatus::InvalidOrTampered {
+            reason: "Countersigner verification failed (TRUST_E_COUNTER_SIGNER)".to_string(),
+        },
+        other => SignatureStatus::InvalidOrTampered {
+            reason: format!("WinVerifyTrust failed with status 0x{:08x}", other as u32),
+        },
+    }
+}

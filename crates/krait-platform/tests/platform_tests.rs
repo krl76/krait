@@ -9,14 +9,15 @@ use krait_common::security::SignatureStatus;
 use krait_platform::mock::MockPlatform;
 use krait_platform::native_platform;
 use krait_platform::parsers::{
-    classify_startup_origin, decode_windows_cmd_output, extract_executable_path,
-    launchd_domain_for_entry, merge_xdg_desktop_entries, parse_ata_smart_return_status,
-    parse_btm_dump, parse_codesign_output, parse_ioreg_battery_plist, parse_launchd_plist,
-    parse_linux_battery_sysfs, parse_linux_pkg_verify, parse_nvme_health_log,
-    parse_pmset_assertions, parse_powercfg_requests, parse_proc_maps_readable_regions,
-    parse_schtasks_xml, parse_smartctl_json, parse_systemd_inhibit, parse_xdg_desktop_entry,
-    update_xdg_desktop_enabled, validate_scheduled_task_uri, validate_startup_file_in_roots,
-    validate_startup_label, validate_systemd_unit_name,
+    classify_startup_origin, classify_wintrust_status, decode_windows_cmd_output,
+    extract_executable_path, launchd_domain_for_entry, merge_xdg_desktop_entries,
+    parse_ata_smart_return_status, parse_btm_dump, parse_codesign_output,
+    parse_ioreg_battery_plist, parse_launchd_plist, parse_linux_battery_sysfs,
+    parse_linux_pkg_verify, parse_nvme_health_log, parse_pmset_assertions, parse_powercfg_requests,
+    parse_proc_maps_readable_regions, parse_schtasks_xml, parse_smartctl_json,
+    parse_systemd_inhibit, parse_xdg_desktop_entry, update_xdg_desktop_enabled,
+    validate_scheduled_task_uri, validate_startup_file_in_roots, validate_startup_label,
+    validate_systemd_unit_name,
 };
 
 #[test]
@@ -1039,4 +1040,110 @@ fn test_native_memory_backend_reads_own_process_with_bounds_and_rejects_pid_zero
     assert!(total_bytes > 0);
     assert!(total_bytes <= max_total);
     assert!(chunks.iter().all(|c| c.bytes.len() <= max_region));
+}
+
+#[test]
+fn test_classify_wintrust_status_maps_locked_unsigned_and_tamper_codes() {
+    const CRYPT_E_FILE_ERROR: i32 = 0x8009_2003_u32 as i32;
+    const TRUST_E_PROVIDER_UNKNOWN: i32 = 0x800B_0001_u32 as i32;
+    const TRUST_E_SUBJECT_FORM_UNKNOWN: i32 = 0x800B_0003_u32 as i32;
+    const TRUST_E_SUBJECT_NOT_TRUSTED: i32 = 0x800B_0004_u32 as i32;
+    const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100_u32 as i32;
+    const TRUST_E_BAD_DIGEST: i32 = 0x8009_6010_u32 as i32;
+    const TRUST_E_EXPLICIT_DISTRUST: i32 = 0x800B_0111_u32 as i32;
+    const CERT_E_REVOKED: i32 = 0x800B_010C_u32 as i32;
+    const CERT_E_UNTRUSTEDROOT: i32 = 0x800B_0109_u32 as i32;
+    const CRYPT_E_SECURITY_SETTINGS: i32 = 0x8009_2026_u32 as i32;
+    const TRUST_E_TIME_STAMP: i32 = 0x8009_6005_u32 as i32;
+    const CERT_E_EXPIRED: i32 = 0x800B_0101_u32 as i32;
+    const CERT_E_CHAINING: i32 = 0x800B_010A_u32 as i32;
+    const TRUST_E_COUNTER_SIGNER: i32 = 0x8009_6003_u32 as i32;
+
+    assert_eq!(
+        classify_wintrust_status(CRYPT_E_FILE_ERROR),
+        SignatureStatus::Unknown
+    );
+    assert_eq!(
+        classify_wintrust_status(TRUST_E_PROVIDER_UNKNOWN),
+        SignatureStatus::Unknown
+    );
+    assert_eq!(
+        classify_wintrust_status(TRUST_E_SUBJECT_FORM_UNKNOWN),
+        SignatureStatus::Unsigned
+    );
+    assert_eq!(
+        classify_wintrust_status(TRUST_E_NOSIGNATURE),
+        SignatureStatus::Unsigned
+    );
+
+    let tamper_cases = [
+        (TRUST_E_BAD_DIGEST, "TRUST_E_BAD_DIGEST"),
+        (TRUST_E_EXPLICIT_DISTRUST, "TRUST_E_EXPLICIT_DISTRUST"),
+        (TRUST_E_SUBJECT_NOT_TRUSTED, "TRUST_E_SUBJECT_NOT_TRUSTED"),
+        (CERT_E_REVOKED, "CERT_E_REVOKED"),
+        (CERT_E_UNTRUSTEDROOT, "CERT_E_UNTRUSTEDROOT"),
+        (CRYPT_E_SECURITY_SETTINGS, "CRYPT_E_SECURITY_SETTINGS"),
+        (TRUST_E_TIME_STAMP, "TRUST_E_TIME_STAMP"),
+        (CERT_E_EXPIRED, "CERT_E_EXPIRED"),
+        (CERT_E_CHAINING, "CERT_E_CHAINING"),
+        (TRUST_E_COUNTER_SIGNER, "TRUST_E_COUNTER_SIGNER"),
+    ];
+    for (code, expected_name) in tamper_cases {
+        match classify_wintrust_status(code) {
+            SignatureStatus::InvalidOrTampered { reason } => {
+                assert!(
+                    reason.contains(expected_name),
+                    "expected {expected_name} in reason {reason:?}"
+                );
+            }
+            other => panic!("expected InvalidOrTampered for {expected_name}, got {other:?}"),
+        }
+    }
+
+    match classify_wintrust_status(0x800B_9999_u32 as i32) {
+        SignatureStatus::InvalidOrTampered { reason } => {
+            assert!(reason.contains("0x800b9999"), "unexpected reason: {reason}");
+        }
+        other => panic!("expected InvalidOrTampered for unknown code, got {other:?}"),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn test_windows_exclusively_locked_file_never_reports_invalid_or_tampered() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp_base = env!("CARGO_TARGET_TMPDIR");
+    std::fs::create_dir_all(tmp_base).expect("create CARGO_TARGET_TMPDIR");
+    let dir = tempfile::Builder::new()
+        .prefix("krait-locked-sig-")
+        .tempdir_in(tmp_base)
+        .expect("tempdir in CARGO_TARGET_TMPDIR");
+    let locked_path = dir.path().join("locked.exe");
+
+    let mut locked_handle = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&locked_path)
+        .expect("open exclusively locked file");
+    locked_handle
+        .write_all(b"MZ-synthetic-exclusively-locked-fixture")
+        .expect("write locked fixture");
+    locked_handle.flush().expect("flush locked fixture");
+
+    let platform = native_platform();
+    let status = platform
+        .signatures
+        .verify_file_signature(&locked_path)
+        .expect("verify_file_signature should not fail on locked file");
+    assert_eq!(
+        status,
+        SignatureStatus::Unknown,
+        "exclusively locked file must map to Unknown, never InvalidOrTampered"
+    );
+
+    drop(locked_handle);
 }

@@ -14,11 +14,11 @@
       <Module>M-KRAIT-PLATFORM</Module>
       <MustPassCommand>cargo test -p krait-platform</MustPassCommand>
       <Command>cargo test -p krait-platform --test platform_tests</Command>
-      <Scenario>Cross-OS parsers (powercfg, pmset, systemd-inhibit, smartctl, schtasks, launchd, btm, XDG desktop), startup identifier validation, origin classification, and MockPlatform contracts.</Scenario>
+      <Scenario>Cross-OS parsers (powercfg, pmset, systemd-inhibit, smartctl, schtasks, launchd, btm, XDG desktop, codesign, Linux pkg verify, /proc/pid/maps, classify_wintrust_status), startup identifier validation, origin classification, live Windows signature and locked-file checks, DPAPI/secret roundtrip, bounded RAM reading, and MockPlatform contracts.</Scenario>
       <TestFiles>
         <File>crates/krait-platform/tests/platform_tests.rs</File>
       </TestFiles>
-      <TraceAssertion>All platform parsers handle valid, localized denied, and malformed inputs without panicking, and startup validators reject injection payloads.</TraceAssertion>
+      <TraceAssertion>All platform parsers and trust mappers handle valid, locked (CRYPT_E_FILE_ERROR to Unknown), unsigned, tampered, localized denied, and malformed inputs without panicking, and startup validators reject injection payloads.</TraceAssertion>
     </V-M-KRAIT-PLATFORM>
     <V-M-KRAIT-TELEMETRY>
       <Module>M-KRAIT-TELEMETRY</Module>
@@ -44,11 +44,35 @@
       </TestFiles>
       <TraceAssertion>Cache cleanup, disk scanning, duplicate grouping, safe deletion, process control, and startup auditing enforce every safety guard and preserve unverified Wave 1 metadata honesty.</TraceAssertion>
     </V-M-KRAIT-REMEDIATION>
+    <V-M-KRAIT-ENGINE>
+      <Module>M-KRAIT-ENGINE</Module>
+      <MustPassCommand>cargo test -p krait-engine</MustPassCommand>
+      <Command>cargo test -p krait-engine --test rules_and_hashdb_tests</Command>
+      <Command>cargo test -p krait-engine --test scanner_tests</Command>
+      <Command>cargo test -p krait-engine --test vault_updater_cloud_guard_tests</Command>
+      <Scenario>YARA-X rule compilation and goodware FP checks, Bloom+redb IOC lookups, PE/ELF/Mach-O heuristics, script de-obfuscation, anti-zip-bomb archive inspection, 6-layer file/RAM scanner, ChaCha20-Poly1305 quarantine vault roundtrip and TOCTOU guards, Ed25519 manifest signature/downgrade verification, opt-in hash-only cloud lookup fail-closed behavior, and Download &amp; USB Guard.</Scenario>
+      <TestFiles>
+        <File>crates/krait-engine/tests/rules_and_hashdb_tests.rs</File>
+        <File>crates/krait-engine/tests/scanner_tests.rs</File>
+        <File>crates/krait-engine/tests/vault_updater_cloud_guard_tests.rs</File>
+      </TestFiles>
+      <TraceAssertion>All 6 detection layers, quarantine encryption/restoration, Ed25519 verification, cloud hash-only fail-closed checks, and foreground guard lifecycle pass deterministically using synthetic benign fixtures.</TraceAssertion>
+    </V-M-KRAIT-ENGINE>
+    <V-M-KRAIT-RULES>
+      <Module>M-KRAIT-RULES</Module>
+      <MustPassCommand>cargo test -p krait-engine --test rules_and_hashdb_tests</MustPassCommand>
+      <Command>cargo test -p krait-engine --test rules_and_hashdb_tests</Command>
+      <Scenario>All bundled miner, script, persistence, and hex-encoded EICAR YARA-X rules compile cleanly, detect synthetic test payloads, produce zero false positives on benign fixtures, and contain no raw ASCII EICAR strings or live executables.</Scenario>
+      <TestFiles>
+        <File>crates/krait-engine/tests/rules_and_hashdb_tests.rs</File>
+      </TestFiles>
+      <TraceAssertion>Bundled rules/ packs compile under YARA-X without warnings and adhere to repository malware-safety hygiene.</TraceAssertion>
+    </V-M-KRAIT-RULES>
     <V-M-KRAIT-ELEVATE>
       <Module>M-KRAIT-ELEVATE</Module>
       <MustPassCommand>cargo test -p krait-elevate</MustPassCommand>
       <Command>cargo test -p krait-elevate --test elevate_security_tests</Command>
-      <Scenario>Oversized/unknown-field/duplicate-key ElevatedRequest rejection, protected-process blocking, startup validation, symlink/non-shared parent rejection, and valid one-shot file exchange.</Scenario>
+      <Scenario>Oversized/unknown-field/duplicate-key ElevatedRequest rejection, protected-process blocking, startup validation, ScanProcessMemory bounds and in-process YARA-X dispatch, symlink/non-shared parent rejection, and valid one-shot file exchange.</Scenario>
       <TestFiles>
         <File>crates/krait-elevate/tests/elevate_security_tests.rs</File>
       </TestFiles>
@@ -58,7 +82,7 @@
       <Module>M-KRAIT-CLI</Module>
       <MustPassCommand>cargo test -p krait-cli</MustPassCommand>
       <Command>cargo test -p krait-cli --test cli_tests</Command>
-      <Scenario>Dry-run clean preview, explicit clean apply on temp root, disk stale/duplicates JSON output, processes, startup list, health inspection, and multilingual output.</Scenario>
+      <Scenario>Dry-run clean preview, explicit clean apply on temp root, disk stale/duplicates JSON output, processes (--deep/--ram), startup list, health inspection, scan, quarantine, rules status/verify, and multilingual output.</Scenario>
       <TestFiles>
         <File>crates/krait-cli/tests/cli_tests.rs</File>
       </TestFiles>
@@ -68,21 +92,22 @@
       <Module>M-KRAIT-APP-TAURI</Module>
       <MustPassCommand>cargo test --manifest-path app/src-tauri/Cargo.toml</MustPassCommand>
       <Command>cargo test --manifest-path app/src-tauri/Cargo.toml --test tauri_contract_tests</Command>
-      <Scenario>Hardened tauri.conf.json CSP and capability permissions, externalBin sidecar declaration, critical PID blocking, frozen-PID tracking, unverified startup metadata, settings/exclusions persistence, app_data_dir protection, and cleanup history logging.</Scenario>
+      <Scenario>Hardened tauri.conf.json CSP and capability permissions, externalBin sidecar declaration, critical PID blocking, frozen-PID tracking, verified startup signature metadata, Wave 2 security scan/quarantine/allowlist/rule DB/VT secret/opt-in cloud lookup/guard lifecycle contracts, settings/exclusions persistence, app_data_dir protection, and cleanup history logging.</Scenario>
       <TestFiles>
         <File>app/src-tauri/tests/tauri_contract_tests.rs</File>
       </TestFiles>
-      <TraceAssertion>Tauri shell configuration forbids shell/fs wildcards and unsafe-eval, and IPC core handlers enforce Wave 1 safety, honesty, and persistence contracts via MockPlatform.</TraceAssertion>
+      <TraceAssertion>Tauri shell configuration forbids shell/fs wildcards and unsafe-eval, and IPC core handlers enforce Wave 1 and Wave 2 safety, honesty, privacy, and persistence contracts via MockPlatform.</TraceAssertion>
     </V-M-KRAIT-APP-TAURI>
     <V-M-KRAIT-APP-UI>
       <Module>M-KRAIT-APP-UI</Module>
       <MustPassCommand>npm --prefix app test -- --run</MustPassCommand>
       <Command>npm --prefix app run build</Command>
-      <Scenario>App shell navigation, 4-language switching, theme switching, frozen-exit confirmation modal, Overview, Safe Caches, Disk Map, Stale/Large Files, Duplicates keep-one guard, Processes, Startup, Hardware/Power, and Settings workflows.</Scenario>
+      <Scenario>App shell navigation, 4-language switching, theme switching, frozen-exit confirmation modal, Overview, Security &amp; Threats (scan, deep process scan, quarantine, allowlist, rule DB, opt-in cloud lookup, Download &amp; USB Guard), Safe Caches, Disk Map, Stale/Large Files, Duplicates keep-one guard, Processes, Startup (verified signature badges), Hardware/Power, and Settings workflows.</Scenario>
       <TestFiles>
         <File>app/src/__tests__/app_shell.test.tsx</File>
         <File>app/src/__tests__/storage_and_overview.test.tsx</File>
         <File>app/src/__tests__/processes_startup_hardware.test.tsx</File>
+        <File>app/src/__tests__/security_and_signatures.test.tsx</File>
       </TestFiles>
       <TraceAssertion>Frontend Vitest suites and TypeScript/Vite production build pass with zero errors and keep all 4 locale bundles wired through react-i18next.</TraceAssertion>
     </V-M-KRAIT-APP-UI>

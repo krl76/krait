@@ -23,11 +23,9 @@ use krait_common::models::{
 use krait_common::safety::validate_controllable_process;
 use krait_common::security::SignatureStatus;
 use windows::Win32::Foundation::{
-    CERT_E_EXPIRED, CERT_E_REVOKED, CERT_E_UNTRUSTEDROOT, CRYPT_E_SECURITY_SETTINGS, CloseHandle,
-    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
     ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PARTIAL_COPY, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    HLOCAL, HWND, LocalFree, TRUST_E_BAD_DIGEST, TRUST_E_EXPLICIT_DISTRUST, TRUST_E_NOSIGNATURE,
-    TRUST_E_SUBJECT_FORM_UNKNOWN, TRUST_E_SUBJECT_NOT_TRUSTED, WAIT_OBJECT_0,
+    HLOCAL, HWND, LocalFree, TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_FORM_UNKNOWN, WAIT_OBJECT_0,
 };
 use windows::Win32::Globalization::{CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::Security::Authorization::{
@@ -98,9 +96,10 @@ use windows::core::{GUID, PCWSTR, PWSTR, s, w};
 
 use crate::PlatformBundle;
 use crate::parsers::{
-    classify_startup_origin, decode_windows_cmd_output_strict, extract_executable_path,
-    parse_ata_smart_return_status, parse_nvme_health_log, parse_powercfg_requests,
-    parse_schtasks_xml, validate_scheduled_task_uri, validate_startup_file_in_roots,
+    classify_startup_origin, classify_wintrust_status, decode_windows_cmd_output_strict,
+    extract_executable_path, parse_ata_smart_return_status, parse_nvme_health_log,
+    parse_powercfg_requests, parse_schtasks_xml, validate_scheduled_task_uri,
+    validate_startup_file_in_roots,
 };
 use crate::shared::{
     GuardedTrash, SysinfoProcessState, clamp_memory_limits, list_drives_sysinfo, read_bounded_file,
@@ -1843,46 +1842,6 @@ impl Drop for CertContextGuard {
     }
 }
 
-fn map_wintrust_status(status: i32) -> SignatureStatus {
-    if status == TRUST_E_NOSIGNATURE.0 || status == TRUST_E_SUBJECT_FORM_UNKNOWN.0 {
-        SignatureStatus::Unsigned
-    } else if status == TRUST_E_BAD_DIGEST.0 {
-        SignatureStatus::InvalidOrTampered {
-            reason: "File digest mismatch (TRUST_E_BAD_DIGEST)".to_string(),
-        }
-    } else if status == TRUST_E_EXPLICIT_DISTRUST.0 {
-        SignatureStatus::InvalidOrTampered {
-            reason: "Explicitly distrusted signature (TRUST_E_EXPLICIT_DISTRUST)".to_string(),
-        }
-    } else if status == TRUST_E_SUBJECT_NOT_TRUSTED.0 {
-        SignatureStatus::InvalidOrTampered {
-            reason: "Signature is not trusted (TRUST_E_SUBJECT_NOT_TRUSTED)".to_string(),
-        }
-    } else if status == CERT_E_REVOKED.0 {
-        SignatureStatus::InvalidOrTampered {
-            reason: "Signing certificate was revoked (CERT_E_REVOKED)".to_string(),
-        }
-    } else if status == CERT_E_UNTRUSTEDROOT.0 {
-        SignatureStatus::InvalidOrTampered {
-            reason: "Signing certificate chains to an untrusted root (CERT_E_UNTRUSTEDROOT)"
-                .to_string(),
-        }
-    } else if status == CERT_E_EXPIRED.0 {
-        SignatureStatus::InvalidOrTampered {
-            reason: "Signing certificate has expired (CERT_E_EXPIRED)".to_string(),
-        }
-    } else if status == CRYPT_E_SECURITY_SETTINGS.0 {
-        SignatureStatus::InvalidOrTampered {
-            reason: "Signature blocked by security settings (CRYPT_E_SECURITY_SETTINGS)"
-                .to_string(),
-        }
-    } else {
-        SignatureStatus::InvalidOrTampered {
-            reason: format!("WinVerifyTrust failed with status 0x{:08x}", status as u32),
-        }
-    }
-}
-
 fn extract_signer_publisher(path: &Path, is_catalog: bool) -> Option<String> {
     let wide = to_wide_null(path.as_os_str());
     let mut store = HCERTSTORE::default();
@@ -2165,7 +2124,7 @@ impl WindowsSignatureBackend {
             }));
         }
 
-        Ok(Some(map_wintrust_status(status)))
+        Ok(Some(classify_wintrust_status(status)))
     }
 }
 
@@ -2226,7 +2185,7 @@ impl SignatureBackend for WindowsSignatureBackend {
             return Ok(SignatureStatus::Unsigned);
         }
 
-        Ok(map_wintrust_status(status))
+        Ok(classify_wintrust_status(status))
     }
 }
 

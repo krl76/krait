@@ -137,9 +137,9 @@ krait timeline --idle-anomalies
 
 - [x] Спецификация архитектуры и дизайн для повседневных пользователей ([ARCHITECTURE.md](ARCHITECTURE.md))
 - [x] Мультиязычная документация, репозиторий и управление `.grace/` (`en`, `ru`, `es`, `zh-CN`)
-- [ ] **Wave 1 — Десктопное приложение гигиены и CLI (0% в фоне):** Cargo workspace, `krait-common`, `krait-platform` (Windows 10/11, macOS 13+ с IOKit/TCC UX, Linux), одноразовый `krait-elevate`, безопасная очистка кэшей / старых файлов / дубликатов + карта диска, Freeze/Eco-Throttle, обратимая автозагрузка (путь + непроверенные метаданные), S.M.A.R.T./батарея/блокировки сна, UI на Tauri 2 + React, `krait-cli`, раздельные `ci.yml`/`release.yml` (неподписанные / ad-hoc превью-установщики, ID `io.github.krl76.krait`)
-- [ ] **Wave 2 — Антивирус и защита от угроз:** 6-слойный `krait-engine` (`redb` + Bloom + `goblin` + `yara-x`), криптографическая проверка подписей ОС, обновления Ed25519, карантин ChaCha20-Poly1305, скан RAM через YARA-X, Download & USB Guard, режим Chameleon Rescue
-- [ ] **Wave 3 — Опциональная фоновая защита (`kraitd`), антимайнер и доп. инструменты:** опциональный `kraitd` + `krait-ipc`, 24-часовой таймлайн, Idle-Trap, GPU, атомарное удаление watchdog, NetWatch и аудит прокси/DNS/DoH/CA, Privacy/Clipper Guard, чистый деинсталлятор и профили (`AFK Guard`, `Focus/Game`)
+- [x] **Wave 1 — Десктопное приложение гигиены и CLI (0% в фоне):** Cargo workspace, `krait-common`, `krait-platform` (Windows 10/11, macOS 13+ с IOKit/TCC UX, Linux), одноразовый `krait-elevate`, безопасная очистка кэшей / старых файлов / дубликатов + карта диска, Freeze/Eco-Throttle, обратимая автозагрузка (путь + непроверенные метаданные), S.M.A.R.T./батарея/блокировки сна, UI на Tauri 2 + React, `krait-cli`, раздельные `ci.yml`/`release.yml` (неподписанные / ad-hoc превью-установщики, ID `io.github.krl76.krait`)
+- [x] **Wave 2 — Антивирус и защита от угроз:** 6-слойный `krait-engine` (`redb` + Bloom + `goblin` + `yara-x`), криптографическая проверка подписей ОС, обновления Ed25519, карантин ChaCha20-Poly1305, скан RAM через YARA-X, Download & USB Guard, опциональная проверка только по хешу
+- [ ] **Wave 3 — Опциональная фоновая защита (`kraitd`), антимайнер и доп. инструменты:** опциональный `kraitd` + `krait-ipc`, режим Chameleon Rescue CLI, 24-часовой таймлайн, Idle-Trap, GPU, атомарное удаление watchdog, NetWatch и аудит прокси/DNS/DoH/CA, Privacy/Clipper Guard, чистый деинсталлятор и профили (`AFK Guard`, `Focus/Game`)
 
 ---
 
