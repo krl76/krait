@@ -1,0 +1,348 @@
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+use krait_common::guard::{
+    DaemonMode, GpuMetrics, SmartProfile, TamperFinding, TamperKind, TamperSeverity,
+};
+use krait_common::i18n::LocalizedText;
+use krait_common::models::{ProcessControlAction, ProcessInfo, SmartHealth};
+use krait_common::store::LocalStore;
+use krait_ipc::client::IpcClient;
+use krait_ipc::protocol::{IpcRequest, IpcResponse};
+use krait_ipc::transport::default_ipc_endpoint;
+use krait_platform::mock::MockPlatform;
+use kraitd::KraitDaemon;
+use tempfile::TempDir;
+
+fn test_tempdir() -> TempDir {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(base).expect("create target tmpdir");
+    tempfile::Builder::new()
+        .prefix("kraitd-test-")
+        .tempdir_in(base)
+        .expect("create tempdir in CARGO_TARGET_TMPDIR")
+}
+
+fn wait_for_daemon_ping(client: &IpcClient) -> IpcResponse {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match client.call(&IpcRequest::Ping) {
+            Ok(resp) => return resp,
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            Err(err) => panic!("daemon did not become reachable before timeout: {err}"),
+        }
+    }
+}
+
+#[test]
+fn test_kraitd_ipc_lifecycle_profile_switch_timeline_and_shutdown() {
+    let dir = test_tempdir();
+    let data_dir = dir.path().to_path_buf();
+    let endpoint = default_ipc_endpoint(&data_dir);
+    let lock_path = data_dir.join("kraitd.lock");
+
+    let mock = MockPlatform::new();
+    mock.configure(|state| {
+        state.is_elevated = true;
+        state.user_idle_secs = 0;
+        state.processes = vec![ProcessInfo {
+            pid: 4242,
+            parent_pid: Some(1),
+            name: "sample-app".to_string(),
+            exe_path: None,
+            cpu_percent: 12.5,
+            memory_bytes: 128 * 1024 * 1024,
+            disk_write_bytes_per_sec: 1024,
+            disk_written_total_bytes: 4096,
+            is_frozen: false,
+            is_throttled: false,
+            is_protected: false,
+            hogs: Vec::new(),
+        }];
+        state.gpus = vec![GpuMetrics {
+            name: "Mock GPU 0".to_string(),
+            vendor: "Mock".to_string(),
+            utilization_percent: Some(18.0),
+            memory_used_bytes: Some(512 * 1024 * 1024),
+            memory_total_bytes: Some(4 * 1024 * 1024 * 1024),
+            temperature_celsius: Some(48),
+        }];
+        state.smart = vec![SmartHealth {
+            device_id: "mock-nvme0".to_string(),
+            model: "Mock NVMe SSD".to_string(),
+            healthy: true,
+            temperature_celsius: Some(37),
+            wear_percent_used: Some(3),
+            power_on_hours: Some(1200),
+            media_errors: Some(0),
+        }];
+        state.tamper_findings = vec![TamperFinding {
+            id: "tamper:hosts:example".to_string(),
+            kind: TamperKind::HostsHijack,
+            severity: TamperSeverity::Critical,
+            target: "127.0.0.1 www.virustotal.com".to_string(),
+            repairable: true,
+            summary: LocalizedText::new("tamper.hosts_hijack")
+                .with_param("domain", "www.virustotal.com")
+                .with_param("ip", "127.0.0.1"),
+            technical_detail: "127.0.0.1 www.virustotal.com".to_string(),
+        }];
+    });
+
+    let daemon = KraitDaemon::new(
+        mock.clone().into_bundle(),
+        data_dir.clone(),
+        endpoint.clone(),
+        DaemonMode::Session,
+    )
+    .expect("construct KraitDaemon");
+
+    assert!(
+        lock_path.is_file(),
+        "lockfile must exist while daemon is live"
+    );
+
+    // Second instance on same data_dir must be rejected while the first holds the lock.
+    let duplicate = KraitDaemon::new(
+        mock.clone().into_bundle(),
+        data_dir.clone(),
+        endpoint.clone(),
+        DaemonMode::Session,
+    );
+    assert!(
+        duplicate.is_err(),
+        "second KraitDaemon instance on same data_dir must fail single-instance lock"
+    );
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || daemon.run(shutdown_clone));
+
+    let client = IpcClient::new(endpoint.clone()).with_timeout(Duration::from_secs(5));
+
+    // 1. Ping
+    let pong = wait_for_daemon_ping(&client);
+    match pong {
+        IpcResponse::Pong { status } => {
+            assert!(status.running);
+            assert_eq!(status.mode, DaemonMode::Session);
+            assert_eq!(status.profile, SmartProfile::Standard);
+            assert_eq!(status.pid, Some(std::process::id()));
+            assert_eq!(status.ipc_endpoint, endpoint);
+        }
+        other => panic!("expected Pong, got {other:?}"),
+    }
+
+    // 2. GetStatus
+    match client.call(&IpcRequest::GetStatus).expect("GetStatus") {
+        IpcResponse::Status { status } => {
+            assert!(status.running);
+            assert_eq!(status.profile, SmartProfile::Standard);
+        }
+        other => panic!("expected Status, got {other:?}"),
+    }
+
+    // 3. SetProfile(AfkGuard)
+    match client
+        .call(&IpcRequest::SetProfile {
+            profile: SmartProfile::AfkGuard,
+        })
+        .expect("SetProfile")
+    {
+        IpcResponse::Status { status } => {
+            assert_eq!(status.profile, SmartProfile::AfkGuard);
+        }
+        other => panic!("expected Status after SetProfile, got {other:?}"),
+    }
+
+    // Verify persisted in LocalStore.
+    let store = LocalStore::open(&data_dir.join("krait.db")).expect("open LocalStore");
+    let guard_settings = store.load_guard_settings().expect("load guard settings");
+    assert_eq!(guard_settings.active_profile, SmartProfile::AfkGuard);
+
+    // 4. GetTimeline (wait briefly for initial sample persisted by background sampler thread)
+    let mut got_samples = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match client
+            .call(&IpcRequest::GetTimeline { window_secs: 3600 })
+            .expect("GetTimeline")
+        {
+            IpcResponse::Timeline { samples, .. } => {
+                if !samples.is_empty() {
+                    got_samples = true;
+                    break;
+                }
+            }
+            other => panic!("expected Timeline, got {other:?}"),
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        got_samples,
+        "background sampler must persist at least one timeline sample"
+    );
+
+    // 5. ListIdleTrapFindings
+    match client
+        .call(&IpcRequest::ListIdleTrapFindings { limit: 20 })
+        .expect("ListIdleTrapFindings")
+    {
+        IpcResponse::IdleTrapFindings { findings } => {
+            assert!(findings.is_empty());
+        }
+        other => panic!("expected IdleTrapFindings, got {other:?}"),
+    }
+
+    // 6. AuditTampering
+    match client
+        .call(&IpcRequest::AuditTampering)
+        .expect("AuditTampering")
+    {
+        IpcResponse::TamperFindings { findings } => {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].kind, TamperKind::HostsHijack);
+        }
+        other => panic!("expected TamperFindings, got {other:?}"),
+    }
+
+    // 7. RunElevated(QuerySmart) — delegated directly to krait_elevate::dispatch::handle_request
+    match client
+        .call(&IpcRequest::RunElevated {
+            request: ElevatedRequest::QuerySmart,
+        })
+        .expect("RunElevated(QuerySmart)")
+    {
+        IpcResponse::Elevated {
+            response: ElevatedResponse::Smart { items },
+        } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].device_id, "mock-nvme0");
+            assert!(items[0].healthy);
+        }
+        other => panic!("expected Elevated(Smart), got {other:?}"),
+    }
+
+    // 8. RunElevated safety re-validation (protected process must be rejected via krait-elevate)
+    match client
+        .call(&IpcRequest::RunElevated {
+            request: ElevatedRequest::ControlProcess {
+                pid: 4,
+                name: "System".to_string(),
+                action: ProcessControlAction::Terminate,
+            },
+        })
+        .expect("RunElevated(protected ControlProcess)")
+    {
+        IpcResponse::Elevated {
+            response: ElevatedResponse::Error { code, .. },
+        } => {
+            assert_eq!(code, "safety_violation");
+        }
+        other => panic!("expected safety_violation for protected process, got {other:?}"),
+    }
+
+    // 9. Shutdown
+    match client.call(&IpcRequest::Shutdown).expect("Shutdown") {
+        IpcResponse::Ack => {}
+        other => panic!("expected Ack on Shutdown, got {other:?}"),
+    }
+
+    handle
+        .join()
+        .expect("daemon thread panicked")
+        .expect("daemon run exited cleanly");
+
+    assert!(
+        !lock_path.exists(),
+        "lockfile must be removed on clean shutdown: {}",
+        lock_path.display()
+    );
+    #[cfg(unix)]
+    assert!(
+        !Path::new(&endpoint).exists(),
+        "Unix socket file must be removed on clean shutdown: {endpoint}"
+    );
+
+    // 10. Stale lockfile recovery (simulates leftover lock file after an unclean crash)
+    fs::write(&lock_path, "999999\n").expect("write stale lockfile");
+    let recovered = KraitDaemon::new(mock.into_bundle(), data_dir, endpoint, DaemonMode::Session);
+    assert!(
+        recovered.is_ok(),
+        "KraitDaemon must recover cleanly from an unlocked stale lockfile"
+    );
+    drop(recovered);
+    assert!(!lock_path.exists(), "lockfile must be cleaned up on drop");
+}
+
+#[test]
+fn test_kraitd_routes_daemon_elevation_launcher_without_fallback() {
+    use krait_ipc::client::DaemonElevationLauncher;
+    use krait_platform::traits::ElevationLauncher;
+
+    let dir = test_tempdir();
+    let data_dir = dir.path().to_path_buf();
+    let endpoint = default_ipc_endpoint(&data_dir);
+
+    let daemon_mock = MockPlatform::new();
+    daemon_mock.configure(|state| {
+        state.is_elevated = true;
+        state.smart = vec![SmartHealth {
+            device_id: "nvme-elevated-0".to_string(),
+            model: "NVMe Direct".to_string(),
+            healthy: true,
+            temperature_celsius: Some(41),
+            wear_percent_used: Some(1),
+            power_on_hours: Some(500),
+            media_errors: Some(0),
+        }];
+    });
+
+    let fallback_mock = MockPlatform::new();
+
+    let daemon = KraitDaemon::new(
+        daemon_mock.into_bundle(),
+        data_dir,
+        endpoint.clone(),
+        DaemonMode::SystemService,
+    )
+    .expect("construct KraitDaemon");
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || daemon.run(shutdown_clone));
+
+    let client = IpcClient::new(endpoint.clone()).with_timeout(Duration::from_secs(5));
+    let _ = wait_for_daemon_ping(&client);
+
+    let launcher = DaemonElevationLauncher {
+        ipc_endpoint: endpoint,
+        fallback: Arc::new(fallback_mock.clone()),
+    };
+
+    let resp = launcher
+        .run_elevated(&ElevatedRequest::QuerySmart)
+        .expect("DaemonElevationLauncher should succeed via kraitd");
+    match resp {
+        ElevatedResponse::Smart { items } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].device_id, "nvme-elevated-0");
+        }
+        other => panic!("expected ElevatedResponse::Smart, got {other:?}"),
+    }
+    assert!(
+        fallback_mock.snapshot().elevated_requests.is_empty(),
+        "fallback elevation launcher must not be called while kraitd is reachable"
+    );
+
+    let _ = client.call(&IpcRequest::Shutdown).expect("Shutdown");
+    handle
+        .join()
+        .expect("daemon thread panicked")
+        .expect("daemon exited cleanly");
+}

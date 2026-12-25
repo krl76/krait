@@ -644,3 +644,276 @@ fn test_cli_processes_deep_live_host_ignored() {
             .is_some()
     );
 }
+
+#[test]
+fn test_chameleon_identity_is_neutral_and_avoids_av_keywords() {
+    use std::collections::HashSet;
+
+    let forbidden = ["krait", "antivirus", "scanner", "miner", "rescue"];
+    let mut seen = HashSet::new();
+
+    for _ in 0..32 {
+        let name = krait_cli::chameleon::plan_chameleon_binary_name();
+        assert!(!name.trim().is_empty(), "binary name must not be empty");
+        assert!(
+            !name.contains('/') && !name.contains('\\'),
+            "binary name must not contain path separators: {name}"
+        );
+        let lower = name.to_ascii_lowercase();
+        for kw in forbidden {
+            assert!(
+                !lower.contains(kw),
+                "chameleon name '{name}' must never contain forbidden keyword '{kw}'"
+            );
+        }
+        #[cfg(windows)]
+        assert!(
+            lower.ends_with(".exe"),
+            "chameleon name on Windows must end with .exe: {name}"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            !lower.ends_with(".exe"),
+            "chameleon name on Unix should not end with .exe: {name}"
+        );
+        assert!(
+            seen.insert(name.clone()),
+            "expected unique randomized chameleon binary name, got duplicate: {name}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_timeline_audit_daemon_status_and_rescue_json() {
+    let data_dir = test_tempdir();
+    let scan_dir = test_tempdir();
+    let chameleon_tmp = test_tempdir();
+
+    let fixture = scan_dir.path().join("synthetic-miner-config.json");
+    let content = r#"{
+        "autosave": true,
+        "randomx": { "mode": "auto" },
+        "pools": [
+            {
+                "url": "stratum+tcp://pool.example.invalid:3333",
+                "user": "44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A",
+                "pass": "x",
+                "keepalive": true
+            }
+        ],
+        "donate-level": 1
+    }"#;
+    fs::write(&fixture, content).expect("write harmless synthetic XMRig fixture");
+
+    let bin = env!("CARGO_BIN_EXE_krait");
+
+    // 1. `krait timeline --json`
+    let timeline_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["timeline", "--json"])
+        .output()
+        .expect("run krait timeline --json");
+    assert!(
+        timeline_out.status.success(),
+        "timeline stderr: {}",
+        String::from_utf8_lossy(&timeline_out.stderr)
+    );
+    let timeline_json: Value =
+        serde_json::from_slice(&timeline_out.stdout).expect("valid timeline JSON");
+    assert!(
+        timeline_json
+            .get("samples")
+            .and_then(Value::as_array)
+            .is_some()
+    );
+    assert!(
+        timeline_json
+            .get("spikes")
+            .and_then(Value::as_array)
+            .is_some()
+    );
+    assert!(
+        timeline_json
+            .get("idle_trap_findings")
+            .and_then(Value::as_array)
+            .is_some()
+    );
+
+    // 2. `krait audit --system --json`
+    let audit_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["audit", "--system", "--json"])
+        .output()
+        .expect("run krait audit --system --json");
+    assert!(
+        audit_out.status.success(),
+        "audit stderr: {}",
+        String::from_utf8_lossy(&audit_out.stderr)
+    );
+    let audit_json: Value = serde_json::from_slice(&audit_out.stdout).expect("valid audit JSON");
+    assert!(
+        audit_json
+            .get("findings")
+            .and_then(Value::as_array)
+            .is_some()
+    );
+
+    // 3. `krait daemon status --json`
+    let daemon_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["daemon", "status", "--json"])
+        .output()
+        .expect("run krait daemon status --json");
+    assert!(
+        daemon_out.status.success(),
+        "daemon status stderr: {}",
+        String::from_utf8_lossy(&daemon_out.stderr)
+    );
+    let daemon_json: Value =
+        serde_json::from_slice(&daemon_out.stdout).expect("valid daemon status JSON");
+    assert_eq!(
+        daemon_json.get("running").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(daemon_json.get("mode").and_then(Value::as_str), Some("Off"));
+
+    // 4. `krait rescue --target <synthetic-dir> --json`
+    let rescue_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["rescue", "--target"])
+        .arg(scan_dir.path())
+        .arg("--json")
+        .output()
+        .expect("run krait rescue --json");
+    assert!(
+        rescue_out.status.success(),
+        "rescue stderr: {}",
+        String::from_utf8_lossy(&rescue_out.stderr)
+    );
+    let rescue_json: Value = serde_json::from_slice(&rescue_out.stdout).expect("valid rescue JSON");
+    assert_eq!(
+        rescue_json.get("chameleon_active").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert!(
+        rescue_json
+            .get("file_scan")
+            .and_then(|s| s.get("findings"))
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty()),
+        "expected synthetic fixture finding in rescue output: {rescue_json}"
+    );
+    assert!(
+        rescue_json
+            .get("tamper_findings")
+            .and_then(Value::as_array)
+            .is_some()
+    );
+
+    // 5. `krait rescue --chameleon --target <synthetic-dir> --json`
+    let cham_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .env("TMP", chameleon_tmp.path())
+        .env("TEMP", chameleon_tmp.path())
+        .env("TMPDIR", chameleon_tmp.path())
+        .args(["rescue", "--chameleon", "--target"])
+        .arg(scan_dir.path())
+        .arg("--json")
+        .output()
+        .expect("run krait rescue --chameleon --json");
+    assert!(
+        cham_out.status.success(),
+        "chameleon rescue stderr: {}",
+        String::from_utf8_lossy(&cham_out.stderr)
+    );
+    let cham_json: Value =
+        serde_json::from_slice(&cham_out.stdout).expect("valid chameleon rescue JSON");
+    assert_eq!(
+        cham_json.get("chameleon_active").and_then(Value::as_bool),
+        Some(true)
+    );
+    let proc_name = cham_json
+        .get("process_name")
+        .and_then(Value::as_str)
+        .expect("process_name string");
+    assert!(
+        !proc_name.to_ascii_lowercase().contains("krait"),
+        "chameleon child must run under neutral executable name, got: {proc_name}"
+    );
+    assert!(
+        cham_json
+            .get("file_scan")
+            .and_then(|s| s.get("findings"))
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty()),
+        "expected synthetic fixture finding in chameleon rescue output: {cham_json}"
+    );
+
+    // Verify ZERO leftover chameleon temp dirs in our isolated TEMP dir!
+    let leftover: Vec<_> = fs::read_dir(chameleon_tmp.path())
+        .expect("read chameleon_tmp")
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "chameleon re-exec must clean up its temp directory completely, found leftovers: {leftover:?}"
+    );
+
+    // 6. `krait daemon profile afk --json` persists profile offline into KRAIT_DATA_DIR
+    let prof_out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", data_dir.path())
+        .args(["daemon", "profile", "afk", "--json"])
+        .output()
+        .expect("run krait daemon profile afk --json");
+    assert!(
+        prof_out.status.success(),
+        "daemon profile stderr: {}",
+        String::from_utf8_lossy(&prof_out.stderr)
+    );
+    let prof_json: Value =
+        serde_json::from_slice(&prof_out.stdout).expect("valid daemon profile JSON");
+    assert_eq!(
+        prof_json.get("profile").and_then(Value::as_str),
+        Some("AfkGuard")
+    );
+
+    // 7. Localized human-readable daemon status & timeline output across all 4 locales
+    for lang in ["en", "ru", "es", "zh-CN"] {
+        let status_human = Command::new(bin)
+            .env("KRAIT_DATA_DIR", data_dir.path())
+            .args(["--lang", lang, "daemon", "status"])
+            .output()
+            .expect("run localized daemon status");
+        assert!(
+            status_human.status.success(),
+            "lang={lang} daemon status stderr: {}",
+            String::from_utf8_lossy(&status_human.stderr)
+        );
+        let text = String::from_utf8_lossy(&status_human.stdout);
+        assert!(
+            !text.contains("cli.daemon_status_title")
+                && !text.contains("guard.stopped")
+                && !text.contains("profile.afk_guard"),
+            "raw localization key leaked for lang={lang}: {text}"
+        );
+
+        let tl_human = Command::new(bin)
+            .env("KRAIT_DATA_DIR", data_dir.path())
+            .args(["--lang", lang, "timeline"])
+            .output()
+            .expect("run localized timeline");
+        assert!(
+            tl_human.status.success(),
+            "lang={lang} timeline stderr: {}",
+            String::from_utf8_lossy(&tl_human.stderr)
+        );
+        let tl_text = String::from_utf8_lossy(&tl_human.stdout);
+        assert!(
+            !tl_text.contains("timeline.title")
+                && !tl_text.contains("timeline.spikes_title")
+                && !tl_text.contains("timeline.idle_trap_title"),
+            "raw localization key leaked in timeline for lang={lang}: {tl_text}"
+        );
+    }
+}

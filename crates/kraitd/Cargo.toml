@@ -1,0 +1,21 @@
+[package]
+name = "kraitd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Opt-in local-first background guard daemon for Krait (24h timeline, Idle-Trap correlator, ACL-protected IPC)."
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+krait-common = { path = "../krait-common" }
+krait-elevate = { path = "../krait-elevate" }
+krait-engine = { path = "../krait-engine" }
+krait-ipc = { path = "../krait-ipc" }
+krait-platform = { path = "../krait-platform" }
+krait-remediation = { path = "../krait-remediation" }
+krait-telemetry = { path = "../krait-telemetry" }
+
+[dev-dependencies]
+tempfile.workspace = true

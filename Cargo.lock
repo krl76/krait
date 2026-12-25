@@ -1858,6 +1858,7 @@ dependencies = [
  "hex",
  "krait-common",
  "krait-engine",
+ "krait-ipc",
  "krait-platform",
  "krait-remediation",
  "krait-telemetry",
@@ -1978,6 +1979,22 @@ dependencies = [
  "krait-common",
  "krait-platform",
  "sha2 0.11.3",
+ "tempfile",
+]
+
+[[package]]
+name = "kraitd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "krait-common",
+ "krait-elevate",
+ "krait-engine",
+ "krait-ipc",
+ "krait-platform",
+ "krait-remediation",
+ "krait-telemetry",
  "tempfile",
 ]
 

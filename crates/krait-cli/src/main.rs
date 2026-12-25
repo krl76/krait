@@ -8,18 +8,28 @@ use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
-use clap::{ArgGroup, Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use krait_cli::chameleon::run_chameleon_reexec;
+use krait_common::elevation::{ElevatedRequest, ElevatedResponse, map_elevated_error};
+use krait_common::guard::{
+    DaemonMode, DaemonStatus, GpuMetrics, IdleTrapFinding, ServiceAction, SmartProfile,
+    TamperFinding, TamperKind, TamperRepairResult, TamperSeverity, TimelineSample, TimelineSpike,
+};
 use krait_common::i18n::{LocaleCode, LocalizedText};
 use krait_common::models::{
     CacheCategory, CachePreview, CleanupSummary, DiskNode, HardwareHealthReport, HogKind,
     StaleCategory, StaleFileItem, StartupOrigin,
 };
 use krait_common::security::{
-    DetectionLayer, RuleDbStatus, ScanMode, SignatureStatus, ThreatVerdict, VerdictKind,
+    DetectionLayer, RuleDbStatus, ScanMode, SecurityScanReport, SignatureStatus, ThreatVerdict,
+    VerdictKind,
 };
 use krait_common::store::LocalStore;
 use krait_engine::hash_db::HashIocDb;
@@ -27,8 +37,11 @@ use krait_engine::quarantine::QuarantineVault;
 use krait_engine::scanner::{ScanOptions, SecurityScanner};
 use krait_engine::updater::SignedDbUpdater;
 use krait_engine::yara_engine::{BUNDLED_STARTER_VERSION, YaraEngine};
+use krait_ipc::client::{DaemonElevationLauncher, IpcClient};
+use krait_ipc::protocol::{IpcRequest, IpcResponse};
+use krait_ipc::transport::default_ipc_endpoint;
 use krait_platform::native_platform;
-use krait_platform::traits::HardwareBackend;
+use krait_platform::traits::{ElevationLauncher, HardwareBackend};
 use krait_remediation::caches::{
     CacheTargetConfig, CacheTargetEntry, DEV_CACHE_MIN_BYTES, NativeDockerProbe, apply_safe_caches,
     preview_safe_caches,
@@ -36,8 +49,10 @@ use krait_remediation::caches::{
 use krait_remediation::disk::{DiskScanOptions, scan_disk_and_stale};
 use krait_remediation::duplicates::{DuplicateOptions, find_exact_duplicates};
 use krait_remediation::startup::StartupAuditor;
+use krait_remediation::tamper::TamperAuditor;
 use krait_telemetry::hardware::collect_hardware_health;
 use krait_telemetry::processes::{ProcessMonitor, ProcessSnapshot};
+use krait_telemetry::timeline::detect_timeline_spikes;
 use serde::Serialize;
 
 use crate::i18n::{Bundle, format_bytes};
@@ -63,6 +78,10 @@ struct Cli {
     #[arg(long = "lang", global = true, default_value = "en")]
     lang: LocaleCode,
 
+    /// Internal flag set when re-executed under a neutral Chameleon process name.
+    #[arg(long = "chameleon-child", global = true, hide = true)]
+    chameleon_child: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -85,6 +104,14 @@ enum Commands {
     Quarantine(QuarantineArgs),
     /// Check rule database status or verify/apply Ed25519-signed update bundles.
     Rules(RulesArgs),
+    /// Run a standalone rescue sweep with optional Chameleon neutral-name re-execution.
+    Rescue(RescueArgs),
+    /// Inspect the 24-hour performance timeline, load spikes, GPU metrics, and Idle-Trap findings.
+    Timeline(TimelineArgs),
+    /// Audit OS security tampering indicators and optionally run targeted safe repairs.
+    Audit(AuditArgs),
+    /// Manage the opt-in kraitd background guard daemon and Smart Profiles.
+    Daemon(DaemonArgs),
 }
 
 #[derive(Debug, Args)]
@@ -262,6 +289,155 @@ enum RulesCommand {
     },
 }
 
+#[derive(Debug, Args)]
+struct RescueArgs {
+    /// Re-launch the rescue sweep under a randomized neutral binary name.
+    #[arg(long = "chameleon")]
+    chameleon: bool,
+
+    /// Explicit file or folder target to scan (scans quick risk locations when omitted).
+    #[arg(long = "target")]
+    target: Option<PathBuf>,
+
+    /// Also run deep 6-layer inspection on live running processes.
+    #[arg(long = "deep-processes")]
+    deep_processes: bool,
+
+    /// Include bounded RAM YARA-X scanning of live processes.
+    #[arg(long = "ram")]
+    ram: bool,
+
+    /// Allow invoking elevation when RAM scanning requires administrator approval.
+    #[arg(long = "elevate")]
+    elevate: bool,
+
+    /// Override Krait's local data directory.
+    #[arg(long = "data-dir")]
+    data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct TimelineArgs {
+    /// Time window in hours (1..=24).
+    #[arg(long = "hours", default_value_t = 24)]
+    hours: u32,
+
+    /// Override Krait's local data directory.
+    #[arg(long = "data-dir")]
+    data_dir: Option<PathBuf>,
+
+    /// Optional kraitd IPC endpoint override.
+    #[arg(long = "endpoint")]
+    endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum RepairKindArg {
+    Hosts,
+    Defender,
+    #[value(name = "ld-preload")]
+    LdPreload,
+}
+
+#[derive(Debug, Args)]
+struct AuditArgs {
+    /// Audit OS-level tampering and security bypasses.
+    #[arg(long = "system")]
+    system: bool,
+
+    /// Optional tampering category to repair safely.
+    #[arg(long = "repair-kind", requires = "repair_target")]
+    repair_kind: Option<RepairKindArg>,
+
+    /// Specific target entry to repair (requires --repair-kind).
+    #[arg(long = "repair-target", requires = "repair_kind")]
+    repair_target: Option<String>,
+
+    /// Allow invoking elevation when safe repair requires administrator approval.
+    #[arg(long = "elevate")]
+    elevate: bool,
+
+    /// Override Krait's local data directory.
+    #[arg(long = "data-dir")]
+    data_dir: Option<PathBuf>,
+
+    /// Optional kraitd IPC endpoint override.
+    #[arg(long = "endpoint")]
+    endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ProfileArg {
+    Standard,
+    Afk,
+    Focus,
+}
+
+#[derive(Debug, Args)]
+struct DaemonArgs {
+    /// Override Krait's local data directory.
+    #[arg(long = "data-dir", global = true)]
+    data_dir: Option<PathBuf>,
+
+    /// Optional kraitd IPC endpoint override.
+    #[arg(long = "endpoint", global = true)]
+    endpoint: Option<String>,
+
+    #[command(subcommand)]
+    command: DaemonCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCommand {
+    /// Show background guard daemon and service status.
+    Status,
+    /// Start kraitd for the current user session without installing a system service.
+    StartSession,
+    /// Stop a running kraitd daemon cleanly over local IPC.
+    Stop,
+    /// Install and start kraitd as an OS service via one-shot elevation.
+    Install,
+    /// Stop and uninstall the kraitd OS service cleanly.
+    Uninstall,
+    /// Switch the active Smart Profile (standard, afk, focus).
+    Profile {
+        #[arg(value_enum)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct RescueJsonOutput {
+    chameleon_active: bool,
+    process_name: String,
+    file_scan: SecurityScanReport,
+    process_findings: Vec<ThreatVerdict>,
+    tamper_findings: Vec<TamperFinding>,
+}
+
+#[derive(Debug, Serialize)]
+struct TimelineJsonOutput {
+    window_hours: u32,
+    source: &'static str,
+    samples: Vec<TimelineSample>,
+    spikes: Vec<TimelineSpike>,
+    idle_trap_findings: Vec<IdleTrapFinding>,
+    gpus: Vec<GpuMetrics>,
+}
+
+#[derive(Debug, Serialize)]
+struct AuditJsonOutput {
+    findings: Vec<TamperFinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repair: Option<TamperRepairResult>,
+}
+
+#[derive(Debug, Serialize)]
+struct DaemonStopJsonOutput {
+    stopped: bool,
+    ipc_endpoint: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "mode")]
 enum CleanJsonOutput {
@@ -368,6 +544,12 @@ fn main() -> anyhow::Result<()> {
         Commands::Scan(args) => run_scan(args, cli.json, &bundle),
         Commands::Quarantine(args) => run_quarantine(args, cli.json, &bundle),
         Commands::Rules(args) => run_rules(args, cli.json, &bundle),
+        Commands::Rescue(args) => {
+            run_rescue(args, cli.chameleon_child, cli.lang, cli.json, &bundle)
+        }
+        Commands::Timeline(args) => run_timeline(args, cli.json, &bundle),
+        Commands::Audit(args) => run_audit(args, cli.json, &bundle),
+        Commands::Daemon(args) => run_daemon(args, cli.json, &bundle),
     }
 }
 
@@ -1180,6 +1362,9 @@ fn resolve_data_dir(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path);
     }
+    if let Some(env_dir) = std::env::var_os("KRAIT_DATA_DIR").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(env_dir));
+    }
     #[cfg(target_os = "windows")]
     {
         let base = std::env::var_os("LOCALAPPDATA")
@@ -1275,6 +1460,604 @@ fn resolve_full_scan_roots(hardware: &dyn HardwareBackend) -> anyhow::Result<Vec
         bail!("no mounted drives found for full scan");
     }
     Ok(roots)
+}
+
+fn run_rescue(
+    args: RescueArgs,
+    chameleon_child: bool,
+    lang: LocaleCode,
+    json: bool,
+    bundle: &Bundle,
+) -> anyhow::Result<()> {
+    if args.chameleon && !chameleon_child {
+        if !json {
+            println!("{}", bundle.t("cli.chameleon_launching"));
+        }
+        let mut forwarded = vec!["--lang".to_string(), lang.as_str().to_string()];
+        if json {
+            forwarded.push("--json".to_string());
+        }
+        forwarded.push("rescue".to_string());
+        if let Some(ref target) = args.target {
+            forwarded.push("--target".to_string());
+            forwarded.push(target.to_string_lossy().into_owned());
+        }
+        if args.deep_processes {
+            forwarded.push("--deep-processes".to_string());
+        }
+        if args.ram {
+            forwarded.push("--ram".to_string());
+        }
+        if args.elevate {
+            forwarded.push("--elevate".to_string());
+        }
+        if let Some(ref data_dir) = args.data_dir {
+            forwarded.push("--data-dir".to_string());
+            forwarded.push(data_dir.to_string_lossy().into_owned());
+        }
+
+        let exit_code = run_chameleon_reexec(&forwarded)?;
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return Ok(());
+    }
+
+    let platform = native_platform();
+    let data_dir = resolve_data_dir(args.data_dir)?;
+    let store =
+        LocalStore::open(&data_dir.join(STORE_FILE_NAME)).context("failed to open local store")?;
+    let scanner = build_scanner(&data_dir, &store, &platform)?;
+
+    let (mode, roots) = match args.target {
+        Some(target) => (ScanMode::Custom, vec![target]),
+        None => (ScanMode::Quick, resolve_quick_scan_roots()),
+    };
+
+    let cancel = AtomicBool::new(false);
+    let file_scan = scanner
+        .scan_paths(&roots, mode, Some(&store), &cancel, |_, _| {})
+        .context("failed to execute rescue file scan")?;
+
+    let process_findings = if args.deep_processes || args.ram {
+        let elev = (args.ram && args.elevate).then_some(platform.elevation.as_ref());
+        scanner
+            .scan_processes_deep(platform.processes.as_ref(), Some(&store), args.ram, elev)
+            .context("failed to execute rescue process scan")?
+    } else {
+        Vec::new()
+    };
+
+    let tamper_findings =
+        TamperAuditor::audit(&platform).context("failed to audit OS tampering during rescue")?;
+
+    let process_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "krait".to_string());
+
+    let output = RescueJsonOutput {
+        chameleon_active: chameleon_child,
+        process_name,
+        file_scan,
+        process_findings,
+        tamper_findings,
+    };
+
+    if json {
+        print_json(&output)?;
+    } else {
+        println!("{}", bundle.t("security.scan_summary"));
+        if output.file_scan.findings.is_empty() {
+            println!("  {}", bundle.t("security.scan_clean_title"));
+            println!("  {}", bundle.t("security.scan_clean_body"));
+        } else {
+            print_security_findings(&output.file_scan.findings, bundle);
+        }
+        if !output.process_findings.is_empty() {
+            println!();
+            print_security_findings(&output.process_findings, bundle);
+        }
+        println!();
+        print_tamper_findings(&output.tamper_findings, bundle);
+    }
+
+    Ok(())
+}
+
+fn run_timeline(args: TimelineArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()> {
+    let window_hours = args.hours.clamp(1, 24);
+    let window_secs = u64::from(window_hours).saturating_mul(3600);
+    let data_dir = resolve_data_dir(args.data_dir)?;
+    let endpoint = args
+        .endpoint
+        .unwrap_or_else(|| default_ipc_endpoint(&data_dir));
+
+    let client = IpcClient::new(endpoint).with_timeout(Duration::from_secs(2));
+    let (source, samples, spikes, idle_trap_findings) = match client
+        .call(&IpcRequest::GetTimeline { window_secs })
+    {
+        Ok(IpcResponse::Timeline { samples, spikes }) => {
+            let findings = match client.call(&IpcRequest::ListIdleTrapFindings { limit: 50 }) {
+                Ok(IpcResponse::IdleTrapFindings { findings }) => findings,
+                _ => Vec::new(),
+            };
+            ("daemon", samples, spikes, findings)
+        }
+        _ => {
+            let store_path = data_dir.join(STORE_FILE_NAME);
+            if store_path.is_file() {
+                let store = LocalStore::open(&store_path).context("failed to open local store")?;
+                let since =
+                    unix_now_secs().saturating_sub(i64::try_from(window_secs).unwrap_or(86_400));
+                let samples = store
+                    .list_timeline_samples(since)
+                    .context("failed to load timeline samples")?;
+                let spikes = detect_timeline_spikes(&samples);
+                let findings = store
+                    .list_idle_trap_findings(50)
+                    .context("failed to load Idle-Trap findings")?;
+                ("local_store", samples, spikes, findings)
+            } else {
+                ("local_store", Vec::new(), Vec::new(), Vec::new())
+            }
+        }
+    };
+
+    let platform = native_platform();
+    let gpus = platform.gpu.query_gpus().unwrap_or_default();
+
+    let output = TimelineJsonOutput {
+        window_hours,
+        source,
+        samples,
+        spikes,
+        idle_trap_findings,
+        gpus,
+    };
+
+    if json {
+        print_json(&output)?;
+    } else {
+        println!("{}", bundle.t("timeline.title"));
+        if output.samples.is_empty() {
+            println!("  {}", bundle.t("timeline.samples_empty"));
+        }
+
+        println!("{}", bundle.t("timeline.spikes_title"));
+        if output.spikes.is_empty() {
+            println!("  {}", bundle.t("timeline.spikes_empty"));
+        } else {
+            for spike in &output.spikes {
+                let ctx_key = if spike.during_idle {
+                    "timeline.spike_during_idle"
+                } else {
+                    "timeline.spike_during_active"
+                };
+                println!(
+                    "- {} ({})",
+                    bundle.render(&spike.summary),
+                    bundle.t(ctx_key)
+                );
+            }
+        }
+
+        println!("{}", bundle.t("timeline.idle_trap_title"));
+        if output.idle_trap_findings.is_empty() {
+            println!("  {}", bundle.t("timeline.idle_trap_empty"));
+        } else {
+            for finding in &output.idle_trap_findings {
+                let score_str = finding.score.to_string();
+                println!(
+                    "- {} (PID {}) | {}",
+                    finding.process_name,
+                    finding.pid,
+                    bundle.format("security.score_label", &[("score", &score_str)])
+                );
+                for ev in &finding.evidence {
+                    println!("  * {}", bundle.render(&ev.summary));
+                }
+            }
+        }
+
+        println!("{}", bundle.t("timeline.gpu_title"));
+        if output.gpus.is_empty() {
+            println!("  {}", bundle.t("timeline.gpu_unavailable"));
+        } else {
+            for gpu in &output.gpus {
+                let mut parts = Vec::new();
+                if let Some(util) = gpu.utilization_percent {
+                    let pct = format!("{util:.0}");
+                    parts.push(bundle.format("timeline.gpu_util", &[("percent", &pct)]));
+                }
+                if let Some(temp) = gpu.temperature_celsius {
+                    let t = temp.to_string();
+                    parts.push(bundle.format("timeline.gpu_temp", &[("temp", &t)]));
+                }
+                if let (Some(used), Some(total)) = (gpu.memory_used_bytes, gpu.memory_total_bytes) {
+                    let used_s = format_bytes(used);
+                    let total_s = format_bytes(total);
+                    parts.push(bundle.format(
+                        "timeline.gpu_memory",
+                        &[("used", &used_s), ("total", &total_s)],
+                    ));
+                }
+                println!("- {} ({}) | {}", gpu.name, gpu.vendor, parts.join(" · "));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn run_audit(args: AuditArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()> {
+    let _system_flag = args.system;
+    let platform = native_platform();
+
+    let repair = if let (Some(kind_arg), Some(target)) = (args.repair_kind, args.repair_target) {
+        let kind = match kind_arg {
+            RepairKindArg::Hosts => TamperKind::HostsHijack,
+            RepairKindArg::Defender => TamperKind::DefenderExclusion,
+            RepairKindArg::LdPreload => TamperKind::LdSoPreload,
+        };
+        let elev_launcher: Option<Box<dyn ElevationLauncher>> = if args.elevate {
+            let data_dir = resolve_data_dir(args.data_dir)?;
+            let endpoint = args
+                .endpoint
+                .unwrap_or_else(|| default_ipc_endpoint(&data_dir));
+            Some(Box::new(DaemonElevationLauncher {
+                ipc_endpoint: endpoint,
+                fallback: platform.elevation.clone(),
+            }))
+        } else {
+            None
+        };
+        let result = TamperAuditor::repair(&platform, elev_launcher.as_deref(), kind, &target)
+            .context("failed to repair OS tampering entry")?;
+        Some(result)
+    } else {
+        None
+    };
+
+    let findings = TamperAuditor::audit(&platform).context("failed to audit OS tampering")?;
+    let output = AuditJsonOutput { findings, repair };
+
+    if json {
+        print_json(&output)?;
+    } else {
+        if let Some(ref rep) = output.repair {
+            if rep.repaired {
+                println!(
+                    "{}",
+                    bundle.format("tamper.repaired_notice", &[("target", &rep.finding_id)])
+                );
+            }
+            println!("  {}", bundle.render(&rep.detail));
+        }
+        print_tamper_findings(&output.findings, bundle);
+    }
+
+    Ok(())
+}
+
+fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()> {
+    let data_dir = resolve_data_dir(args.data_dir)?;
+    let endpoint = args
+        .endpoint
+        .unwrap_or_else(|| default_ipc_endpoint(&data_dir));
+    let platform = native_platform();
+
+    match args.command {
+        DaemonCommand::Status => {
+            let status = query_daemon_status(&data_dir, &endpoint, &platform)?;
+            if json {
+                print_json(&status)?;
+            } else {
+                print_daemon_status(&status, bundle);
+            }
+        }
+        DaemonCommand::StartSession => {
+            let client = IpcClient::new(endpoint.clone()).with_timeout(Duration::from_secs(2));
+            let status = match client.call(&IpcRequest::GetStatus) {
+                Ok(IpcResponse::Status { status }) => status,
+                _ => {
+                    let daemon_bin = resolve_sibling_daemon_binary()?;
+                    fs::create_dir_all(&data_dir).with_context(|| {
+                        format!("failed to create data directory: {}", data_dir.display())
+                    })?;
+                    let _child = Command::new(&daemon_bin)
+                        .args(["--foreground", "--data-dir"])
+                        .arg(&data_dir)
+                        .args(["--endpoint", &endpoint])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .with_context(|| {
+                            format!("failed to launch kraitd at {}", daemon_bin.display())
+                        })?;
+
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut live_status = None;
+                    while Instant::now() < deadline {
+                        if let Ok(IpcResponse::Status { status }) =
+                            client.call(&IpcRequest::GetStatus)
+                        {
+                            live_status = Some(status);
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    let status = live_status
+                        .context("kraitd did not respond over local IPC within 5 seconds")?;
+                    persist_guard_settings(&data_dir, Some(DaemonMode::Session), None)?;
+                    status
+                }
+            };
+
+            if json {
+                print_json(&status)?;
+            } else {
+                print_daemon_status(&status, bundle);
+            }
+        }
+        DaemonCommand::Stop => {
+            let client = IpcClient::new(endpoint.clone()).with_timeout(Duration::from_secs(2));
+            let stopped = match client.call(&IpcRequest::Shutdown) {
+                Ok(IpcResponse::Ack) => true,
+                Ok(IpcResponse::Error { message, .. }) => {
+                    bail!("kraitd rejected shutdown request: {message}");
+                }
+                _ => false,
+            };
+            if data_dir.join(STORE_FILE_NAME).is_file() {
+                persist_guard_settings(&data_dir, Some(DaemonMode::Off), None)?;
+            }
+
+            if json {
+                print_json(&DaemonStopJsonOutput {
+                    stopped,
+                    ipc_endpoint: endpoint,
+                })?;
+            } else {
+                println!("{}", bundle.t("guard.stopped"));
+            }
+        }
+        DaemonCommand::Install => {
+            if platform.permissions.is_elevated() {
+                let daemon_bin = resolve_sibling_daemon_binary()?;
+                platform
+                    .service
+                    .install_and_start_service(&daemon_bin)
+                    .context("failed to install and start kraitd service")?;
+            } else {
+                let resp = platform
+                    .elevation
+                    .run_elevated(&ElevatedRequest::ManageDaemonService {
+                        action: ServiceAction::InstallAndStart,
+                    })
+                    .context("failed to install kraitd service via krait-elevate")?;
+                handle_service_elevated_response(resp)?;
+            }
+            persist_guard_settings(&data_dir, Some(DaemonMode::SystemService), None)?;
+            let status = query_daemon_status(&data_dir, &endpoint, &platform)?;
+            if json {
+                print_json(&status)?;
+            } else {
+                print_daemon_status(&status, bundle);
+            }
+        }
+        DaemonCommand::Uninstall => {
+            let client = IpcClient::new(endpoint.clone()).with_timeout(Duration::from_secs(2));
+            let _ = client.call(&IpcRequest::Shutdown);
+
+            if platform.permissions.is_elevated() {
+                platform
+                    .service
+                    .stop_and_uninstall_service()
+                    .context("failed to stop and uninstall kraitd service")?;
+            } else {
+                let resp = platform
+                    .elevation
+                    .run_elevated(&ElevatedRequest::ManageDaemonService {
+                        action: ServiceAction::StopAndUninstall,
+                    })
+                    .context("failed to uninstall kraitd service via krait-elevate")?;
+                handle_service_elevated_response(resp)?;
+            }
+            if data_dir.join(STORE_FILE_NAME).is_file() {
+                persist_guard_settings(&data_dir, Some(DaemonMode::Off), None)?;
+            }
+            let status = query_daemon_status(&data_dir, &endpoint, &platform)?;
+            if json {
+                print_json(&status)?;
+            } else {
+                println!("{}", bundle.t("guard.uninstalled_notice"));
+                print_daemon_status(&status, bundle);
+            }
+        }
+        DaemonCommand::Profile { profile } => {
+            let smart_profile = match profile {
+                ProfileArg::Standard => SmartProfile::Standard,
+                ProfileArg::Afk => SmartProfile::AfkGuard,
+                ProfileArg::Focus => SmartProfile::FocusGame,
+            };
+            let client = IpcClient::new(endpoint.clone()).with_timeout(Duration::from_secs(2));
+            let status = match client.call(&IpcRequest::SetProfile {
+                profile: smart_profile,
+            }) {
+                Ok(IpcResponse::Status { status }) => status,
+                Ok(IpcResponse::Error { message, .. }) => {
+                    bail!("kraitd failed to update profile: {message}");
+                }
+                _ => {
+                    persist_guard_settings(&data_dir, None, Some(smart_profile))?;
+                    query_daemon_status(&data_dir, &endpoint, &platform)?
+                }
+            };
+
+            if json {
+                print_json(&status)?;
+            } else {
+                print_daemon_status(&status, bundle);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn query_daemon_status(
+    data_dir: &Path,
+    endpoint: &str,
+    platform: &krait_platform::PlatformBundle,
+) -> anyhow::Result<DaemonStatus> {
+    let client = IpcClient::new(endpoint.to_string()).with_timeout(Duration::from_secs(2));
+    if let Ok(IpcResponse::Status { status }) = client.call(&IpcRequest::GetStatus) {
+        return Ok(status);
+    }
+
+    let service_installed = platform
+        .service
+        .service_status()
+        .map(|(installed, _)| installed)
+        .unwrap_or(false);
+    let store_path = data_dir.join(STORE_FILE_NAME);
+    let profile = if store_path.is_file() {
+        let store = LocalStore::open(&store_path).context("failed to open local store")?;
+        store
+            .load_guard_settings()
+            .context("failed to load guard settings")?
+            .active_profile
+    } else {
+        SmartProfile::Standard
+    };
+
+    Ok(DaemonStatus {
+        mode: DaemonMode::Off,
+        running: false,
+        service_installed,
+        pid: None,
+        profile,
+        ipc_endpoint: endpoint.to_string(),
+        uptime_secs: 0,
+    })
+}
+
+fn persist_guard_settings(
+    data_dir: &Path,
+    mode_override: Option<DaemonMode>,
+    profile_override: Option<SmartProfile>,
+) -> anyhow::Result<()> {
+    let store =
+        LocalStore::open(&data_dir.join(STORE_FILE_NAME)).context("failed to open local store")?;
+    let mut settings = store
+        .load_guard_settings()
+        .context("failed to load guard settings")?;
+    if let Some(mode) = mode_override {
+        settings.daemon_mode = mode;
+    }
+    if let Some(profile) = profile_override {
+        settings.active_profile = profile;
+    }
+    store
+        .save_guard_settings(&settings)
+        .context("failed to save guard settings")?;
+    Ok(())
+}
+
+fn handle_service_elevated_response(resp: ElevatedResponse) -> anyhow::Result<()> {
+    match resp {
+        ElevatedResponse::ServiceManaged { .. } => Ok(()),
+        ElevatedResponse::Error { code, message } => Err(map_elevated_error(&code, message).into()),
+        other => bail!("unexpected elevated response while managing daemon service: {other:?}"),
+    }
+}
+
+fn resolve_sibling_daemon_binary() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe().context("failed to locate current krait executable")?;
+    let dir = exe
+        .parent()
+        .context("current executable has no parent directory")?;
+    let name = if cfg!(windows) {
+        "kraitd.exe"
+    } else {
+        "kraitd"
+    };
+    let candidate = dir.join(name);
+    if candidate.is_file() {
+        return Ok(candidate);
+    }
+    bail!(
+        "kraitd binary not found alongside krait CLI in {}",
+        dir.display()
+    )
+}
+
+fn print_tamper_findings(findings: &[TamperFinding], bundle: &Bundle) {
+    println!("{}", bundle.t("tamper.title"));
+    if findings.is_empty() {
+        println!("  {}", bundle.t("tamper.empty"));
+        return;
+    }
+    for finding in findings {
+        let sev_key = match finding.severity {
+            TamperSeverity::Warning => "tamper.severity_warning",
+            TamperSeverity::Critical => "tamper.severity_critical",
+        };
+        println!(
+            "- [{}] {} ({})",
+            bundle.t(sev_key),
+            bundle.render(&finding.summary),
+            finding.target
+        );
+        if !finding.repairable {
+            println!("  {}", bundle.t("tamper.repair_manual_only"));
+        }
+    }
+}
+
+fn print_daemon_status(status: &DaemonStatus, bundle: &Bundle) {
+    println!("{}", bundle.t("cli.daemon_status_title"));
+    let mode_key = match status.mode {
+        DaemonMode::Off => "guard.mode_off",
+        DaemonMode::Session => "guard.mode_session",
+        DaemonMode::SystemService => "guard.mode_service",
+    };
+    println!("  {}", bundle.t(mode_key));
+    if let Some(pid) = status.pid.filter(|_| status.running) {
+        let pid_str = pid.to_string();
+        println!(
+            "  {}",
+            bundle.format("guard.running_pid", &[("pid", &pid_str)])
+        );
+        let up_str = status.uptime_secs.to_string();
+        println!(
+            "  {}",
+            bundle.format("guard.uptime", &[("seconds", &up_str)])
+        );
+    } else {
+        println!("  {}", bundle.t("guard.stopped"));
+    }
+    let service_key = if status.service_installed {
+        "guard.service_installed"
+    } else {
+        "guard.service_not_installed"
+    };
+    println!("  {}", bundle.t(service_key));
+    let profile_key = match status.profile {
+        SmartProfile::Standard => "profile.standard",
+        SmartProfile::AfkGuard => "profile.afk_guard",
+        SmartProfile::FocusGame => "profile.focus_game",
+    };
+    println!("  {}: {}", bundle.t("profile.label"), bundle.t(profile_key));
+}
+
+fn unix_now_secs() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    i64::try_from(secs).unwrap_or(i64::MAX)
 }
 
 fn print_json<T: Serialize>(value: &T) -> anyhow::Result<()> {

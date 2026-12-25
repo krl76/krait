@@ -16,14 +16,15 @@ clap.workspace = true
 hex.workspace = true
 krait-common = { path = "../krait-common" }
 krait-engine = { path = "../krait-engine" }
+krait-ipc = { path = "../krait-ipc" }
 krait-platform = { path = "../krait-platform" }
 krait-remediation = { path = "../krait-remediation" }
 krait-telemetry = { path = "../krait-telemetry" }
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
-rand.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
