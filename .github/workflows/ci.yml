@@ -221,7 +221,7 @@ jobs:
       - name: Run workspace Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run workspace tests (including krait-ipc & kraitd)
+      - name: Run workspace tests (including krait-ipc, kraitd & Wave 3B NetWatch/Privacy/Leftovers)
         run: cargo test --workspace
 
       - name: Stage krait-elevate & kraitd sidecars (Unix)

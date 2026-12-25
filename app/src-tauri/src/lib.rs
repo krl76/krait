@@ -9,7 +9,8 @@ use std::sync::atomic::Ordering;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 use crate::commands::{
-    EVENT_GUARD_ALERT, FrozenExitPayload, list_frozen_pids_core, start_download_usb_guard,
+    EVENT_GUARD_ALERT, EVENT_PRIVACY_ALERT, FrozenExitPayload, list_frozen_pids_core,
+    start_download_usb_guard, sync_privacy_watchers,
 };
 use crate::state::AppState;
 
@@ -39,6 +40,25 @@ pub fn run() {
                     );
                 }
             }
+            if let Ok(privacy_settings) = state
+                .store
+                .lock()
+                .map_err(|_| ())
+                .and_then(|s| s.load_privacy_settings().map_err(|_| ()))
+                && (privacy_settings.clipper_guard_enabled
+                    || (privacy_settings.sensitive_folder_watch_enabled
+                        && !privacy_settings.watched_folders.is_empty()))
+            {
+                let handle = app.handle().clone();
+                if let Err(err) = sync_privacy_watchers(&state, &privacy_settings, move |event| {
+                    let _ = handle.emit(EVENT_PRIVACY_ALERT, event);
+                }) {
+                    eprintln!(
+                        "warning: failed to start opt-in Privacy Watchers: {}",
+                        err.message.key
+                    );
+                }
+            }
             app.manage(state);
             Ok(())
         })
@@ -55,11 +75,13 @@ pub fn run() {
                     }
                     // Signal non-blockingly on the UI thread; joining happens off CloseRequested in RunEvent::Exit.
                     state.signal_guard_stop();
+                    state.signal_privacy_watchers_stop();
                 }
             }
             WindowEvent::Destroyed => {
                 if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
                     state.signal_guard_stop();
+                    state.signal_privacy_watchers_stop();
                 }
             }
             _ => {}
@@ -121,6 +143,15 @@ pub fn run() {
             commands::repair_tampering_finding,
             commands::preview_atomic_remediation,
             commands::execute_atomic_remediation,
+            commands::list_network_connections,
+            commands::audit_network_config,
+            commands::list_media_usage,
+            commands::get_privacy_settings,
+            commands::save_privacy_settings,
+            commands::list_privacy_alerts,
+            commands::scan_orphaned_leftovers,
+            commands::inspect_app_footprint,
+            commands::clean_leftover_items,
         ]);
 
     let app = match builder.build(tauri::generate_context!()) {
@@ -136,6 +167,7 @@ pub fn run() {
             && let Some(state) = handle.try_state::<Arc<AppState>>()
         {
             state.stop_guard();
+            state.stop_privacy_watchers();
         }
     });
 }

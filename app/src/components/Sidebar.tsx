@@ -1,6 +1,7 @@
 import {
   Activity,
   Cpu,
+  Globe,
   HardDrive,
   Home,
   Power,
@@ -15,6 +16,7 @@ interface SidebarProps {
   active: NavSection;
   onSelect: (section: NavSection) => void;
   securityAlertCount?: number;
+  privacyAlertCount?: number;
 }
 
 const NAV_ITEMS: ReadonlyArray<{
@@ -24,6 +26,7 @@ const NAV_ITEMS: ReadonlyArray<{
 }> = [
   { id: "overview", labelKey: "nav.overview", Icon: Home },
   { id: "security", labelKey: "nav.security", Icon: ShieldCheck },
+  { id: "net_privacy", labelKey: "nav.net_privacy", Icon: Globe },
   { id: "storage", labelKey: "nav.storage", Icon: HardDrive },
   { id: "processes", labelKey: "nav.processes", Icon: Activity },
   { id: "startup", labelKey: "nav.startup", Icon: Power },
@@ -35,6 +38,7 @@ export function Sidebar({
   active,
   onSelect,
   securityAlertCount = 0,
+  privacyAlertCount = 0,
 }: SidebarProps) {
   const { t } = useTranslation();
 
@@ -94,6 +98,14 @@ export function Sidebar({
                   className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-amber-100 px-1.5 text-[11px] font-semibold tabular-nums text-amber-900 dark:bg-amber-900/50 dark:text-amber-100"
                 >
                   {securityAlertCount}
+                </span>
+              ) : null}
+              {id === "net_privacy" && privacyAlertCount > 0 ? (
+                <span
+                  data-testid="sidebar-privacy-alert-count"
+                  className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-amber-100 px-1.5 text-[11px] font-semibold tabular-nums text-amber-900 dark:bg-amber-900/50 dark:text-amber-100"
+                >
+                  {privacyAlertCount}
                 </span>
               ) : null}
             </button>

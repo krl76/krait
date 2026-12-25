@@ -90,9 +90,9 @@ flowchart LR
 
 ---
 
-## CLI 用法（Wave 1–3A 已可用）
+## CLI 用法（Wave 1–3B 已可用）
 
-> Krait 正在积极开发中（见[开发路线图](#开发路线图三阶段垂直交付)）。以下 Wave 1、Wave 2 与 Wave 3A 命令现已可用：
+> Krait 正在积极开发中（见[开发路线图](#开发路线图三阶段垂直交付)）。以下 Wave 1、Wave 2、Wave 3A 与 Wave 3B 命令现已可用：
 
 ```bash
 # Wave 1：预览可安全清理的缓存（默认 dry-run）
@@ -118,6 +118,12 @@ krait daemon status
 krait rescue --chameleon
 krait timeline --hours 24
 krait audit --system
+
+# Wave 3B：本地 NetWatch、网络篡改审计、隐私状态与软件残留预览
+krait netwatch
+krait audit --network
+krait privacy
+krait leftovers
 ```
 
 ---
@@ -129,7 +135,7 @@ krait audit --system
 - [x] **Wave 1 — 日常电脑养护桌面端与 CLI（零后台驻留）：** Rust Workspace、`krait-common`、`krait-platform`（Windows 10/11、macOS 13+ 含 IOKit/TCC、Linux）、一次性提权助手 `krait-elevate`、安全缓存 / 旧文件 / 重复文件清理与磁盘图、进程冻结/节能限流、可逆启动项管理（来源 + 未验证元数据）、S.M.A.R.T./电池/阻止睡眠项、Tauri 2 + React 界面、`krait-cli` 及分离的 `ci.yml`/`release.yml`（未签名/ad-hoc 预览安装包，ID `io.github.krl76.krait`）
 - [x] **Wave 2 — 反恶意软件与威胁防护：** 6 层 `krait-engine` 扫描器（`redb` + Bloom + `goblin` + `yara-x`）、系统数字签名验证、Ed25519 签名更新器、ChaCha20-Poly1305 隔离区、按需 RAM YARA-X 扫描、下载与 USB 防护、可选仅哈希云查
 - [x] **Wave 3A — 可选后台守护（`kraitd`）、反挖矿与原子级处置：** 默认关闭的可选 `kraitd` + ACL 保护的本地 `krait-ipc`、Chameleon 救援 CLI、24 小时性能时间线与 GPU 遥测、Idle-Trap 隐蔽挖矿关联器、严格 5 步原子级 Watchdog 清除、系统篡改审计与安全修复（`hosts`、Defender 排除项、Gatekeeper/SIP、`ld.so.preload`）及智能模式（`Standard`、`AFK Guard`、`Focus / Game Mode`）
-- [ ] **Wave 3B — 网络、隐私与纯净卸载：** 可选 NetWatch 与代理/DNS/DoH/根证书审计、隐私与剪贴板防护（摄像头/麦克风/剪贴板）及残留感知纯净卸载器
+- [x] **Wave 3B — 网络、隐私与纯净卸载：** 本地 NetWatch 实时进程连接与 Stratum 矿池匹配、网络篡改审计（手动代理、自定义 DNS、用户根证书、`0.0.0.0` 暴露监听端口）、隐私与剪贴板防护（摄像头/麦克风状态、严格可选零记录剪贴板劫持防护、可选敏感目录监控）以及纯净卸载器（残留目录扫描与应用数据/启动项完整足迹检查，默认优先移至废纸篓）
 
 ---
 

@@ -6,7 +6,7 @@
   <Observability>Structured localized errors (thiserror) and tracing facade in crates; local SQLite (WAL) cleanup/quarantine/allowlist/24h-timeline/idle-trap history with zero remote telemetry.</Observability>
   <OperationalConstraints>
     <Constraint>Exclude app/src-tauri from root Cargo.toml workspace members so core Rust tests stay decoupled from WebKit.</Constraint>
-    <Constraint>Use rusqlite with bundled SQLite in WAL mode, redb + fastbloom for SHA-256 IOCs, yara-x + goblin for detection, chacha20poly1305 + ed25519-dalek + zeroize for vault/updates, notify for Download &amp; USB Guard, and reqwest (redirect disabled) for opt-in hash-only lookups.</Constraint>
+    <Constraint>Use rusqlite with bundled SQLite in WAL mode, redb + fastbloom for SHA-256 IOCs, yara-x + goblin for detection, chacha20poly1305 + ed25519-dalek + zeroize for vault/updates and transient clipboard digest zeroization, notify for Download &amp; USB Guard and opt-in SensitiveFolderWatcher, and reqwest (redirect disabled) for opt-in hash-only lookups.</Constraint>
     <Constraint>Never commit live malware binaries or raw ASCII EICAR strings; rules/test/eicar.yar uses hex bytes and tests use synthetic benign fixtures and temporary directories.</Constraint>
   </OperationalConstraints>
 </GraceTechnology>

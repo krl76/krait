@@ -6,6 +6,7 @@ import type {
   AllowlistEntry,
   AllowlistKind,
   AppDataInfo,
+  AppFootprintReport,
   AppSettings,
   AtomicRemediationPlan,
   AtomicRemediationReport,
@@ -22,7 +23,14 @@ import type {
   GuardSettings,
   HardwareHealthReport,
   IdleTrapFinding,
+  LeftoverScanReport,
+  MediaUsageEntry,
+  NetworkAuditFinding,
+  NetworkConnection,
   OverviewSummary,
+  PrivacyAlertEvent,
+  PrivacyAlertsSnapshot,
+  PrivacySettings,
   ProcessControlAction,
   ProcessDeepScanReport,
   ProcessSnapshot,
@@ -347,4 +355,43 @@ export const kraitApi = {
       rootPid,
       allowElevation,
     }),
+
+  listNetworkConnections: (): Promise<NetworkConnection[]> =>
+    invoke<NetworkConnection[]>("list_network_connections"),
+
+  auditNetworkConfig: (): Promise<NetworkAuditFinding[]> =>
+    invoke<NetworkAuditFinding[]>("audit_network_config"),
+
+  listMediaUsage: (): Promise<MediaUsageEntry[]> =>
+    invoke<MediaUsageEntry[]>("list_media_usage"),
+
+  getPrivacySettings: (): Promise<PrivacySettings> =>
+    invoke<PrivacySettings>("get_privacy_settings"),
+
+  savePrivacySettings: (
+    settings: PrivacySettings,
+  ): Promise<PrivacySettings> =>
+    invoke<PrivacySettings>("save_privacy_settings", { settings }),
+
+  listPrivacyAlerts: (): Promise<PrivacyAlertsSnapshot> =>
+    invoke<PrivacyAlertsSnapshot>("list_privacy_alerts"),
+
+  onPrivacyAlert: (
+    handler: (payload: PrivacyAlertEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<PrivacyAlertEvent>("krait://privacy-alert", (event) => {
+      handler(event.payload);
+    }),
+
+  scanOrphanedLeftovers: (): Promise<LeftoverScanReport> =>
+    invoke<LeftoverScanReport>("scan_orphaned_leftovers"),
+
+  inspectAppFootprint: (appId: string): Promise<AppFootprintReport> =>
+    invoke<AppFootprintReport>("inspect_app_footprint", { appId }),
+
+  cleanLeftoverItems: (
+    paths: string[],
+    mode: CleanupActionMode,
+  ): Promise<CleanupSummary> =>
+    invoke<CleanupSummary>("clean_leftover_items", { paths, mode }),
 };

@@ -8,6 +8,7 @@ import { ProfileSwitcher } from "./components/ProfileSwitcher";
 import { Sidebar } from "./components/Sidebar";
 import { i18n } from "./i18n";
 import { HardwarePage } from "./pages/HardwarePage";
+import { NetPrivacyPage } from "./pages/NetPrivacyPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ProcessesPage } from "./pages/ProcessesPage";
 import { SecurityPage } from "./pages/SecurityPage";
@@ -16,8 +17,10 @@ import { StartupPage } from "./pages/StartupPage";
 import { StoragePage } from "./pages/StoragePage";
 import type {
   AppSettings,
+  ClipperAlert,
   DaemonStatus,
   NavSection,
+  SensitiveFolderAlert,
   SmartProfile,
   ThemeMode,
   ThreatVerdict,
@@ -45,6 +48,7 @@ const DEFAULT_DAEMON_STATUS: DaemonStatus = {
 const SECTION_TITLES: Record<NavSection, string> = {
   overview: "nav.overview",
   security: "nav.security",
+  net_privacy: "nav.net_privacy",
   storage: "nav.storage",
   processes: "nav.processes",
   startup: "nav.startup",
@@ -72,6 +76,8 @@ export function App() {
   const [frozenExitNeedsElevation, setFrozenExitNeedsElevation] =
     useState(false);
   const [guardAlerts, setGuardAlerts] = useState<ThreatVerdict[]>([]);
+  const [clipperAlerts, setClipperAlerts] = useState<ClipperAlert[]>([]);
+  const [folderAlerts, setFolderAlerts] = useState<SensitiveFolderAlert[]>([]);
   const [daemonStatus, setDaemonStatus] = useState<DaemonStatus>(
     DEFAULT_DAEMON_STATUS,
   );
@@ -121,8 +127,19 @@ export function App() {
       })
       .catch(() => {});
 
+    void kraitApi
+      .listPrivacyAlerts?.()
+      .then((snapshot) => {
+        if (active) {
+          setClipperAlerts(snapshot.clipper_alerts.slice(0, 50));
+          setFolderAlerts(snapshot.folder_alerts.slice(0, 50));
+        }
+      })
+      .catch(() => {});
+
     let unlisten: (() => void) | undefined;
     let unlistenGuardAlert: (() => void) | undefined;
+    let unlistenPrivacyAlert: (() => void) | undefined;
     void kraitApi
       .onConfirmExitFrozen((payload) => {
         if (active && payload.pids.length > 0) {
@@ -155,10 +172,41 @@ export function App() {
       })
       .catch(() => {});
 
+    void kraitApi
+      .onPrivacyAlert?.((event) => {
+        if (!active) {
+          return;
+        }
+        if (event.kind === "Clipper") {
+          setClipperAlerts((prev) =>
+            [
+              event.alert,
+              ...prev.filter((item) => item.id !== event.alert.id),
+            ].slice(0, 50),
+          );
+        } else {
+          setFolderAlerts((prev) =>
+            [
+              event.alert,
+              ...prev.filter((item) => item.id !== event.alert.id),
+            ].slice(0, 50),
+          );
+        }
+      })
+      .then((fn) => {
+        if (active) {
+          unlistenPrivacyAlert = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
       unlisten?.();
       unlistenGuardAlert?.();
+      unlistenPrivacyAlert?.();
     };
   }, []);
 
@@ -229,12 +277,15 @@ export function App() {
     }
   };
 
+  const privacyAlertCount = clipperAlerts.length + folderAlerts.length;
+
   return (
     <div className="flex h-full min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <Sidebar
         active={activeSection}
         onSelect={setActiveSection}
         securityAlertCount={guardAlerts.length}
+        privacyAlertCount={privacyAlertCount}
       />
 
       <main className="flex-1 overflow-y-auto px-8 py-7">
@@ -265,6 +316,7 @@ export function App() {
             <OverviewPage
               onNavigate={setActiveSection}
               daemonStatus={daemonStatus}
+              privacyAlertCount={privacyAlertCount}
             />
           ) : activeSection === "security" ? (
             <SecurityPage
@@ -275,6 +327,11 @@ export function App() {
                   prev.filter((item) => item.target_path !== targetPath),
                 )
               }
+            />
+          ) : activeSection === "net_privacy" ? (
+            <NetPrivacyPage
+              clipperAlerts={clipperAlerts}
+              folderAlerts={folderAlerts}
             />
           ) : activeSection === "storage" ? (
             <StoragePage />

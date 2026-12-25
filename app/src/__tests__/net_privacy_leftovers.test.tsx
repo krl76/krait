@@ -1,0 +1,408 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+
+import type {
+  AppFootprintReport,
+  CleanupSummary,
+  ClipperAlert,
+  LeftoverScanReport,
+  MediaUsageEntry,
+  NetworkAuditFinding,
+  NetworkConnection,
+  PrivacyAlertsSnapshot,
+  PrivacySettings,
+} from "../types/krait";
+
+const mockApi = vi.hoisted(() => ({
+  // NetWatch & Privacy Wave 3B
+  listNetworkConnections: vi.fn(),
+  auditNetworkConfig: vi.fn(),
+  listMediaUsage: vi.fn(),
+  getPrivacySettings: vi.fn(),
+  savePrivacySettings: vi.fn(),
+  listPrivacyAlerts: vi.fn(),
+  onPrivacyAlert: vi.fn(),
+  // Leftovers & Storage
+  scanOrphanedLeftovers: vi.fn(),
+  inspectAppFootprint: vi.fn(),
+  cleanLeftoverItems: vi.fn(),
+  previewSafeCaches: vi.fn(),
+  applySafeCaches: vi.fn(),
+  startDiskScan: vi.fn(),
+  cancelDiskScan: vi.fn(),
+  startDuplicateScan: vi.fn(),
+  cancelDuplicateScan: vi.fn(),
+  executeUserFileCleanup: vi.fn(),
+  onDiskScanProgress: vi.fn(),
+  onDuplicateScanProgress: vi.fn(),
+  // Shared actions
+  controlProcess: vi.fn(),
+  revealPath: vi.fn(),
+  addExclusion: vi.fn(),
+  pickDirectory: vi.fn(),
+}));
+
+vi.mock("../api/tauri", () => ({
+  kraitApi: mockApi,
+}));
+
+import { i18n } from "../i18n";
+import { NetPrivacyPage } from "../pages/NetPrivacyPage";
+import { StoragePage } from "../pages/StoragePage";
+import { formatBytes } from "../utils/format";
+
+const MIB = 1024 * 1024;
+
+const SAMPLE_CONNECTIONS: NetworkConnection[] = [
+  {
+    pid: 5150,
+    process_name: "hidden-miner.exe",
+    exe_path: "C:\\Temp\\hidden-miner.exe",
+    protocol: "Tcp",
+    local_addr: "192.168.1.10",
+    local_port: 51000,
+    remote_addr: "xmr.nanopool.org",
+    remote_port: 14444,
+    state: "Established",
+    risk: "MiningPoolHost",
+    risk_summary: {
+      key: "netwatch.summary_mining_pool_host",
+      params: { process: "hidden-miner.exe", host: "xmr.nanopool.org" },
+    },
+  },
+  {
+    pid: 1200,
+    process_name: "browser.exe",
+    exe_path: "C:\\Program Files\\Browser\\browser.exe",
+    protocol: "Tcp",
+    local_addr: "192.168.1.10",
+    local_port: 52345,
+    remote_addr: "93.184.216.34",
+    remote_port: 443,
+    state: "Established",
+    risk: null,
+    risk_summary: null,
+  },
+];
+
+const SAMPLE_AUDIT_FINDINGS: NetworkAuditFinding[] = [
+  {
+    id: "proxy-1",
+    kind: "SystemProxy",
+    severity: "Warning",
+    target: "http://127.0.0.1:8080",
+    summary: {
+      key: "net_audit.summary_system_proxy",
+      params: { proxy: "http://127.0.0.1:8080" },
+    },
+    technical_detail: "ProxyEnable=1 ProxyServer=http://127.0.0.1:8080",
+  },
+  {
+    id: "root-ca-1",
+    kind: "UserRootCa",
+    severity: "Critical",
+    target: "CN=Suspicious Interception Root",
+    summary: {
+      key: "net_audit.summary_user_root_ca",
+      params: { subject: "CN=Suspicious Interception Root" },
+    },
+    technical_detail: "Thumbprint=AABBCCDD11223344",
+  },
+];
+
+const SAMPLE_MEDIA_USAGE: MediaUsageEntry[] = [
+  {
+    device: "Camera",
+    pid: 2200,
+    app_name: "MeetApp",
+    exe_path: "C:\\Apps\\MeetApp.exe",
+    active: true,
+    detail: "Active webcam stream",
+  },
+];
+
+const SAMPLE_CLIPPER_ALERT: ClipperAlert = {
+  id: "clipper-1",
+  asset: "Bitcoin",
+  original_redacted: "bc1q…9xyz",
+  replaced_redacted: "bc1q…evil",
+  swap_latency_ms: 140,
+  detected_unix_secs: 1766666400,
+  summary: {
+    key: "clipper.alert_summary",
+    params: {
+      asset: "Bitcoin",
+      original: "bc1q…9xyz",
+      replaced: "bc1q…evil",
+      ms: "140",
+    },
+  },
+};
+
+const SAMPLE_LEFTOVER_REPORT: LeftoverScanReport = {
+  installed_apps: [
+    {
+      id: "acme-editor",
+      display_name: "Acme Editor",
+      publisher: "Acme Corp",
+      install_location: "C:\\Program Files\\AcmeEditor",
+      bundle_id: null,
+    },
+  ],
+  orphaned_items: [
+    {
+      id: "leftover-1",
+      app_name: "OldUninstalledTool",
+      kind: "OrphanedAppData",
+      path: "C:\\Users\\alice\\AppData\\Roaming\\OldUninstalledTool",
+      size_bytes: 24 * MIB,
+      orphaned: true,
+      summary: {
+        key: "leftovers.orphaned_summary",
+        params: { name: "OldUninstalledTool", size: "24.0 MB" },
+      },
+    },
+    {
+      id: "leftover-2",
+      app_name: "LegacyGameLauncher",
+      kind: "OrphanedAppData",
+      path: "C:\\Users\\alice\\AppData\\Local\\LegacyGameLauncher",
+      size_bytes: 40 * MIB,
+      orphaned: true,
+      summary: {
+        key: "leftovers.orphaned_summary",
+        params: { name: "LegacyGameLauncher", size: "40.0 MB" },
+      },
+    },
+  ],
+  total_orphaned_bytes: 64 * MIB,
+  scanned_roots: ["C:\\Users\\alice\\AppData\\Roaming"],
+  warnings: [],
+};
+
+const SAMPLE_FOOTPRINT_REPORT: AppFootprintReport = {
+  app: SAMPLE_LEFTOVER_REPORT.installed_apps[0]!,
+  data_items: [
+    {
+      id: "fp-1",
+      app_name: "Acme Editor",
+      kind: "AppConfig",
+      path: "C:\\Users\\alice\\AppData\\Roaming\\AcmeEditor",
+      size_bytes: 12 * MIB,
+      orphaned: false,
+      summary: {
+        key: "leftovers.footprint_item_summary",
+        params: { app: "Acme Editor", size: "12.0 MB" },
+      },
+    },
+  ],
+  startup_entries: [],
+  total_bytes: 12 * MIB,
+};
+
+describe("Wave 3B: NetPrivacyPage & App Leftovers", () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  beforeEach(async () => {
+    await i18n.changeLanguage("en");
+    mockApi.listNetworkConnections.mockResolvedValue(SAMPLE_CONNECTIONS);
+    mockApi.auditNetworkConfig.mockResolvedValue(SAMPLE_AUDIT_FINDINGS);
+    mockApi.listMediaUsage.mockResolvedValue(SAMPLE_MEDIA_USAGE);
+    mockApi.getPrivacySettings.mockResolvedValue({
+      clipper_guard_enabled: false,
+      sensitive_folder_watch_enabled: false,
+      watched_folders: [],
+    } satisfies PrivacySettings);
+    mockApi.savePrivacySettings.mockImplementation(
+      async (settings: PrivacySettings) => settings,
+    );
+    mockApi.listPrivacyAlerts.mockResolvedValue({
+      clipper_alerts: [SAMPLE_CLIPPER_ALERT],
+      folder_alerts: [],
+    } satisfies PrivacyAlertsSnapshot);
+    mockApi.onPrivacyAlert.mockResolvedValue(() => {});
+    mockApi.scanOrphanedLeftovers.mockResolvedValue(SAMPLE_LEFTOVER_REPORT);
+    mockApi.inspectAppFootprint.mockResolvedValue(SAMPLE_FOOTPRINT_REPORT);
+    mockApi.cleanLeftoverItems.mockResolvedValue({
+      removed_count: 1,
+      freed_bytes: 0,
+      moved_to_trash_bytes: 24 * MIB,
+      skipped_count: 0,
+      skipped_reasons: [],
+    } satisfies CleanupSummary);
+    mockApi.previewSafeCaches.mockResolvedValue([]);
+    mockApi.onDiskScanProgress.mockResolvedValue(() => {});
+    mockApi.onDuplicateScanProgress.mockResolvedValue(() => {});
+    mockApi.controlProcess.mockResolvedValue(undefined);
+    mockApi.revealPath.mockResolvedValue(undefined);
+    mockApi.pickDirectory.mockResolvedValue("C:\\Users\\alice\\.ssh");
+  });
+
+  it("test_netwatch_renders_connections_and_network_audit_findings", async () => {
+    const user = userEvent.setup();
+    render(<NetPrivacyPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText("hidden-miner.exe")).toBeInTheDocument();
+      expect(screen.getByText("browser.exe")).toBeInTheDocument();
+    });
+
+    expect(screen.getByText("Mining pool host")).toBeInTheDocument();
+    expect(screen.getByText("xmr.nanopool.org:14444")).toBeInTheDocument();
+
+    // Filter to Flagged only hides normal browser connection
+    await user.click(screen.getByRole("button", { name: "Flagged only" }));
+    expect(screen.getByText("hidden-miner.exe")).toBeInTheDocument();
+    expect(screen.queryByText("browser.exe")).not.toBeInTheDocument();
+
+    // Freeze action calls controlProcess
+    await user.click(screen.getByRole("button", { name: "Freeze" }));
+    await waitFor(() => {
+      expect(mockApi.controlProcess).toHaveBeenCalledWith(
+        5150,
+        "hidden-miner.exe",
+        "Freeze",
+        false,
+      );
+    });
+
+    // Switch to Network Audit tab
+    await user.click(screen.getByRole("tab", { name: "Network Audit" }));
+    await waitFor(() => {
+      expect(screen.getByText("System Proxy")).toBeInTheDocument();
+      expect(screen.getByText("User Root Certificate")).toBeInTheDocument();
+    });
+    expect(
+      screen.getByText(
+        "System network traffic is routed through a manual proxy (http://127.0.0.1:8080). Review if you did not configure this.",
+      ),
+    ).toBeInTheDocument();
+
+    // Expand collapsible technical details
+    const detailToggles = screen.getAllByRole("button", {
+      name: "Show technical details",
+    });
+    await user.click(detailToggles[0]!);
+    expect(
+      screen.getByText("ProxyEnable=1 ProxyServer=http://127.0.0.1:8080"),
+    ).toBeInTheDocument();
+  });
+
+  it("test_privacy_tab_defaults_opt_in_off_shows_camera_mic_and_redacted_clipper_alert", async () => {
+    const user = userEvent.setup();
+    render(<NetPrivacyPage clipperAlerts={[SAMPLE_CLIPPER_ALERT]} />);
+
+    await user.click(
+      screen.getByRole("tab", { name: "Privacy & Clipper Guard" }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("MeetApp")).toBeInTheDocument();
+    });
+    expect(screen.getByText("Camera")).toBeInTheDocument();
+    expect(screen.getByText("In use now")).toBeInTheDocument();
+
+    // Both opt-in toggles default strictly OFF
+    const clipperToggle = screen.getByRole("checkbox", {
+      name: "Enable Clipboard Crypto-Clipper Guard while Krait is open",
+    });
+    const folderToggle = screen.getByRole("checkbox", {
+      name: "Watch selected sensitive folders while Krait is open",
+    });
+    expect(clipperToggle).not.toBeChecked();
+    expect(folderToggle).not.toBeChecked();
+
+    // Zero-logging badge and redacted clipper alert are displayed
+    expect(
+      screen.getByText("Zero clipboard logging · In-memory only"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Possible crypto-clipper replaced a Bitcoin address (bc1q…9xyz → bc1q…evil) in 140 ms. Double-check before pasting!",
+      ),
+    ).toBeInTheDocument();
+
+    // Enabling clipper guard persists via savePrivacySettings
+    await user.click(clipperToggle);
+    await waitFor(() => {
+      expect(mockApi.savePrivacySettings).toHaveBeenCalledWith({
+        clipper_guard_enabled: true,
+        sensitive_folder_watch_enabled: false,
+        watched_folders: [],
+      });
+    });
+  });
+
+  it("test_app_leftovers_tab_nothing_preselected_and_moves_to_trash_with_summary", async () => {
+    const user = userEvent.setup();
+    render(<StoragePage />);
+
+    await user.click(screen.getByRole("tab", { name: "App Leftovers" }));
+    await user.click(
+      screen.getByRole("button", { name: "Scan for Leftovers" }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("OldUninstalledTool")).toBeInTheDocument();
+      expect(screen.getByText("LegacyGameLauncher")).toBeInTheDocument();
+    });
+
+    const cb1 = screen.getByRole("checkbox", {
+      name: "Select leftover C:\\Users\\alice\\AppData\\Roaming\\OldUninstalledTool",
+    });
+    const cb2 = screen.getByRole("checkbox", {
+      name: "Select leftover C:\\Users\\alice\\AppData\\Local\\LegacyGameLauncher",
+    });
+
+    // Zero items pre-selected
+    expect(cb1).not.toBeChecked();
+    expect(cb2).not.toBeChecked();
+
+    const trashBtn = screen.getByRole("button", { name: "Move to Trash" });
+    const permBtn = screen.getByRole("button", { name: "Delete Permanently" });
+    expect(trashBtn).toBeDisabled();
+    expect(permBtn).toBeDisabled();
+
+    // Selecting first leftover updates live sticky bar
+    await user.click(cb1);
+    expect(
+      screen.getByText(`1 selected · ${formatBytes(24 * MIB)}`),
+    ).toBeInTheDocument();
+    expect(trashBtn).toBeEnabled();
+
+    // Move to Trash invokes cleanLeftoverItems, shows summary, and prunes removed item
+    await user.click(trashBtn);
+    await waitFor(() => {
+      expect(mockApi.cleanLeftoverItems).toHaveBeenCalledWith(
+        ["C:\\Users\\alice\\AppData\\Roaming\\OldUninstalledTool"],
+        "Trash",
+      );
+      expect(screen.getByText("Cleanup Summary")).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByText("OldUninstalledTool"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("LegacyGameLauncher")).toBeInTheDocument();
+
+    // Delete Permanently requires irreversible confirmation modal
+    await user.click(cb2);
+    await user.click(permBtn);
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        `This permanently removes 1 items (${formatBytes(40 * MIB)}). This action cannot be undone.`,
+      ),
+    ).toBeInTheDocument();
+  });
+});

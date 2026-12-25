@@ -31,6 +31,16 @@ const mockApi = vi.hoisted(() => ({
   saveGuardSettings: vi.fn(),
   setSmartProfile: vi.fn(),
   getPerformanceTimeline: vi.fn(),
+  listNetworkConnections: vi.fn(),
+  auditNetworkConfig: vi.fn(),
+  listMediaUsage: vi.fn(),
+  getPrivacySettings: vi.fn(),
+  savePrivacySettings: vi.fn(),
+  listPrivacyAlerts: vi.fn(),
+  onPrivacyAlert: vi.fn(),
+  scanOrphanedLeftovers: vi.fn(),
+  inspectAppFootprint: vi.fn(),
+  cleanLeftoverItems: vi.fn(),
 }));
 
 vi.mock("../api/tauri", () => ({
@@ -140,9 +150,49 @@ describe("App shell", () => {
       spikes: [],
       gpus: [],
     });
+    mockApi.listNetworkConnections.mockResolvedValue([]);
+    mockApi.auditNetworkConfig.mockResolvedValue([]);
+    mockApi.listMediaUsage.mockResolvedValue([]);
+    mockApi.getPrivacySettings.mockResolvedValue({
+      clipper_guard_enabled: false,
+      sensitive_folder_watch_enabled: false,
+      watched_folders: [],
+    });
+    mockApi.savePrivacySettings.mockImplementation(async (s) => s);
+    mockApi.listPrivacyAlerts.mockResolvedValue({
+      clipper_alerts: [],
+      folder_alerts: [],
+    });
+    mockApi.onPrivacyAlert.mockResolvedValue(() => {});
+    mockApi.scanOrphanedLeftovers.mockResolvedValue({
+      installed_apps: [],
+      orphaned_items: [],
+      total_orphaned_bytes: 0,
+      scanned_roots: [],
+      warnings: [],
+    });
+    mockApi.inspectAppFootprint.mockResolvedValue({
+      app: {
+        id: "demo",
+        display_name: "Demo",
+        publisher: null,
+        install_location: null,
+        bundle_id: null,
+      },
+      data_items: [],
+      startup_entries: [],
+      total_bytes: 0,
+    });
+    mockApi.cleanLeftoverItems.mockResolvedValue({
+      removed_count: 0,
+      freed_bytes: 0,
+      moved_to_trash_bytes: 0,
+      skipped_count: 0,
+      skipped_reasons: [],
+    });
   });
 
-  it("renders all 7 nav sections with no locked/Pro tabs and switches across all 4 locales", async () => {
+  it("renders all 8 nav sections with no locked/Pro tabs and switches across all 4 locales", async () => {
     render(<App />);
 
     await waitFor(() => {
@@ -151,8 +201,9 @@ describe("App shell", () => {
 
     const nav = screen.getByRole("navigation");
     const buttons = nav.querySelectorAll("button");
-    expect(buttons).toHaveLength(7);
+    expect(buttons).toHaveLength(8);
     expect(screen.getByRole("button", { name: "Security & Threats" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Network & Privacy" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Storage & Cleanup" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Processes & Speed" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Startup" })).toBeInTheDocument();
@@ -389,5 +440,64 @@ describe("App shell", () => {
         ),
       ).toBeInTheDocument();
     });
+  });
+
+  it("lifts krait://privacy-alert events into the sidebar badge without reloading OverviewPage", async () => {
+    let privacyHandler:
+      | ((payload: {
+          kind: "Clipper";
+          alert: {
+            id: string;
+            asset: "Bitcoin";
+            original_redacted: string;
+            replaced_redacted: string;
+            swap_latency_ms: number;
+            detected_unix_secs: number;
+            summary: { key: string; params: Record<string, string> };
+          };
+        }) => void)
+      | undefined;
+
+    mockApi.onPrivacyAlert.mockImplementation(async (handler) => {
+      privacyHandler = handler;
+      return () => {};
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(mockApi.onPrivacyAlert).toHaveBeenCalledTimes(1);
+      expect(mockApi.getOverviewSummary).toHaveBeenCalledTimes(1);
+    });
+    expect(
+      screen.queryByTestId("sidebar-privacy-alert-count"),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      privacyHandler?.({
+        kind: "Clipper",
+        alert: {
+          id: "clipper-live-1",
+          asset: "Bitcoin",
+          original_redacted: "bc1q…9xyz",
+          replaced_redacted: "bc1q…evil",
+          swap_latency_ms: 120,
+          detected_unix_secs: 1766666400,
+          summary: {
+            key: "clipper.alert_summary",
+            params: {
+              asset: "Bitcoin",
+              original: "bc1q…9xyz",
+              replaced: "bc1q…evil",
+              ms: "120",
+            },
+          },
+        },
+      });
+    });
+
+    expect(
+      screen.getByTestId("sidebar-privacy-alert-count"),
+    ).toHaveTextContent("1");
+    expect(mockApi.getOverviewSummary).toHaveBeenCalledTimes(1);
   });
 });

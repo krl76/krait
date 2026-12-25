@@ -109,9 +109,9 @@ See the full technical design in **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
 ---
 
-## CLI Usage (Wave 1–3A Active)
+## CLI Usage (Wave 1–3B Active)
 
-> Krait is in active development (see [Roadmap](#roadmap)). Wave 1, Wave 2, and Wave 3A commands below are active now:
+> Krait is in active development (see [Roadmap](#roadmap)). Wave 1, Wave 2, Wave 3A, and Wave 3B commands below are active now:
 
 ```bash
 # Wave 1: Preview reclaimable safe caches (dry-run by default)
@@ -137,6 +137,12 @@ krait daemon status
 krait rescue --chameleon
 krait timeline --hours 24
 krait audit --system
+
+# Wave 3B: Local NetWatch, network audit, privacy indicators & Clean Uninstaller preview
+krait netwatch
+krait audit --network
+krait privacy
+krait leftovers
 ```
 
 ---
@@ -148,7 +154,7 @@ krait audit --system
 - [x] **Wave 1 — Everyday PC Care App & CLI (0% Background):** Cargo workspace, `krait-common`, `krait-platform` (Windows 10/11, macOS 13+ with IOKit/TCC UX, Linux), `krait-elevate` one-shot helper, safe cache / stale / duplicate cleaner + disk map, live process Freeze/Eco-Throttle, reversible startup auditor (origin + unverified metadata), S.M.A.R.T./battery/sleep blockers, Tauri 2 + React UI, `krait-cli`, and split `ci.yml`/`release.yml` (unsigned/ad-hoc preview installers, bundle ID `io.github.krl76.krait`)
 - [x] **Wave 2 — Antivirus & Threat Protection:** `krait-engine` 6-layer scanner (`redb` + Bloom + `goblin` + `yara-x`), real OS cryptographic signature verification, Ed25519-signed DB updater, ChaCha20-Poly1305 quarantine, on-demand RAM YARA-X scan, Download & USB Guard, opt-in hash-only cloud lookup
 - [x] **Wave 3A — Optional Background Guard (`kraitd`), Anti-Miner & Atomic Remediation:** Opt-in `kraitd` (`DaemonMode::Off` by default) + ACL-protected `krait-ipc`, Chameleon Rescue CLI, 24h performance timeline & GPU telemetry, Idle-Trap stealth miner correlator, strict 5-step atomic watchdog remediation, OS tampering audit & safe repair (`hosts`, Defender exclusions, Gatekeeper/SIP, `ld.so.preload`), and Smart Profiles (`Standard`, `AFK Guard`, `Focus / Game Mode`)
-- [ ] **Wave 3B — Network, Privacy & Clean Uninstaller:** Optional NetWatch & proxy/DNS/DoH/root CA audit, Privacy/Clipper Guard (camera/mic/clipboard), and leftover-aware Clean Uninstaller
+- [x] **Wave 3B — Network, Privacy & Clean Uninstaller:** Local-only NetWatch live per-process connections & Stratum/mining-pool matching, Network Tampering Audit (manual proxy, custom DNS, user root CAs, exposed `0.0.0.0` listeners), Privacy & Clipper Guard (camera/mic usage indicators, strictly opt-in zero-logging clipboard clipper guard, opt-in sensitive folder watch), and Clean Uninstaller (orphaned app leftovers + per-app footprint inspector with Trash-first safety)
 
 ---
 

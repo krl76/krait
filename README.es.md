@@ -90,9 +90,9 @@ Consulta la especificación completa en **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
 ---
 
-## Uso de CLI (Wave 1–3A Activas)
+## Uso de CLI (Wave 1–3B Activas)
 
-> Krait está en desarrollo activo (ver [Hoja de Ruta](#hoja-de-ruta-3-olas-verticales)). Los comandos de Wave 1, Wave 2 y Wave 3A ya están disponibles:
+> Krait está en desarrollo activo (ver [Hoja de Ruta](#hoja-de-ruta-3-olas-verticales)). Los comandos de Wave 1, Wave 2, Wave 3A y Wave 3B ya están disponibles:
 
 ```bash
 # Wave 1: Vista previa de cachés seguras (dry-run por defecto)
@@ -118,6 +118,12 @@ krait daemon status
 krait rescue --chameleon
 krait timeline --hours 24
 krait audit --system
+
+# Wave 3B: NetWatch local, auditoría de red, indicadores de privacidad y vista previa de restos de apps
+krait netwatch
+krait audit --network
+krait privacy
+krait leftovers
 ```
 
 ---
@@ -129,7 +135,7 @@ krait audit --system
 - [x] **Wave 1 — App de Escritorio de Higiene y CLI (0% en segundo plano):** Workspace Rust, `krait-common`, `krait-platform` (Windows 10/11, macOS 13+ con IOKit/TCC, Linux), asistente puntual `krait-elevate`, limpiador de cachés / archivos antiguos / duplicados + mapa de disco, Freeze/Eco-Throttle, inicio reversible (origen + metadatos sin verificar), S.M.A.R.T./batería/bloqueos de suspensión, UI Tauri 2 + React, `krait-cli` y workflows divididos `ci.yml`/`release.yml` (instaladores sin firmar / ad-hoc, ID `io.github.krl76.krait`)
 - [x] **Wave 2 — Antivirus y Protección contra Amenazas:** Motor de 6 capas `krait-engine` (`redb` + Bloom + `goblin` + `yara-x`), verificación criptográfica de firmas del SO, actualizador firmado con Ed25519, cuarentena ChaCha20-Poly1305, escaneo RAM con YARA-X, Download & USB Guard y consulta opcional solo por hash
 - [x] **Wave 3A — Guardia en Segundo Plano Opcional (`kraitd`), Anti-Mineros y Remediación Atómica:** `kraitd` opcional (`DaemonMode::Off` por defecto) + `krait-ipc` con ACL local, Chameleon Rescue CLI, línea temporal de 24h y telemetría GPU, correlacionador Idle-Trap, remediación atómica estricta en 5 pasos para watchdogs, auditoría y reparación segura de alteraciones del SO (`hosts`, Defender, Gatekeeper/SIP, `ld.so.preload`) y perfiles inteligentes (`Standard`, `AFK Guard`, `Focus / Game Mode`)
-- [ ] **Wave 3B — Red, Privacidad y Desinstalador Limpio:** NetWatch opcional y auditoría proxy/DNS/DoH/CA raíz, Privacy/Clipper Guard y desinstalador limpio con detección de restos
+- [x] **Wave 3B — Red, Privacidad y Desinstalador Limpio:** NetWatch local con detección de pools Stratum/minería, auditoría de alteraciones de red (proxy manual, DNS personalizado, CA raíz de usuario, puertos expuestos `0.0.0.0`), Privacy & Clipper Guard (indicadores de cámara/micrófono, guardia opcional del portapapeles sin registro, vigilancia opcional de carpetas sensibles) y desinstalador limpio (restos huérfanos e inspector de huella por app con papelera por defecto)
 
 ---
 

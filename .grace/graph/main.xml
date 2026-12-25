@@ -3,7 +3,7 @@
     <M-KRAIT-COMMON>
       <Role>foundation</Role>
       <Layer>core</Layer>
-      <Summary>Shared DTOs, Wave 2 security/threat/quarantine/allowlist/cloud models, Wave 3A background guard/timeline/GPU/Idle-Trap/tamper/atomic remediation DTOs, typed errors, 4-language localization keys, lexical path and process safety validation, strict krait-elevate protocol schema, and local SQLite (WAL) persistence store with 24h timeline ring buffer.</Summary>
+      <Summary>Shared DTOs, Wave 2 security/threat/quarantine/allowlist/cloud models, Wave 3A background guard/timeline/GPU/Idle-Trap/tamper/atomic remediation DTOs, Wave 3B NetWatch/network-audit/privacy/clipper/leftovers DTOs, typed errors, 4-language localization keys, lexical path and process safety validation, strict krait-elevate protocol schema, and local SQLite (WAL) persistence store with 24h timeline ring buffer and privacy settings.</Summary>
       <Path>crates/krait-common</Path>
       <Exports>
         <Export>KraitError</Export>
@@ -44,12 +44,22 @@
         <Export>AtomicRemediationPlan</Export>
         <Export>AtomicRemediationReport</Export>
         <Export>GuardSettings</Export>
+        <Export>NetworkConnection</Export>
+        <Export>NetworkAuditFinding</Export>
+        <Export>MediaUsageEntry</Export>
+        <Export>ClipperAlert</Export>
+        <Export>SensitiveFolderAlert</Export>
+        <Export>PrivacySettings</Export>
+        <Export>InstalledAppInfo</Export>
+        <Export>LeftoverItem</Export>
+        <Export>LeftoverScanReport</Export>
+        <Export>AppFootprintReport</Export>
       </Exports>
     </M-KRAIT-COMMON>
     <M-KRAIT-PLATFORM>
       <Role>adapter</Role>
       <Layer>platform</Layer>
-      <Summary>Cross-platform OS abstraction traits, isolated unsafe FFI adapters for Windows/macOS/Linux (including WinVerifyTrust/catalog checks, codesign, package verification, bounded RAM reading, DPAPI secret protection, Idle/GPU/Tamper/Service backends), pure command/manifest/trust/tamper parsers, daemon binary validation, startup identifier validators, and deterministic MockPlatform.</Summary>
+      <Summary>Cross-platform OS abstraction traits, isolated unsafe FFI adapters for Windows/macOS/Linux (including WinVerifyTrust/catalog checks, codesign, package verification, bounded RAM reading, DPAPI secret protection, Idle/GPU/Tamper/Service/Network/Privacy/AppInventory backends), pure command/manifest/trust/tamper/network/privacy parsers, daemon binary validation, startup identifier validators, and deterministic MockPlatform.</Summary>
       <Path>crates/krait-platform</Path>
       <Exports>
         <Export>PlatformBundle</Export>
@@ -67,6 +77,9 @@
         <Export>GpuBackend</Export>
         <Export>TamperBackend</Export>
         <Export>ServiceBackend</Export>
+        <Export>NetworkBackend</Export>
+        <Export>PrivacyBackend</Export>
+        <Export>AppInventoryBackend</Export>
         <Export>MockPlatform</Export>
         <Export>validate_daemon_binary_path</Export>
         <Export>classify_wintrust_status</Export>
@@ -109,7 +122,7 @@
     <M-KRAIT-TELEMETRY>
       <Role>domain</Role>
       <Layer>core</Layer>
-      <Summary>Live process sampling, app-level grouping, sustained resource-hog detection, heavy disk-writer extraction, honest hardware/S.M.A.R.T./battery/sleep-blocker aggregation, 24h performance timeline capture and spike clustering, and Idle-Trap stealth cryptominer correlation.</Summary>
+      <Summary>Live process sampling, app-level grouping, sustained resource-hog detection, heavy disk-writer extraction, honest hardware/S.M.A.R.T./battery/sleep-blocker aggregation, 24h performance timeline capture and spike clustering, Idle-Trap stealth cryptominer correlation, NetWatch per-process socket risk matching &amp; network audit aggregation, zero-logging ClipperDetector, and opt-in SensitiveFolderWatcher.</Summary>
       <Path>crates/krait-telemetry</Path>
       <Exports>
         <Export>HogThresholds</Export>
@@ -119,12 +132,16 @@
         <Export>capture_timeline_sample</Export>
         <Export>detect_timeline_spikes</Export>
         <Export>IdleTrapCorrelator</Export>
+        <Export>inspect_network_connections</Export>
+        <Export>run_network_audit</Export>
+        <Export>ClipperDetector</Export>
+        <Export>SensitiveFolderWatcher</Export>
       </Exports>
     </M-KRAIT-TELEMETRY>
     <M-KRAIT-REMEDIATION>
       <Role>domain</Role>
       <Layer>core</Layer>
-      <Summary>Allowlisted safe cache preview/cleanup with opt-in Docker prune, parallel disk map and mtime stale hunter, 3-stage BLAKE3 duplicate finder, guarded Trash/permanent deletion, safe ProcessController, reversible StartupAuditor enriched with OS signature verification, strict 5-step atomic watchdog remediation, and elevation-aware OS tamper auditor &amp; safe repair.</Summary>
+      <Summary>Allowlisted safe cache preview/cleanup with opt-in Docker prune, parallel disk map and mtime stale hunter, 3-stage BLAKE3 duplicate finder, guarded Trash/permanent deletion, safe ProcessController, reversible StartupAuditor enriched with OS signature verification, strict 5-step atomic watchdog remediation, elevation-aware OS tamper auditor &amp; safe repair, and preview-only Clean Uninstaller (orphaned leftovers + per-app footprint inspector).</Summary>
       <Path>crates/krait-remediation</Path>
       <Exports>
         <Export>DEV_CACHE_MIN_BYTES</Export>
@@ -145,6 +162,9 @@
         <Export>build_atomic_remediation_plan</Export>
         <Export>execute_atomic_remediation</Export>
         <Export>TamperAuditor</Export>
+        <Export>default_app_data_roots</Export>
+        <Export>scan_orphaned_leftovers</Export>
+        <Export>inspect_app_footprint</Export>
       </Exports>
     </M-KRAIT-REMEDIATION>
     <M-KRAIT-ENGINE>
@@ -214,7 +234,7 @@
     <M-KRAIT-CLI>
       <Role>entrypoint</Role>
       <Layer>interface</Layer>
-      <Summary>Thin 4-language cross-platform CLI exposing clean, disk, processes (--deep/--ram/--elevate), startup, health, scan, quarantine, rules, daemon, timeline (--hours/--json), audit (--system), and Chameleon rescue subcommands with human-readable and --json output modes.</Summary>
+      <Summary>Thin 4-language cross-platform CLI exposing clean, disk, processes (--deep/--ram/--elevate), startup, health, scan, quarantine, rules, daemon, timeline (--hours/--json), audit (--system/--network), netwatch, privacy, leftovers (--app/--root), and Chameleon rescue subcommands with human-readable and --json output modes.</Summary>
       <Path>crates/krait-cli</Path>
       <Exports>
         <Export>krait</Export>
@@ -223,25 +243,28 @@
     <M-KRAIT-APP-TAURI>
       <Role>entrypoint</Role>
       <Layer>interface</Layer>
-      <Summary>Unprivileged Tauri 2 desktop host (excluded from root workspace) providing hardened CSP/capabilities, managed AppState with SmartElevationLauncher over krait-ipc, typed IPC commands (Wave 1 hygiene, Wave 2 security, and Wave 3A background guard, 24h timeline, Idle-Trap, tamper audit/repair, and 5-step atomic remediation), frozen-exit close confirmation, and staged krait-elevate &amp; kraitd sidecar bundling.</Summary>
+      <Summary>Unprivileged Tauri 2 desktop host (excluded from root workspace) providing hardened CSP/capabilities, managed AppState with SmartElevationLauncher over krait-ipc and opt-in in-app privacy watchers (zero-logging Clipper thread + SensitiveFolderWatcher with clean teardown), typed IPC commands (Wave 1 hygiene, Wave 2 security, Wave 3A guard/timeline/Idle-Trap/tamper/atomic remediation, and Wave 3B NetWatch/network-audit/privacy/clean-uninstaller), frozen-exit close confirmation, and staged krait-elevate &amp; kraitd sidecar bundling.</Summary>
       <Path>app/src-tauri</Path>
       <Exports>
         <Export>run</Export>
         <Export>AppState</Export>
         <Export>ApiError</Export>
         <Export>TimelineReport</Export>
+        <Export>PrivacyAlertsSnapshot</Export>
+        <Export>PrivacyAlertEvent</Export>
       </Exports>
     </M-KRAIT-APP-TAURI>
     <M-KRAIT-APP-UI>
       <Role>ui</Role>
       <Layer>interface</Layer>
-      <Summary>React 19, TypeScript, Tailwind CSS, TanStack Table/Virtual, and react-i18next 4-language desktop UI covering ProfileSwitcher header, Overview, Security &amp; Threats (including System Tamper Audit &amp; 5-Step Atomic Remediation modal), Storage &amp; Cleanup, Processes &amp; Speed (including 24h Timeline, GPU Telemetry &amp; Idle-Trap), Startup, Hardware &amp; Power, and Settings (including opt-in Background Guard lifecycle &amp; clean service uninstall).</Summary>
+      <Summary>React 19, TypeScript, Tailwind CSS, TanStack Table/Virtual, and react-i18next 4-language desktop UI covering ProfileSwitcher header, Overview, Security &amp; Threats (including System Tamper Audit &amp; 5-Step Atomic Remediation modal), Network &amp; Privacy (NetWatch live connections, Network Audit, Camera/Mic &amp; opt-in Clipper/Sensitive Folder Guard), Storage &amp; Cleanup (including Clean Uninstaller / App Leftovers), Processes &amp; Speed (including 24h Timeline, GPU Telemetry &amp; Idle-Trap), Startup, Hardware &amp; Power, and Settings (including opt-in Background Guard lifecycle &amp; clean service uninstall).</Summary>
       <Path>app</Path>
       <Exports>
         <Export>App</Export>
         <Export>kraitApi</Export>
         <Export>ProfileSwitcher</Export>
         <Export>AtomicRemediationModal</Export>
+        <Export>NetPrivacyPage</Export>
         <Export>SUPPORTED_LOCALES</Export>
         <Export>formatLocalizedText</Export>
       </Exports>

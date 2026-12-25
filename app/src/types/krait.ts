@@ -366,6 +366,7 @@ export interface FrozenExitPayload {
 export type NavSection =
   | "overview"
   | "security"
+  | "net_privacy"
   | "storage"
   | "processes"
   | "startup"
@@ -523,4 +524,140 @@ export interface GuardSettings {
   idle_cpu_threshold: number;
   idle_gpu_threshold: number;
   focus_throttle_hogs: boolean;
+}
+
+export type ConnectionProtocol = "Tcp" | "Udp";
+
+export type ConnectionState =
+  | "Established"
+  | "Listen"
+  | "SynSent"
+  | "TimeWait"
+  | "CloseWait"
+  | "Other";
+
+export type NetworkRiskKind =
+  | "MiningPoolPort"
+  | "MiningPoolHost"
+  | "SuspiciousPort"
+  | "ExposedListener";
+
+export interface NetworkConnection {
+  pid: number;
+  process_name: string;
+  exe_path: string | null;
+  protocol: ConnectionProtocol;
+  local_addr: string;
+  local_port: number;
+  remote_addr: string | null;
+  remote_port: number | null;
+  state: ConnectionState;
+  risk: NetworkRiskKind | null;
+  risk_summary: LocalizedText | null;
+}
+
+export type NetworkAuditKind =
+  | "SystemProxy"
+  | "CustomDns"
+  | "UserRootCa"
+  | "ExposedListeningPort";
+
+export interface NetworkAuditFinding {
+  id: string;
+  kind: NetworkAuditKind;
+  severity: TamperSeverity;
+  target: string;
+  summary: LocalizedText;
+  technical_detail: string;
+}
+
+export type MediaDeviceKind = "Camera" | "Microphone";
+
+export interface MediaUsageEntry {
+  device: MediaDeviceKind;
+  pid: number | null;
+  app_name: string;
+  exe_path: string | null;
+  active: boolean;
+  detail: string;
+}
+
+export type CryptoAssetKind =
+  | "Bitcoin"
+  | "Ethereum"
+  | "Solana"
+  | "TronUsdt"
+  | "Monero";
+
+export interface ClipperAlert {
+  id: string;
+  asset: CryptoAssetKind;
+  original_redacted: string;
+  replaced_redacted: string;
+  swap_latency_ms: number;
+  detected_unix_secs: number;
+  summary: LocalizedText;
+}
+
+export interface SensitiveFolderAlert {
+  id: string;
+  watched_root: string;
+  touched_path: string;
+  event_kind: string;
+  detected_unix_secs: number;
+  summary: LocalizedText;
+}
+
+export interface PrivacySettings {
+  clipper_guard_enabled: boolean;
+  sensitive_folder_watch_enabled: boolean;
+  watched_folders: string[];
+}
+
+export interface PrivacyAlertsSnapshot {
+  clipper_alerts: ClipperAlert[];
+  folder_alerts: SensitiveFolderAlert[];
+}
+
+export type PrivacyAlertEvent =
+  | { kind: "Clipper"; alert: ClipperAlert }
+  | { kind: "SensitiveFolder"; alert: SensitiveFolderAlert };
+
+export interface InstalledAppInfo {
+  id: string;
+  display_name: string;
+  publisher: string | null;
+  install_location: string | null;
+  bundle_id: string | null;
+}
+
+export type LeftoverKind =
+  | "OrphanedAppData"
+  | "AppCache"
+  | "AppConfig"
+  | "AppStartupEntry";
+
+export interface LeftoverItem {
+  id: string;
+  app_name: string;
+  kind: LeftoverKind;
+  path: string;
+  size_bytes: number;
+  orphaned: boolean;
+  summary: LocalizedText;
+}
+
+export interface LeftoverScanReport {
+  installed_apps: InstalledAppInfo[];
+  orphaned_items: LeftoverItem[];
+  total_orphaned_bytes: number;
+  scanned_roots: string[];
+  warnings: LocalizedText[];
+}
+
+export interface AppFootprintReport {
+  app: InstalledAppInfo;
+  data_items: LeftoverItem[];
+  startup_entries: StartupEntry[];
+  total_bytes: number;
 }

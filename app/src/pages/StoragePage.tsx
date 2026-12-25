@@ -6,6 +6,7 @@ import {
   FolderOpen,
   FolderPlus,
   HardDrive,
+  Package,
   RefreshCw,
   Search,
   ShieldBan,
@@ -22,24 +23,35 @@ import { DiskMap } from "../components/DiskMap";
 import { SelectionBar } from "../components/SelectionBar";
 import { formatLocalizedText } from "../i18n";
 import type {
+  AppFootprintReport,
   CachePreview,
   CleanupActionMode,
   CleanupSummary,
   DiskScanReport,
   DuplicateGroup,
+  LeftoverKind,
+  LeftoverScanReport,
   ScanProgressPayload,
   StaleCategory,
 } from "../types/krait";
 import { formatBytes, formatDate, formatErrorDetail } from "../utils/format";
 
-type StorageTab = "caches" | "stale" | "duplicates";
+type StorageTab = "caches" | "stale" | "duplicates" | "leftovers";
+type LeftoversViewMode = "orphaned" | "footprint";
 type StaleFilter = "all" | StaleCategory;
 
 interface PendingPermanentConfirm {
-  kind: "stale" | "duplicates";
+  kind: "stale" | "duplicates" | "leftovers";
   paths: string[];
   totalBytes: number;
 }
+
+const LEFTOVER_KIND_LABEL_KEY: Record<LeftoverKind, string> = {
+  OrphanedAppData: "leftovers.kind_orphaned_data",
+  AppCache: "leftovers.kind_app_cache",
+  AppConfig: "leftovers.kind_app_config",
+  AppStartupEntry: "leftovers.kind_app_startup",
+};
 
 interface SummaryState {
   summary: CleanupSummary;
@@ -232,6 +244,26 @@ export function StoragePage() {
   const [dupError, setDupError] = useState<string | null>(null);
   const [dupBusy, setDupBusy] = useState(false);
   const [dupSummary, setDupSummary] = useState<SummaryState | null>(null);
+
+  // App Leftovers (Clean Uninstaller) state
+  const [leftoversMode, setLeftoversMode] =
+    useState<LeftoversViewMode>("orphaned");
+  const [leftoverScanning, setLeftoverScanning] = useState(false);
+  const [leftoverReport, setLeftoverReport] =
+    useState<LeftoverScanReport | null>(null);
+  const [leftoverError, setLeftoverError] = useState<string | null>(null);
+  const [appSearch, setAppSearch] = useState("");
+  const [selectedAppId, setSelectedAppId] = useState("");
+  const [footprintLoading, setFootprintLoading] = useState(false);
+  const [footprintReport, setFootprintReport] =
+    useState<AppFootprintReport | null>(null);
+  const [selectedLeftoverPaths, setSelectedLeftoverPaths] = useState<
+    Set<string>
+  >(() => new Set());
+  const [leftoverBusy, setLeftoverBusy] = useState(false);
+  const [leftoverSummary, setLeftoverSummary] = useState<SummaryState | null>(
+    null,
+  );
 
   // Irreversible permanent deletion confirmation modal
   const [pendingPermanent, setPendingPermanent] =
@@ -692,13 +724,172 @@ export function StoragePage() {
     return { selectedDupPathsOrdered: paths, selectedDupBytes: totalBytes };
   }, [dupGroups, selectedDupPaths]);
 
+  const handleScanLeftovers = async () => {
+    setLeftoverScanning(true);
+    setLeftoverError(null);
+    setLeftoverSummary(null);
+    // Zero items pre-selected on every scan.
+    setSelectedLeftoverPaths(new Set());
+    try {
+      const report = await kraitApi.scanOrphanedLeftovers();
+      setLeftoverReport(report);
+    } catch (err) {
+      setLeftoverError(
+        t("leftovers.scan_failed", {
+          detail: formatErrorDetail(err, t("error.unknown")),
+        }),
+      );
+    } finally {
+      setLeftoverScanning(false);
+    }
+  };
+
+  const handleSelectFootprintApp = async (appId: string) => {
+    setSelectedAppId(appId);
+    setSelectedLeftoverPaths(new Set());
+    setLeftoverError(null);
+    if (!appId) {
+      setFootprintReport(null);
+      return;
+    }
+    setFootprintLoading(true);
+    try {
+      const report = await kraitApi.inspectAppFootprint(appId);
+      setFootprintReport(report);
+    } catch (err) {
+      setLeftoverError(
+        t("leftovers.footprint_failed", {
+          detail: formatErrorDetail(err, t("error.unknown")),
+        }),
+      );
+    } finally {
+      setFootprintLoading(false);
+    }
+  };
+
+  const handleSwitchLeftoversMode = (mode: LeftoversViewMode) => {
+    setLeftoversMode(mode);
+    setSelectedLeftoverPaths(new Set());
+    if (mode === "footprint" && leftoverReport === null && !leftoverScanning) {
+      void handleScanLeftovers();
+    }
+  };
+
+  const visibleLeftoverItems = useMemo(() => {
+    if (leftoversMode === "orphaned") {
+      return leftoverReport?.orphaned_items ?? [];
+    }
+    return footprintReport?.data_items ?? [];
+  }, [leftoversMode, leftoverReport, footprintReport]);
+
+  const filteredInstalledApps = useMemo(() => {
+    const apps = leftoverReport?.installed_apps ?? [];
+    const q = appSearch.trim().toLowerCase();
+    if (!q) {
+      return apps;
+    }
+    return apps.filter(
+      (app) =>
+        app.display_name.toLowerCase().includes(q) ||
+        (app.publisher?.toLowerCase().includes(q) ?? false),
+    );
+  }, [leftoverReport, appSearch]);
+
+  const selectedLeftoverList = useMemo(
+    () =>
+      visibleLeftoverItems.filter((item) =>
+        selectedLeftoverPaths.has(item.path),
+      ),
+    [visibleLeftoverItems, selectedLeftoverPaths],
+  );
+
+  const selectedLeftoverBytes = useMemo(
+    () => selectedLeftoverList.reduce((sum, item) => sum + item.size_bytes, 0),
+    [selectedLeftoverList],
+  );
+
+  const handleToggleLeftoverPath = (path: string) => {
+    setSelectedLeftoverPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) {
+        next.delete(path);
+      } else {
+        next.add(path);
+      }
+      return next;
+    });
+  };
+
+  const executeLeftoverCleanup = async (
+    paths: string[],
+    mode: CleanupActionMode,
+  ) => {
+    if (paths.length === 0) {
+      return;
+    }
+    setLeftoverBusy(true);
+    setLeftoverError(null);
+    try {
+      const summary = await kraitApi.cleanLeftoverItems(paths, mode);
+      setLeftoverSummary({ summary, mode });
+      setSelectedLeftoverPaths(new Set());
+      if (summary.skipped_count === 0) {
+        const cleanedSet = new Set(paths);
+        setLeftoverReport((prev) => {
+          if (!prev) {
+            return prev;
+          }
+          const remaining = prev.orphaned_items.filter(
+            (item) => !cleanedSet.has(item.path),
+          );
+          return {
+            ...prev,
+            orphaned_items: remaining,
+            total_orphaned_bytes: remaining.reduce(
+              (sum, item) => sum + item.size_bytes,
+              0,
+            ),
+          };
+        });
+        setFootprintReport((prev) => {
+          if (!prev) {
+            return prev;
+          }
+          const remaining = prev.data_items.filter(
+            (item) => !cleanedSet.has(item.path),
+          );
+          return {
+            ...prev,
+            data_items: remaining,
+            total_bytes: remaining.reduce(
+              (sum, item) => sum + item.size_bytes,
+              0,
+            ),
+          };
+        });
+      }
+    } catch (err) {
+      setLeftoverError(
+        t("leftovers.cleanup_failed", {
+          detail: formatErrorDetail(err, t("error.unknown")),
+        }),
+      );
+    } finally {
+      setLeftoverBusy(false);
+    }
+  };
+
   const handleConfirmPermanent = async () => {
     if (!pendingPermanent) {
       return;
     }
     const { kind, paths } = pendingPermanent;
     setPendingPermanent(null);
-    await executeCleanup(kind, paths, "Permanent");
+    if (kind === "leftovers") {
+      await executeLeftoverCleanup(paths, "Permanent");
+    } else {
+      await executeCleanup(kind, paths, "Permanent");
+    }
   };
 
   const tabs: ReadonlyArray<{
@@ -709,6 +900,7 @@ export function StoragePage() {
     { id: "caches", labelKey: "storage.tab_caches", Icon: Sparkles },
     { id: "stale", labelKey: "storage.tab_stale", Icon: HardDrive },
     { id: "duplicates", labelKey: "storage.tab_duplicates", Icon: Copy },
+    { id: "leftovers", labelKey: "storage.tab_leftovers", Icon: Package },
   ];
 
   const staleFilterOptions: ReadonlyArray<{
@@ -1459,6 +1651,396 @@ export function StoragePage() {
               </>
             )
           ) : null}
+        </section>
+      ) : null}
+
+      {/* App Leftovers (Clean Uninstaller) tab */}
+      {activeTab === "leftovers" ? (
+        <section role="tabpanel" className="space-y-5">
+          <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                  {t("leftovers.title")}
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                  {t("leftovers.subtitle")}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={leftoverScanning || leftoverBusy}
+                onClick={() => void handleScanLeftovers()}
+                className="inline-flex items-center gap-2 rounded-lg bg-brand-700 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-brand-800 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Search className="h-4 w-4" aria-hidden="true" />
+                {leftoverScanning
+                  ? t("leftovers.scanning")
+                  : t("leftovers.scan_button")}
+              </button>
+            </div>
+
+            <p className="rounded-xl border border-brand-200 bg-brand-50/70 px-3.5 py-2.5 text-xs text-brand-950 dark:border-brand-900/60 dark:bg-brand-950/30 dark:text-brand-100">
+              {t("leftovers.safety_note")}
+            </p>
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => handleSwitchLeftoversMode("orphaned")}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  leftoversMode === "orphaned"
+                    ? "bg-brand-700 text-white"
+                    : "bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                }`}
+              >
+                {t("leftovers.orphaned_title")}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSwitchLeftoversMode("footprint")}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  leftoversMode === "footprint"
+                    ? "bg-brand-700 text-white"
+                    : "bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                }`}
+              >
+                {t("leftovers.footprint_title")}
+              </button>
+            </div>
+          </div>
+
+          {leftoverError ? (
+            <div
+              role="alert"
+              className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-100"
+            >
+              {leftoverError}
+            </div>
+          ) : null}
+
+          {leftoverSummary ? (
+            <CleanupSummaryCard
+              summary={leftoverSummary.summary}
+              mode={leftoverSummary.mode}
+              onDismiss={() => setLeftoverSummary(null)}
+            />
+          ) : null}
+
+          {leftoversMode === "orphaned" ? (
+            leftoverReport ? (
+              <>
+                {leftoverReport.warnings.length > 0 ? (
+                  <div className="space-y-1 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-100">
+                    {leftoverReport.warnings.map((warning, idx) => (
+                      <p key={`${warning.key}-${idx}`}>
+                        {formatLocalizedText(warning)}
+                      </p>
+                    ))}
+                  </div>
+                ) : null}
+
+                <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                      {t("leftovers.orphaned_title")}
+                    </h3>
+                    <span className="text-xs font-medium tabular-nums text-slate-600 dark:text-slate-300">
+                      {t("leftovers.orphaned_total", {
+                        count: String(leftoverReport.orphaned_items.length),
+                        size: formatBytes(leftoverReport.total_orphaned_bytes),
+                      })}
+                    </span>
+                  </div>
+
+                  {leftoverReport.orphaned_items.length === 0 ? (
+                    <p className="rounded-xl bg-slate-50 px-4 py-3 text-sm text-slate-600 dark:bg-slate-800/60 dark:text-slate-300">
+                      {t("leftovers.orphaned_empty")}
+                    </p>
+                  ) : (
+                    <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {leftoverReport.orphaned_items.map((item) => {
+                        const checked = selectedLeftoverPaths.has(item.path);
+                        return (
+                          <li
+                            key={item.id}
+                            className="flex flex-col gap-3 py-3.5 sm:flex-row sm:items-start sm:justify-between"
+                          >
+                            <div className="flex min-w-0 items-start gap-3">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={leftoverBusy}
+                                aria-label={t("leftovers.select_aria", {
+                                  path: item.path,
+                                })}
+                                onChange={() =>
+                                  handleToggleLeftoverPath(item.path)
+                                }
+                                className="mt-1 h-4 w-4 rounded border-slate-300 text-brand-700 focus:ring-brand-600 dark:border-slate-600 dark:bg-slate-800"
+                              />
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                                    {item.app_name}
+                                  </span>
+                                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                                    {t(LEFTOVER_KIND_LABEL_KEY[item.kind])}
+                                  </span>
+                                  <span className="text-xs font-semibold tabular-nums text-slate-800 dark:text-slate-200">
+                                    {formatBytes(item.size_bytes)}
+                                  </span>
+                                </div>
+                                <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+                                  {formatLocalizedText(item.summary)}
+                                </p>
+                                <p className="mt-0.5 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                  {item.path}
+                                </p>
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleRevealPath(
+                                  item.path,
+                                  setLeftoverError,
+                                )
+                              }
+                              className="inline-flex shrink-0 items-center gap-1 self-start rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                            >
+                              <ExternalLink
+                                className="h-3.5 w-3.5"
+                                aria-hidden="true"
+                              />
+                              {t("storage.reveal_in_folder")}
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+
+                <SelectionBar
+                  selectedCount={selectedLeftoverList.length}
+                  selectedBytes={selectedLeftoverBytes}
+                  busy={leftoverBusy}
+                  onClearSelection={() => setSelectedLeftoverPaths(new Set())}
+                  onMoveToTrash={() =>
+                    void executeLeftoverCleanup(
+                      selectedLeftoverList.map((item) => item.path),
+                      "Trash",
+                    )
+                  }
+                  onDeletePermanently={() =>
+                    setPendingPermanent({
+                      kind: "leftovers",
+                      paths: selectedLeftoverList.map((item) => item.path),
+                      totalBytes: selectedLeftoverBytes,
+                    })
+                  }
+                />
+              </>
+            ) : null
+          ) : (
+            <div className="space-y-4">
+              <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+                <label
+                  htmlFor="krait-footprint-select"
+                  className="block text-sm font-medium text-slate-800 dark:text-slate-100"
+                >
+                  {t("leftovers.footprint_select_label")}
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="search"
+                    value={appSearch}
+                    placeholder={t("leftovers.footprint_select_placeholder")}
+                    onChange={(event) => setAppSearch(event.target.value)}
+                    className="min-w-[200px] flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-brand-600 focus:outline-none focus:ring-2 focus:ring-brand-500/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  />
+                  <select
+                    id="krait-footprint-select"
+                    value={selectedAppId}
+                    disabled={footprintLoading || leftoverScanning}
+                    onChange={(event) =>
+                      void handleSelectFootprintApp(event.target.value)
+                    }
+                    className="min-w-[240px] flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-brand-600 focus:outline-none focus:ring-2 focus:ring-brand-500/20 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  >
+                    <option value="">
+                      {t("leftovers.footprint_select_placeholder")}
+                    </option>
+                    {filteredInstalledApps.map((app) => (
+                      <option key={app.id} value={app.id}>
+                        {app.publisher
+                          ? `${app.display_name} (${app.publisher})`
+                          : app.display_name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {footprintLoading ? (
+                <div className="rounded-2xl border border-slate-200 bg-white p-6 text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+                  {t("leftovers.footprint_loading")}
+                </div>
+              ) : footprintReport ? (
+                <>
+                  <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        {footprintReport.app.display_name}
+                      </h3>
+                      <span className="text-xs font-semibold tabular-nums text-slate-700 dark:text-slate-200">
+                        {t("leftovers.footprint_total", {
+                          size: formatBytes(footprintReport.total_bytes),
+                        })}
+                      </span>
+                    </div>
+
+                    {footprintReport.data_items.length === 0 &&
+                    footprintReport.startup_entries.length === 0 ? (
+                      <p className="rounded-xl bg-slate-50 px-4 py-3 text-sm text-slate-600 dark:bg-slate-800/60 dark:text-slate-300">
+                        {t("leftovers.footprint_empty", {
+                          app: footprintReport.app.display_name,
+                        })}
+                      </p>
+                    ) : (
+                      <>
+                        {footprintReport.data_items.length > 0 ? (
+                          <div className="space-y-2">
+                            <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                              {t("leftovers.footprint_data_heading", {
+                                count: String(
+                                  footprintReport.data_items.length,
+                                ),
+                              })}
+                            </h4>
+                            <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                              {footprintReport.data_items.map((item) => {
+                                const checked = selectedLeftoverPaths.has(
+                                  item.path,
+                                );
+                                return (
+                                  <li
+                                    key={item.id}
+                                    className="flex flex-col gap-3 py-3 sm:flex-row sm:items-start sm:justify-between"
+                                  >
+                                    <div className="flex min-w-0 items-start gap-3">
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        disabled={leftoverBusy}
+                                        aria-label={t("leftovers.select_aria", {
+                                          path: item.path,
+                                        })}
+                                        onChange={() =>
+                                          handleToggleLeftoverPath(item.path)
+                                        }
+                                        className="mt-1 h-4 w-4 rounded border-slate-300 text-brand-700 focus:ring-brand-600 dark:border-slate-600 dark:bg-slate-800"
+                                      />
+                                      <div className="min-w-0">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                                            {t(
+                                              LEFTOVER_KIND_LABEL_KEY[
+                                                item.kind
+                                              ],
+                                            )}
+                                          </span>
+                                          <span className="text-xs font-semibold tabular-nums text-slate-800 dark:text-slate-200">
+                                            {formatBytes(item.size_bytes)}
+                                          </span>
+                                        </div>
+                                        <p className="mt-0.5 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                          {item.path}
+                                        </p>
+                                      </div>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleRevealPath(
+                                          item.path,
+                                          setLeftoverError,
+                                        )
+                                      }
+                                      className="inline-flex shrink-0 items-center gap-1 self-start rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                                    >
+                                      <ExternalLink
+                                        className="h-3.5 w-3.5"
+                                        aria-hidden="true"
+                                      />
+                                      {t("storage.reveal_in_folder")}
+                                    </button>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </div>
+                        ) : null}
+
+                        {footprintReport.startup_entries.length > 0 ? (
+                          <div className="space-y-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+                            <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                              {t("leftovers.footprint_startup_heading", {
+                                count: String(
+                                  footprintReport.startup_entries.length,
+                                ),
+                              })}
+                            </h4>
+                            <ul className="space-y-1.5">
+                              {footprintReport.startup_entries.map((entry) => (
+                                <li
+                                  key={entry.id}
+                                  className="rounded-lg bg-slate-50 px-3 py-2 text-xs dark:bg-slate-800/60"
+                                >
+                                  <div className="font-semibold text-slate-800 dark:text-slate-100">
+                                    {entry.name}
+                                  </div>
+                                  <div className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                    {entry.source_location} · {entry.command}
+                                  </div>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
+
+                  {footprintReport.data_items.length > 0 ? (
+                    <SelectionBar
+                      selectedCount={selectedLeftoverList.length}
+                      selectedBytes={selectedLeftoverBytes}
+                      busy={leftoverBusy}
+                      onClearSelection={() =>
+                        setSelectedLeftoverPaths(new Set())
+                      }
+                      onMoveToTrash={() =>
+                        void executeLeftoverCleanup(
+                          selectedLeftoverList.map((item) => item.path),
+                          "Trash",
+                        )
+                      }
+                      onDeletePermanently={() =>
+                        setPendingPermanent({
+                          kind: "leftovers",
+                          paths: selectedLeftoverList.map((item) => item.path),
+                          totalBytes: selectedLeftoverBytes,
+                        })
+                      }
+                    />
+                  ) : null}
+                </>
+              ) : null}
+            </div>
+          )}
         </section>
       ) : null}
 

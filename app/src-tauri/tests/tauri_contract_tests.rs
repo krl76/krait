@@ -1200,3 +1200,258 @@ fn test_cancelled_service_uninstall_never_sends_ipc_shutdown_and_sidecar_prefers
         "terminated PIDs must be cleared from AppState.process_controller"
     );
 }
+
+#[test]
+fn test_wave3b_netwatch_privacy_and_leftovers_handlers() {
+    use krait_app_lib::commands::{
+        PrivacyAlertEvent, audit_network_config_core, clean_leftover_items_core,
+        get_privacy_settings_core, inspect_app_footprint_core, list_media_usage_core,
+        list_network_connections_core, list_privacy_alerts_core, save_privacy_settings_core,
+        scan_orphaned_leftovers_core,
+    };
+    use krait_common::privacy::{
+        ConnectionProtocol, ConnectionState, InstalledAppInfo, MediaDeviceKind, MediaUsageEntry,
+        NetworkAuditFinding, NetworkAuditKind, NetworkConnection, NetworkRiskKind, PrivacySettings,
+    };
+
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let store_path = tmp.path().join("krait-wave3b").join("krait.db");
+    let data_root = tmp.path().join("app-data-root");
+    let installed_dir = data_root.join("AcmeEditor");
+    let orphan_dir = data_root.join("OldUninstalledTool");
+    let watched_dir = tmp.path().join("sensitive-vault");
+    fs::create_dir_all(&installed_dir).expect("create installed app data dir");
+    fs::create_dir_all(&orphan_dir).expect("create orphan app data dir");
+    fs::create_dir_all(&watched_dir).expect("create watched dir");
+    fs::write(installed_dir.join("prefs.json"), vec![1u8; 48]).expect("write installed data");
+    fs::write(orphan_dir.join("cache.bin"), vec![2u8; 128]).expect("write orphan data");
+
+    let mock = MockPlatform::new();
+    mock.configure(|s| {
+        s.processes = vec![ProcessInfo {
+            pid: 5150,
+            parent_pid: Some(1),
+            name: "pool-worker.exe".to_string(),
+            exe_path: Some(PathBuf::from(r"C:\Temp\pool-worker.exe")),
+            cpu_percent: 22.0,
+            memory_bytes: 32 * 1024 * 1024,
+            disk_write_bytes_per_sec: 0,
+            disk_written_total_bytes: 0,
+            is_frozen: false,
+            is_throttled: false,
+            is_protected: false,
+            hogs: Vec::new(),
+        }];
+        s.network_connections = vec![
+            NetworkConnection {
+                pid: 5150,
+                process_name: String::new(),
+                exe_path: None,
+                protocol: ConnectionProtocol::Tcp,
+                local_addr: "192.168.1.10".to_string(),
+                local_port: 51000,
+                remote_addr: Some("xmr.nanopool.org".to_string()),
+                remote_port: Some(14444),
+                state: ConnectionState::Established,
+                risk: None,
+                risk_summary: None,
+            },
+            NetworkConnection {
+                pid: 5150,
+                process_name: "pool-worker.exe".to_string(),
+                exe_path: None,
+                protocol: ConnectionProtocol::Tcp,
+                local_addr: "0.0.0.0".to_string(),
+                local_port: 8443,
+                remote_addr: None,
+                remote_port: None,
+                state: ConnectionState::Listen,
+                risk: None,
+                risk_summary: None,
+            },
+        ];
+        s.network_audit_findings = vec![NetworkAuditFinding {
+            id: "proxy-1".to_string(),
+            kind: NetworkAuditKind::SystemProxy,
+            severity: TamperSeverity::Warning,
+            target: "http://127.0.0.1:8080".to_string(),
+            summary: LocalizedText::new("net_audit.summary_system_proxy")
+                .with_param("proxy", "http://127.0.0.1:8080"),
+            technical_detail: "ProxyEnable=1 ProxyServer=http://127.0.0.1:8080".to_string(),
+        }];
+        s.media_usage = vec![MediaUsageEntry {
+            device: MediaDeviceKind::Camera,
+            pid: Some(2200),
+            app_name: "MeetApp".to_string(),
+            exe_path: Some(PathBuf::from(r"C:\Apps\MeetApp.exe")),
+            active: true,
+            detail: "Active webcam stream".to_string(),
+        }];
+        s.installed_apps = vec![InstalledAppInfo {
+            id: "acme-editor".to_string(),
+            display_name: "Acme Editor".to_string(),
+            publisher: Some("Acme Corp".to_string()),
+            install_location: Some(PathBuf::from(r"C:\Program Files\AcmeEditor")),
+            bundle_id: None,
+        }];
+        s.startup_entries = vec![StartupEntry {
+            id: "acme-startup".to_string(),
+            name: "Acme Editor Helper".to_string(),
+            command: r"C:\Program Files\AcmeEditor\acme.exe --tray".to_string(),
+            executable_path: Some(PathBuf::from(r"C:\Program Files\AcmeEditor\acme.exe")),
+            declared_publisher: Some("Acme Corp".to_string()),
+            verified_signature: false,
+            signature_status: krait_common::security::SignatureStatus::Unsigned,
+            origin: StartupOrigin::StandardInstallDir,
+            impact: StartupImpact::Low,
+            impact_is_estimate: true,
+            scope: StartupScope::User,
+            source_kind: "mock".to_string(),
+            source_location: "HKCU\\Run".to_string(),
+            enabled: true,
+            requires_elevation: false,
+        }];
+    });
+
+    let state = AppState::new_with_platform(mock.clone().into_bundle(), &store_path)
+        .expect("build Wave 3B AppState");
+
+    // 1. Default PrivacySettings must be strictly opt-in OFF with zero active watchers.
+    let initial_privacy = get_privacy_settings_core(&state).expect("get default privacy settings");
+    assert_eq!(initial_privacy, PrivacySettings::default());
+    assert!(!initial_privacy.clipper_guard_enabled);
+    assert!(!initial_privacy.sensitive_folder_watch_enabled);
+    assert!(!state.is_clipper_guard_running());
+    assert!(!state.is_sensitive_folder_watcher_running());
+
+    // 2. Enabling opt-in privacy watchers persists settings and starts/stops cleanly.
+    let events_seen = Arc::new(std::sync::Mutex::new(Vec::<PrivacyAlertEvent>::new()));
+    let events_cb = Arc::clone(&events_seen);
+    let enabled_privacy = PrivacySettings {
+        clipper_guard_enabled: true,
+        sensitive_folder_watch_enabled: true,
+        watched_folders: vec![watched_dir.clone()],
+    };
+    let saved_privacy = save_privacy_settings_core(&state, enabled_privacy.clone(), move |evt| {
+        if let Ok(mut guard) = events_cb.lock() {
+            guard.push(evt);
+        }
+    })
+    .expect("save enabled privacy settings");
+    assert_eq!(saved_privacy, enabled_privacy);
+    assert!(state.is_clipper_guard_running());
+    assert!(state.is_sensitive_folder_watcher_running());
+
+    // Simulate a fast BTC wallet swap in clipboard and confirm ONLY redacted addresses are emitted/stored.
+    let orig_btc = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+    let evil_btc = "bc1q9vza2e8x572nky63000000000000000000e2m9";
+    mock.configure(|s| {
+        s.clipboard_text = Some(orig_btc.to_string());
+    });
+    std::thread::sleep(Duration::from_millis(450));
+    mock.configure(|s| {
+        s.clipboard_text = Some(evil_btc.to_string());
+    });
+    let mut alert_received = false;
+    for _ in 0..20 {
+        if !list_privacy_alerts_core(&state)
+            .expect("list privacy alerts")
+            .clipper_alerts
+            .is_empty()
+        {
+            alert_received = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        alert_received,
+        "opt-in Clipper polling thread must detect rapid wallet swap"
+    );
+
+    let alerts_snapshot = list_privacy_alerts_core(&state).expect("list privacy alerts");
+    assert_eq!(alerts_snapshot.clipper_alerts.len(), 1);
+    let alert_json =
+        serde_json::to_string(&alerts_snapshot.clipper_alerts[0]).expect("serialize clipper alert");
+    assert!(
+        !alert_json.contains(orig_btc) && !alert_json.contains(evil_btc),
+        "ClipperAlert must NEVER contain raw clipboard addresses"
+    );
+    assert!(
+        events_seen
+            .lock()
+            .expect("events lock")
+            .iter()
+            .any(|e| matches!(e, PrivacyAlertEvent::Clipper(_)))
+    );
+
+    // Toggling both OFF stops both watchers immediately with zero lingering threads.
+    let disabled_privacy = PrivacySettings::default();
+    let saved_off = save_privacy_settings_core(&state, disabled_privacy.clone(), |_| {})
+        .expect("disable privacy watchers");
+    assert_eq!(saved_off, disabled_privacy);
+    assert!(!state.is_clipper_guard_running());
+    assert!(!state.is_sensitive_folder_watcher_running());
+    state.signal_privacy_watchers_stop();
+    state.stop_privacy_watchers();
+
+    // 3. NetWatch & Network Audit local fallback (when kraitd is offline).
+    let conns = list_network_connections_core(&state).expect("list network connections");
+    assert_eq!(conns.len(), 2);
+    assert!(
+        conns
+            .iter()
+            .any(|c| c.pid == 5150 && c.risk == Some(NetworkRiskKind::MiningPoolHost))
+    );
+    assert!(
+        conns
+            .iter()
+            .any(|c| c.local_port == 8443 && c.risk == Some(NetworkRiskKind::ExposedListener))
+    );
+
+    let audit = audit_network_config_core(&state).expect("audit network config");
+    assert!(
+        audit
+            .iter()
+            .any(|f| f.kind == NetworkAuditKind::SystemProxy)
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|f| f.kind == NetworkAuditKind::ExposedListeningPort)
+    );
+
+    // 4. Camera / Microphone usage listing.
+    let media = list_media_usage_core(&state).expect("list media usage");
+    assert_eq!(media.len(), 1);
+    assert_eq!(media[0].app_name, "MeetApp");
+    assert!(media[0].active);
+
+    // 5. Orphaned leftovers scan, per-app footprint inspector, and Trash-first cleanup.
+    let scan_report = scan_orphaned_leftovers_core(&state, Some(vec![data_root.clone()]))
+        .expect("scan orphaned leftovers");
+    assert_eq!(scan_report.installed_apps.len(), 1);
+    assert_eq!(scan_report.orphaned_items.len(), 1);
+    assert_eq!(scan_report.orphaned_items[0].app_name, "OldUninstalledTool");
+    assert_eq!(scan_report.total_orphaned_bytes, 128);
+
+    let footprint = inspect_app_footprint_core(
+        &state,
+        "acme-editor".to_string(),
+        Some(vec![data_root.clone()]),
+    )
+    .expect("inspect app footprint");
+    assert_eq!(footprint.app.display_name, "Acme Editor");
+    assert_eq!(footprint.data_items.len(), 1);
+    assert_eq!(footprint.startup_entries.len(), 1);
+    assert_eq!(footprint.total_bytes, 48);
+
+    let cleanup =
+        clean_leftover_items_core(&state, vec![orphan_dir.clone()], CleanupActionMode::Trash)
+            .expect("clean orphaned leftover via Trash");
+    assert_eq!(cleanup.removed_count, 1);
+    assert!(mock.snapshot().trashed_paths.contains(&orphan_dir));
+
+    let history = list_cleanup_history_core(&state, Some(10)).expect("cleanup history");
+    assert!(history.iter().any(|h| h.kind == "app_leftovers"));
+}

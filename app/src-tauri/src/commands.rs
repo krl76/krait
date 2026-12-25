@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +20,10 @@ use krait_common::models::{
     AppProcessGroup, AppSettings, BatteryInfo, CachePreview, CleanupActionMode,
     CleanupHistoryEntry, CleanupSummary, DiskNode, DriveInfo, DuplicateGroup, HardwareHealthReport,
     ProcessControlAction, ProcessInfo, StaleFileItem, StartupEntry,
+};
+use krait_common::privacy::{
+    AppFootprintReport, ClipperAlert, LeftoverScanReport, MediaUsageEntry, NetworkAuditFinding,
+    NetworkConnection, PrivacySettings, SensitiveFolderAlert,
 };
 use krait_common::security::{
     AllowlistEntry, AllowlistKind, CloudHashReport, QuarantineEntry, RuleDbStatus, ScanMode,
@@ -44,15 +48,22 @@ use krait_remediation::caches::{
 use krait_remediation::delete::execute_user_file_cleanup as remediate_execute_user_file_cleanup;
 use krait_remediation::disk::{DiskScanOptions, DiskScanReport, scan_disk_and_stale};
 use krait_remediation::duplicates::{DuplicateOptions, find_exact_duplicates};
+use krait_remediation::leftovers::{
+    default_app_data_roots, inspect_app_footprint as remediate_inspect_app_footprint,
+    scan_orphaned_leftovers as remediate_scan_orphaned_leftovers,
+};
 use krait_remediation::startup::StartupAuditor;
 use krait_remediation::tamper::TamperAuditor;
 use krait_telemetry::hardware::collect_hardware_health;
+use krait_telemetry::netwatch::{inspect_network_connections, run_network_audit};
+use krait_telemetry::privacy_guard::{ClipperDetector, SensitiveFolderWatcher};
 use krait_telemetry::processes::ProcessSnapshot;
 use krait_telemetry::timeline::detect_timeline_spikes;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use zeroize::Zeroizing;
 
+pub use crate::state::PrivacyAlertsSnapshot;
 use crate::state::{AppState, is_real_directory};
 
 const MIB: u64 = 1024 * 1024;
@@ -64,6 +75,17 @@ const EVENT_DISK_SCAN_PROGRESS: &str = "krait://disk-scan-progress";
 const EVENT_DUPLICATE_SCAN_PROGRESS: &str = "krait://duplicate-scan-progress";
 pub const EVENT_SECURITY_SCAN_PROGRESS: &str = "krait://security-scan-progress";
 pub const EVENT_GUARD_ALERT: &str = "krait://guard-alert";
+pub const EVENT_PRIVACY_ALERT: &str = "krait://privacy-alert";
+const CLIPPER_POLL_STEP: Duration = Duration::from_millis(50);
+const CLIPPER_POLL_STEPS_PER_TICK: usize = 7;
+
+/// Tagged event payload emitted on `krait://privacy-alert` for live UI updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "alert")]
+pub enum PrivacyAlertEvent {
+    Clipper(ClipperAlert),
+    SensitiveFolder(SensitiveFolderAlert),
+}
 
 /// Structured, localized error payload returned by all Tauri commands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1629,6 +1651,272 @@ pub fn execute_atomic_remediation_core(
 }
 
 // -----------------------------------------------------------------------------
+// Wave 3B: NetWatch, Network Audit, Privacy & Clipper Guard, Clean Uninstaller
+// -----------------------------------------------------------------------------
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn sanitize_privacy_settings(settings: PrivacySettings) -> Result<PrivacySettings, ApiError> {
+    let mut watched_folders = Vec::new();
+    let mut seen = HashSet::new();
+    for folder in settings.watched_folders {
+        validate_non_empty_path(&folder, "watched_folder")?;
+        let trimmed = PathBuf::from(folder.to_string_lossy().trim());
+        validate_non_empty_path(&trimmed, "watched_folder")?;
+        if seen.insert(trimmed.clone()) {
+            watched_folders.push(trimmed);
+        }
+    }
+    Ok(PrivacySettings {
+        clipper_guard_enabled: settings.clipper_guard_enabled,
+        sensitive_folder_watch_enabled: settings.sensitive_folder_watch_enabled,
+        watched_folders,
+    })
+}
+
+fn sync_privacy_watchers_unlocked<F>(
+    state: &AppState,
+    settings: &PrivacySettings,
+    on_event: F,
+) -> Result<(), ApiError>
+where
+    F: Fn(PrivacyAlertEvent) + Send + Sync + 'static,
+{
+    state.stop_privacy_watchers_unlocked();
+
+    if !settings.clipper_guard_enabled
+        && (!settings.sensitive_folder_watch_enabled || settings.watched_folders.is_empty())
+    {
+        return Ok(());
+    }
+
+    let on_event: Arc<dyn Fn(PrivacyAlertEvent) + Send + Sync> = Arc::new(on_event);
+
+    if settings.clipper_guard_enabled {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let privacy_backend = Arc::clone(&state.platform.privacy);
+        let alerts_buf = Arc::clone(&state.privacy_alerts);
+        let event_cb = Arc::clone(&on_event);
+
+        let handle = std::thread::Builder::new()
+            .name("krait-clipper-guard".to_owned())
+            .spawn(move || {
+                let mut detector = ClipperDetector::new();
+                while !stop_thread.load(Ordering::Acquire) {
+                    if let Ok(text) = privacy_backend.read_clipboard_text_transient()
+                        && let Some(alert) = detector.observe_owned(text, unix_now_ms())
+                    {
+                        if let Ok(mut buf) = alerts_buf.lock() {
+                            buf.push_clipper(alert.clone());
+                        }
+                        event_cb(PrivacyAlertEvent::Clipper(alert));
+                    }
+
+                    for _ in 0..CLIPPER_POLL_STEPS_PER_TICK {
+                        if stop_thread.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(CLIPPER_POLL_STEP);
+                    }
+                }
+            })
+            .map_err(KraitError::Io)?;
+
+        {
+            let mut slot = lock_mutex(&state.clipper_stop, "clipper_stop")?;
+            *slot = Some(stop);
+        }
+        {
+            let mut slot = lock_mutex(&state.clipper_thread, "clipper_thread")?;
+            *slot = Some(handle);
+        }
+        state.clipper_running.store(true, Ordering::Release);
+    }
+
+    if settings.sensitive_folder_watch_enabled && !settings.watched_folders.is_empty() {
+        let alerts_buf = Arc::clone(&state.privacy_alerts);
+        let event_cb = Arc::clone(&on_event);
+        match SensitiveFolderWatcher::start(settings.watched_folders.clone(), move |alert| {
+            if let Ok(mut buf) = alerts_buf.lock() {
+                buf.push_folder(alert.clone());
+            }
+            event_cb(PrivacyAlertEvent::SensitiveFolder(alert));
+        }) {
+            Ok(watcher) => {
+                if watcher.is_active() {
+                    let mut slot =
+                        lock_mutex(&state.sensitive_folder_watcher, "sensitive_folder_watcher")?;
+                    *slot = Some(watcher);
+                    state
+                        .sensitive_folder_running
+                        .store(true, Ordering::Release);
+                }
+            }
+            Err(err) => {
+                state.stop_privacy_watchers_unlocked();
+                return Err(err.into());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Synchronizes in-app opt-in privacy watchers with persisted `PrivacySettings`.
+/// Spawns zero threads when both `clipper_guard_enabled` and `sensitive_folder_watch_enabled`
+/// are disabled.
+pub fn sync_privacy_watchers<F>(
+    state: &AppState,
+    settings: &PrivacySettings,
+    on_event: F,
+) -> Result<(), ApiError>
+where
+    F: Fn(PrivacyAlertEvent) + Send + Sync + 'static,
+{
+    let _lifecycle = lock_mutex(&state.privacy_lifecycle_lock, "privacy_lifecycle_lock")?;
+    sync_privacy_watchers_unlocked(state, settings, on_event)
+}
+
+pub fn list_network_connections_core(state: &AppState) -> Result<Vec<NetworkConnection>, ApiError> {
+    if let Ok((_, IpcResponse::Connections { connections })) =
+        ipc_call_any(state, &IpcRequest::ListConnections)
+    {
+        return Ok(connections);
+    }
+    let processes = state
+        .platform
+        .processes
+        .list_processes()
+        .unwrap_or_default();
+    Ok(inspect_network_connections(
+        state.platform.network.as_ref(),
+        &processes,
+    )?)
+}
+
+pub fn audit_network_config_core(state: &AppState) -> Result<Vec<NetworkAuditFinding>, ApiError> {
+    if let Ok((_, IpcResponse::NetworkAudit { findings })) =
+        ipc_call_any(state, &IpcRequest::AuditNetwork)
+    {
+        return Ok(findings);
+    }
+    let processes = state
+        .platform
+        .processes
+        .list_processes()
+        .unwrap_or_default();
+    let connections = inspect_network_connections(state.platform.network.as_ref(), &processes)?;
+    Ok(run_network_audit(
+        state.platform.network.as_ref(),
+        &connections,
+    )?)
+}
+
+pub fn list_media_usage_core(state: &AppState) -> Result<Vec<MediaUsageEntry>, ApiError> {
+    Ok(state.platform.privacy.list_media_usage()?)
+}
+
+pub fn get_privacy_settings_core(state: &AppState) -> Result<PrivacySettings, ApiError> {
+    let store = lock_mutex(&state.store, "store")?;
+    Ok(store.load_privacy_settings()?)
+}
+
+pub fn save_privacy_settings_core<F>(
+    state: &AppState,
+    settings: PrivacySettings,
+    on_event: F,
+) -> Result<PrivacySettings, ApiError>
+where
+    F: Fn(PrivacyAlertEvent) + Send + Sync + 'static,
+{
+    let sanitized = sanitize_privacy_settings(settings)?;
+    let _lifecycle = lock_mutex(&state.privacy_lifecycle_lock, "privacy_lifecycle_lock")?;
+
+    let previous = {
+        let store = lock_mutex(&state.store, "store")?;
+        let prev = store.load_privacy_settings()?;
+        store.save_privacy_settings(&sanitized)?;
+        prev
+    };
+
+    if let Err(err) = sync_privacy_watchers_unlocked(state, &sanitized, on_event) {
+        if let Ok(store) = state.store.lock() {
+            let _ = store.save_privacy_settings(&previous);
+        }
+        return Err(err);
+    }
+
+    Ok(sanitized)
+}
+
+pub fn list_privacy_alerts_core(state: &AppState) -> Result<PrivacyAlertsSnapshot, ApiError> {
+    Ok(state.snapshot_privacy_alerts())
+}
+
+pub fn scan_orphaned_leftovers_core(
+    state: &AppState,
+    roots_override: Option<Vec<PathBuf>>,
+) -> Result<LeftoverScanReport, ApiError> {
+    let mut exclusions = {
+        let store = lock_mutex(&state.store, "store")?;
+        store.list_exclusions()?
+    };
+    exclusions.push(state.app_data_dir.clone());
+    let apps = state.platform.apps.list_installed_apps()?;
+    let roots = roots_override.unwrap_or_else(default_app_data_roots);
+    Ok(remediate_scan_orphaned_leftovers(
+        &apps,
+        &roots,
+        &exclusions,
+    )?)
+}
+
+pub fn inspect_app_footprint_core(
+    state: &AppState,
+    app_id: String,
+    roots_override: Option<Vec<PathBuf>>,
+) -> Result<AppFootprintReport, ApiError> {
+    let trimmed = app_id.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::invalid_input("app_id must not be empty"));
+    }
+    let mut exclusions = {
+        let store = lock_mutex(&state.store, "store")?;
+        store.list_exclusions()?
+    };
+    exclusions.push(state.app_data_dir.clone());
+
+    let apps = state.platform.apps.list_installed_apps()?;
+    let app = apps
+        .into_iter()
+        .find(|item| item.id == trimmed)
+        .ok_or_else(|| KraitError::NotFound(format!("installed app '{trimmed}'")))?;
+
+    let startup_entries = state.platform.startup.list_startup_entries()?;
+    let roots = roots_override.unwrap_or_else(default_app_data_roots);
+    Ok(remediate_inspect_app_footprint(
+        &app,
+        &roots,
+        &startup_entries,
+        &exclusions,
+    )?)
+}
+
+pub fn clean_leftover_items_core(
+    state: &AppState,
+    paths: Vec<PathBuf>,
+    mode: CleanupActionMode,
+) -> Result<CleanupSummary, ApiError> {
+    execute_user_file_cleanup_core(state, paths, mode, "app_leftovers".to_string())
+}
+
+// -----------------------------------------------------------------------------
 // Tauri IPC command wrappers
 // -----------------------------------------------------------------------------
 
@@ -2058,9 +2346,11 @@ pub async fn unfreeze_all_and_quit(
     let shared = Arc::clone(state.inner());
     let unfrozen = run_blocking(move || unfreeze_all_core(&shared, allow_elevation)).await?;
     state.signal_guard_stop();
+    state.signal_privacy_watchers_stop();
     let stop_shared = Arc::clone(state.inner());
     let _ = run_blocking(move || {
         stop_shared.stop_guard();
+        stop_shared.stop_privacy_watchers();
         Ok(())
     })
     .await;
@@ -2075,9 +2365,11 @@ pub async fn force_quit_app(
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), ApiError> {
     state.signal_guard_stop();
+    state.signal_privacy_watchers_stop();
     let stop_shared = Arc::clone(state.inner());
     let _ = run_blocking(move || {
         stop_shared.stop_guard();
+        stop_shared.stop_privacy_watchers();
         Ok(())
     })
     .await;
@@ -2189,4 +2481,85 @@ pub async fn execute_atomic_remediation(
 ) -> Result<AtomicRemediationReport, ApiError> {
     let shared = Arc::clone(state.inner());
     run_blocking(move || execute_atomic_remediation_core(&shared, root_pid, allow_elevation)).await
+}
+
+#[tauri::command]
+pub async fn list_network_connections(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<NetworkConnection>, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || list_network_connections_core(&shared)).await
+}
+
+#[tauri::command]
+pub async fn audit_network_config(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<NetworkAuditFinding>, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || audit_network_config_core(&shared)).await
+}
+
+#[tauri::command]
+pub async fn list_media_usage(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<MediaUsageEntry>, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || list_media_usage_core(&shared)).await
+}
+
+#[tauri::command]
+pub async fn get_privacy_settings(
+    state: State<'_, Arc<AppState>>,
+) -> Result<PrivacySettings, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || get_privacy_settings_core(&shared)).await
+}
+
+#[tauri::command]
+pub async fn save_privacy_settings(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    settings: PrivacySettings,
+) -> Result<PrivacySettings, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || {
+        save_privacy_settings_core(&shared, settings, move |event| {
+            let _ = app.emit(EVENT_PRIVACY_ALERT, event);
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn list_privacy_alerts(
+    state: State<'_, Arc<AppState>>,
+) -> Result<PrivacyAlertsSnapshot, ApiError> {
+    list_privacy_alerts_core(state.inner())
+}
+
+#[tauri::command]
+pub async fn scan_orphaned_leftovers(
+    state: State<'_, Arc<AppState>>,
+) -> Result<LeftoverScanReport, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || scan_orphaned_leftovers_core(&shared, None)).await
+}
+
+#[tauri::command]
+pub async fn inspect_app_footprint(
+    state: State<'_, Arc<AppState>>,
+    app_id: String,
+) -> Result<AppFootprintReport, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || inspect_app_footprint_core(&shared, app_id, None)).await
+}
+
+#[tauri::command]
+pub async fn clean_leftover_items(
+    state: State<'_, Arc<AppState>>,
+    paths: Vec<PathBuf>,
+    mode: CleanupActionMode,
+) -> Result<CleanupSummary, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || clean_leftover_items_core(&shared, paths, mode)).await
 }

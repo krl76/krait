@@ -2,6 +2,7 @@ import {
   Activity,
   ArrowRight,
   Cpu,
+  Globe,
   HardDrive,
   Power,
   RefreshCw,
@@ -26,6 +27,7 @@ import { formatBytes, formatErrorDetail } from "../utils/format";
 interface OverviewPageProps {
   onNavigate: (section: NavSection) => void;
   daemonStatus?: DaemonStatus;
+  privacyAlertCount?: number;
 }
 
 const PROFILE_LABEL_KEY: Record<SmartProfile, string> = {
@@ -50,12 +52,15 @@ function driveNeedsAttention(drive: DriveInfo): boolean {
 export function OverviewPage({
   onNavigate,
   daemonStatus: externalDaemonStatus,
+  privacyAlertCount = 0,
 }: OverviewPageProps) {
   const { t } = useTranslation();
   const [summary, setSummary] = useState<OverviewSummary | null>(null);
   const [localDaemonStatus, setLocalDaemonStatus] =
     useState<DaemonStatus | null>(null);
   const [spikeCount24h, setSpikeCount24h] = useState(0);
+  const [activeMediaCount, setActiveMediaCount] = useState(0);
+  const [networkAuditCount, setNetworkAuditCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -111,6 +116,24 @@ export function OverviewPage({
       .then((report) => {
         if (active) {
           setSpikeCount24h(report.spikes.length);
+        }
+      })
+      .catch(() => {});
+
+    void kraitApi
+      .listMediaUsage?.()
+      .then((entries) => {
+        if (active) {
+          setActiveMediaCount(entries.filter((e) => e.active).length);
+        }
+      })
+      .catch(() => {});
+
+    void kraitApi
+      .auditNetworkConfig?.()
+      .then((findings) => {
+        if (active) {
+          setNetworkAuditCount(findings.length);
         }
       })
       .catch(() => {});
@@ -288,6 +311,13 @@ export function OverviewPage({
             </button>
             <button
               type="button"
+              onClick={() => onNavigate("net_privacy")}
+              className="rounded-md bg-white px-2.5 py-1 text-brand-800 shadow-sm hover:bg-brand-100 dark:bg-slate-800 dark:text-brand-200 dark:hover:bg-slate-700"
+            >
+              {t("nav.net_privacy")}
+            </button>
+            <button
+              type="button"
               onClick={() => onNavigate("storage")}
               className="rounded-md bg-white px-2.5 py-1 text-brand-800 shadow-sm hover:bg-brand-100 dark:bg-slate-800 dark:text-brand-200 dark:hover:bg-slate-700"
             >
@@ -412,6 +442,61 @@ export function OverviewPage({
                   count: String(spikeCount24h),
                 })}
               </span>
+              <span className="inline-flex items-center gap-1 font-medium text-brand-700 transition-transform group-hover:translate-x-0.5 dark:text-brand-300">
+                {t("overview.open_section")}
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </span>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate("net_privacy")}
+            className="group flex flex-col rounded-2xl border border-slate-200 bg-white p-5 text-left shadow-sm transition-colors hover:border-brand-300 hover:bg-brand-50/20 sm:col-span-2 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-brand-700"
+          >
+            <div className="flex w-full items-center justify-between gap-2">
+              <span className="text-sm font-medium text-slate-600 dark:text-slate-300">
+                {t("overview.card_net_privacy")}
+              </span>
+              <Globe
+                className="h-5 w-5 text-brand-600 dark:text-brand-400"
+                aria-hidden="true"
+              />
+            </div>
+            <div className="mt-3 flex flex-wrap items-center gap-2.5">
+              {activeMediaCount === 0 &&
+              networkAuditCount === 0 &&
+              privacyAlertCount === 0 ? (
+                <span className="text-sm font-medium text-slate-700 dark:text-slate-200">
+                  {t("overview.net_privacy_clean")}
+                </span>
+              ) : (
+                <>
+                  {activeMediaCount > 0 ? (
+                    <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+                      {t("overview.net_privacy_media_active", {
+                        count: String(activeMediaCount),
+                      })}
+                    </span>
+                  ) : null}
+                  {networkAuditCount > 0 ? (
+                    <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+                      {t("overview.net_privacy_audit_review", {
+                        count: String(networkAuditCount),
+                      })}
+                    </span>
+                  ) : null}
+                  {privacyAlertCount > 0 ? (
+                    <span className="rounded-full bg-rose-100 px-2.5 py-0.5 text-xs font-medium text-rose-900 dark:bg-rose-950/60 dark:text-rose-200">
+                      {t("overview.net_privacy_alerts", {
+                        count: String(privacyAlertCount),
+                      })}
+                    </span>
+                  ) : null}
+                </>
+              )}
+            </div>
+            <div className="mt-2 flex w-full items-center justify-end text-xs text-slate-500 dark:text-slate-400">
               <span className="inline-flex items-center gap-1 font-medium text-brand-700 transition-transform group-hover:translate-x-0.5 dark:text-brand-300">
                 {t("overview.open_section")}
                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
