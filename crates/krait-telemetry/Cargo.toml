@@ -1,0 +1,11 @@
+[package]
+name = "krait-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Live process telemetry, sustained resource hog detection, and hardware health aggregation for Krait."
+
+[dependencies]
+krait-common = { path = "../krait-common" }
+krait-platform = { path = "../krait-platform" }

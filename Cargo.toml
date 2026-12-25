@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/krait-common", "crates/krait-platform", "crates/krait-remediation"]
+members = ["crates/krait-common", "crates/krait-platform", "crates/krait-telemetry", "crates/krait-remediation"]
 exclude = ["app/src-tauri"]
 
 [workspace.package]
