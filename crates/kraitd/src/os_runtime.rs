@@ -15,6 +15,10 @@ static SIGNAL_RECEIVED: AtomicBool = AtomicBool::new(false);
 pub struct ShutdownSignalGuard {
     watcher_stop: Arc<AtomicBool>,
     watcher: Option<JoinHandle<()>>,
+    #[cfg(unix)]
+    old_sigint: libc::sigaction,
+    #[cfg(unix)]
+    old_sigterm: libc::sigaction,
 }
 
 impl ShutdownSignalGuard {
@@ -26,11 +30,14 @@ impl ShutdownSignalGuard {
     /// Returns an I/O error if registering the OS signal handler or spawning the watcher fails.
     pub fn install(shutdown: Arc<AtomicBool>) -> std::io::Result<Self> {
         SIGNAL_RECEIVED.store(false, Ordering::SeqCst);
+        #[cfg(unix)]
+        let (old_sigint, old_sigterm) = install_os_signal_handler()?;
+        #[cfg(windows)]
         install_os_signal_handler()?;
 
         let watcher_stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&watcher_stop);
-        let watcher = thread::Builder::new()
+        let watcher = match thread::Builder::new()
             .name("kraitd-signal-bridge".to_string())
             .spawn(move || {
                 while !stop_clone.load(Ordering::Acquire) {
@@ -40,11 +47,24 @@ impl ShutdownSignalGuard {
                     }
                     thread::sleep(Duration::from_millis(50));
                 }
-            })?;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                #[cfg(unix)]
+                uninstall_os_signal_handler(&old_sigint, &old_sigterm);
+                #[cfg(windows)]
+                uninstall_os_signal_handler();
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             watcher_stop,
             watcher: Some(watcher),
+            #[cfg(unix)]
+            old_sigint,
+            #[cfg(unix)]
+            old_sigterm,
         })
     }
 }
@@ -55,6 +75,9 @@ impl Drop for ShutdownSignalGuard {
         if let Some(handle) = self.watcher.take() {
             let _ = handle.join();
         }
+        #[cfg(unix)]
+        uninstall_os_signal_handler(&self.old_sigint, &self.old_sigterm);
+        #[cfg(windows)]
         uninstall_os_signal_handler();
     }
 }
@@ -66,30 +89,55 @@ extern "C" fn unix_signal_handler(_sig: libc::c_int) {
 }
 
 #[cfg(unix)]
-fn install_os_signal_handler() -> std::io::Result<()> {
-    for sig in [libc::SIGINT, libc::SIGTERM] {
-        let mut action: libc::sigaction = unsafe {
-            // SAFETY: Zero-initializing a POD C `sigaction` struct before setting fields is valid.
-            std::mem::zeroed()
-        };
-        action.sa_sigaction = unix_signal_handler as *const () as usize;
-        action.sa_flags = 0;
-        // SAFETY: `action.sa_mask` is a valid initialized `sigset_t` field inside `action`.
-        let empty_rc = unsafe { libc::sigemptyset(&mut action.sa_mask) };
-        if empty_rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `sig` is `SIGINT` or `SIGTERM` and `action` contains an async-signal-safe handler.
-        let rc = unsafe { libc::sigaction(sig, &action, std::ptr::null_mut()) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+fn install_os_signal_handler() -> std::io::Result<(libc::sigaction, libc::sigaction)> {
+    let mut action: libc::sigaction = unsafe {
+        // SAFETY: Zero-initializing a POD C `sigaction` struct before setting fields is valid.
+        std::mem::zeroed()
+    };
+    action.sa_sigaction = unix_signal_handler as *const () as usize;
+    action.sa_flags = 0;
+    // SAFETY: `action.sa_mask` is a valid initialized `sigset_t` field inside `action`.
+    let empty_rc = unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    if empty_rc != 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    Ok(())
+
+    let mut old_sigint: libc::sigaction = unsafe {
+        // SAFETY: Zero-initializing a POD C `sigaction` struct before passing as out-param.
+        std::mem::zeroed()
+    };
+    // SAFETY: `SIGINT` is a valid signal, `action` contains an async-signal-safe handler, and
+    // `old_sigint` is a valid writable `libc::sigaction`.
+    let rc_int = unsafe { libc::sigaction(libc::SIGINT, &action, &mut old_sigint) };
+    if rc_int != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut old_sigterm: libc::sigaction = unsafe {
+        // SAFETY: Zero-initializing a POD C `sigaction` struct before passing as out-param.
+        std::mem::zeroed()
+    };
+    // SAFETY: `SIGTERM` is a valid signal, `action` contains an async-signal-safe handler, and
+    // `old_sigterm` is a valid writable `libc::sigaction`.
+    let rc_term = unsafe { libc::sigaction(libc::SIGTERM, &action, &mut old_sigterm) };
+    if rc_term != 0 {
+        let err = std::io::Error::last_os_error();
+        // Roll back `SIGINT` so a partial failure does not leave a stray handler installed.
+        // SAFETY: `old_sigint` was populated by the preceding `libc::sigaction(SIGINT, ...)` call.
+        let _ = unsafe { libc::sigaction(libc::SIGINT, &old_sigint, std::ptr::null_mut()) };
+        return Err(err);
+    }
+
+    Ok((old_sigint, old_sigterm))
 }
 
 #[cfg(unix)]
-fn uninstall_os_signal_handler() {}
+fn uninstall_os_signal_handler(old_sigint: &libc::sigaction, old_sigterm: &libc::sigaction) {
+    // SAFETY: `old_sigint` was captured by `libc::sigaction` during install.
+    let _ = unsafe { libc::sigaction(libc::SIGINT, old_sigint, std::ptr::null_mut()) };
+    // SAFETY: `old_sigterm` was captured by `libc::sigaction` during install.
+    let _ = unsafe { libc::sigaction(libc::SIGTERM, old_sigterm, std::ptr::null_mut()) };
+}
 
 #[cfg(windows)]
 mod win_console {

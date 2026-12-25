@@ -2177,3 +2177,76 @@ Listed by owning process:
     assert_eq!(entries[2].app_name, "FaceTime");
     assert!(entries[2].active);
 }
+
+#[test]
+fn test_parse_macos_pmset_camera_preview_with_playback_still_detects_camera() {
+    use krait_common::privacy::MediaDeviceKind;
+    use krait_platform::parsers::parse_macos_pmset_media_assertions;
+
+    let sample = "\
+2026-12-26 00:10:00 +0000
+Listed by owning process:
+   pid 450(OBS): [0x0000001000018010] 00:01:00 PreventUserIdleDisplaySleep named: \"camera preview and playback\"
+   pid 185(coreaudiod): [0x0000001000018011] 00:02:00 PreventUserIdleSystemSleep named: \"com.apple.audio.AppleHDAEngineOutput AudioInput mixed\"
+   pid 512(Spotify): [0x0000001000018012] 00:03:00 NoDisplaySleepAssertion named: \"Audio playback microphone test\"
+";
+    let entries = parse_macos_pmset_media_assertions(sample);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].device, MediaDeviceKind::Camera);
+    assert_eq!(entries[0].pid, Some(450));
+    assert_eq!(entries[0].app_name, "OBS");
+}
+
+#[test]
+fn test_parse_and_remove_hosts_tampering_handles_utf8_bom() {
+    // Case 1: Hijacked entry on BOM-prefixed line 1 is detected and removed cleanly.
+    let bom_first_line = "\u{feff}0.0.0.0 virustotal.com\n127.0.0.1 localhost\n";
+    let findings = parse_hosts_tampering(bom_first_line);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].target, "0.0.0.0 virustotal.com");
+    assert!(!findings[0].technical_detail.starts_with('\u{feff}'));
+
+    let (cleaned, removed) = remove_hosts_hijack_line(bom_first_line, "0.0.0.0 virustotal.com");
+    assert!(removed);
+    assert_eq!(cleaned, "127.0.0.1 localhost\n");
+
+    // Case 2: BOM on untouched line 1 is preserved when removing a later hijacked line.
+    let bom_untouched_header =
+        "\u{feff}# Windows hosts\r\n127.0.0.1 localhost\r\n0.0.0.0 update.microsoft.com\r\n";
+    let findings2 = parse_hosts_tampering(bom_untouched_header);
+    assert_eq!(findings2.len(), 1);
+    assert_eq!(findings2[0].target, "0.0.0.0 update.microsoft.com");
+
+    let (cleaned2, removed2) =
+        remove_hosts_hijack_line(bom_untouched_header, "0.0.0.0 update.microsoft.com");
+    assert!(removed2);
+    assert_eq!(
+        cleaned2,
+        "\u{feff}# Windows hosts\r\n127.0.0.1 localhost\r\n"
+    );
+
+    // Case 3: Co-located localhost + hijack on BOM-prefixed line 1 preserves localhost and BOM.
+    let bom_colocated = "\u{feff}127.0.0.1 localhost virustotal.com # note\n";
+    let findings3 = parse_hosts_tampering(bom_colocated);
+    assert_eq!(findings3.len(), 1);
+    let (cleaned3, removed3) = remove_hosts_hijack_line(bom_colocated, "127.0.0.1 virustotal.com");
+    assert!(removed3);
+    assert_eq!(cleaned3, "\u{feff}127.0.0.1 localhost # note\n");
+}
+
+#[test]
+fn test_privacy_clipboard_sequence_number_default_and_native() {
+    let mock = MockPlatform::new().into_bundle();
+    assert_eq!(mock.privacy.clipboard_sequence_number(), None);
+
+    let native = native_platform();
+    let seq = native.privacy.clipboard_sequence_number();
+    #[cfg(not(target_os = "windows"))]
+    assert_eq!(seq, None);
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(val) = seq {
+            assert!(val > 0);
+        }
+    }
+}

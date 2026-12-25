@@ -1836,9 +1836,11 @@ pub fn defender_ps_param_for_category(category: &str) -> Option<&'static str> {
 
 /// Parses an OS `hosts` file and flags redirects of security, antivirus, or OS-update domains.
 ///
-/// Comments, blank lines, and standard `localhost` mappings are ignored.
+/// Comments, blank lines, optional leading UTF-8 BOM, and standard `localhost` mappings are
+/// handled cleanly.
 #[must_use]
 pub fn parse_hosts_tampering(contents: &str) -> Vec<TamperFinding> {
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
     let mut findings = Vec::new();
     for raw_line in contents.lines() {
         let code_part = raw_line
@@ -1907,10 +1909,18 @@ pub fn remove_hosts_hijack_line(contents: &str, target_entry: &str) -> (String, 
     let mut out_lines: Vec<String> = Vec::new();
     let mut removed = false;
 
-    for raw_line in contents.lines() {
-        let (code_raw, comment_part) = match raw_line.split_once('#') {
+    for (line_idx, raw_line) in contents.lines().enumerate() {
+        let (line_bom, effective_line) = if line_idx == 0 {
+            match raw_line.strip_prefix('\u{feff}') {
+                Some(rest) => ("\u{feff}", rest),
+                None => ("", raw_line),
+            }
+        } else {
+            ("", raw_line)
+        };
+        let (code_raw, comment_part) = match effective_line.split_once('#') {
             Some((before, after)) => (before, Some(after)),
-            None => (raw_line, None),
+            None => (effective_line, None),
         };
         let code_trimmed = code_raw.trim();
         if code_trimmed.is_empty() {
@@ -1948,8 +1958,9 @@ pub fn remove_hosts_hijack_line(contents: &str, target_entry: &str) -> (String, 
         removed = true;
 
         if !remaining_hosts.is_empty() {
-            // Preserve legitimate co-located hosts (such as `localhost`) on the same line.
-            let mut rebuilt = format!("{ip_str} {}", remaining_hosts.join(" "));
+            // Preserve legitimate co-located hosts (such as `localhost`) on the same line,
+            // along with any leading UTF-8 BOM on line 1.
+            let mut rebuilt = format!("{line_bom}{ip_str} {}", remaining_hosts.join(" "));
             if let Some(comment) = comment_part {
                 rebuilt.push_str(" #");
                 rebuilt.push_str(comment);
@@ -3569,18 +3580,16 @@ pub fn parse_macos_pmset_media_assertions(output: &str) -> Vec<MediaUsageEntry> 
         )
         .to_ascii_lowercase();
 
-        if MACOS_OUTPUT_ONLY_ASSERTION_MARKERS
-            .iter()
-            .any(|marker| combined.contains(marker))
-        {
-            continue;
-        }
-
         let device = if MACOS_CAMERA_ASSERTION_MARKERS
             .iter()
             .any(|marker| combined.contains(marker))
         {
             Some(MediaDeviceKind::Camera)
+        } else if MACOS_OUTPUT_ONLY_ASSERTION_MARKERS
+            .iter()
+            .any(|marker| combined.contains(marker))
+        {
+            None
         } else if MACOS_MIC_ASSERTION_MARKERS
             .iter()
             .any(|marker| combined.contains(marker))

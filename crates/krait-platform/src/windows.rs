@@ -84,7 +84,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::Storage::IscsiDisc::ATA_PASS_THROUGH_EX;
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    OpenClipboard,
 };
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::IO::DeviceIoControl;
@@ -121,6 +122,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINF
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{GUID, PCWSTR, PWSTR, s, w};
+use zeroize::Zeroizing;
 
 use crate::PlatformBundle;
 use crate::parsers::{
@@ -2452,12 +2454,15 @@ impl IdleBackend for WindowsIdleBackend {
 }
 
 fn windows_system32_dir() -> PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .unwrap_or_else(|| OsString::from(r"C:\Windows"));
     PathBuf::from(root).join("System32")
 }
 
 fn windows_program_files_dir() -> PathBuf {
     std::env::var_os("ProgramFiles")
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
 }
@@ -3738,6 +3743,13 @@ impl PrivacyBackend for WindowsPrivacyBackend {
         Ok(parse_windows_capability_media_entries(&raw_entries))
     }
 
+    fn clipboard_sequence_number(&self) -> Option<u64> {
+        // SAFETY: `GetClipboardSequenceNumber` takes no parameters, requires no clipboard lock,
+        // and returns `0` when the window station has no clipboard or access is denied.
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        (seq != 0).then_some(u64::from(seq))
+    }
+
     fn read_clipboard_text_transient(&self) -> KraitResult<Option<String>> {
         // SAFETY: `IsClipboardFormatAvailable` has no preconditions and checks format availability
         // without opening or locking the clipboard.
@@ -3774,7 +3786,7 @@ impl PrivacyBackend for WindowsPrivacyBackend {
         let _lock_guard = GlobalLockGuard(hglobal);
 
         let max_units = (byte_size / 2).min(MAX_CLIPBOARD_TRANSIENT_BYTES);
-        let mut units = Vec::with_capacity(max_units.min(1024));
+        let mut units = Zeroizing::new(Vec::with_capacity(max_units.min(1024)));
         let base = locked_ptr.cast::<u16>();
         for idx in 0..max_units {
             // SAFETY: `idx < byte_size / 2`, so `base.add(idx)` lies within the locked allocation.
@@ -3785,7 +3797,7 @@ impl PrivacyBackend for WindowsPrivacyBackend {
             units.push(unit);
         }
 
-        let decoded = String::from_utf16_lossy(&units);
+        let decoded = Zeroizing::new(String::from_utf16_lossy(&units));
         Ok(truncate_clipboard_transient(&decoded))
     }
 }

@@ -944,8 +944,14 @@ impl PrivacyBackend for MacosPrivacyBackend {
         else {
             return Ok(None);
         };
-        let raw = String::from_utf8_lossy(&bytes);
-        Ok(truncate_clipboard_transient(&raw))
+        match std::str::from_utf8(bytes.as_slice()) {
+            Ok(raw) => Ok(truncate_clipboard_transient(raw)),
+            Err(_) => {
+                let lossy =
+                    zeroize::Zeroizing::new(String::from_utf8_lossy(bytes.as_slice()).into_owned());
+                Ok(truncate_clipboard_transient(&lossy))
+            }
+        }
     }
 }
 

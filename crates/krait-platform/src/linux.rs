@@ -1196,8 +1196,14 @@ struct LinuxPrivacyBackend;
 impl LinuxPrivacyBackend {
     fn run_clip_cmd(program: &str, args: &[&str]) -> Option<String> {
         let bytes = read_command_stdout_bounded(program, args, MAX_CLIPBOARD_TRANSIENT_BYTES + 4)?;
-        let raw = String::from_utf8_lossy(&bytes);
-        truncate_clipboard_transient(&raw)
+        match std::str::from_utf8(bytes.as_slice()) {
+            Ok(raw) => truncate_clipboard_transient(raw),
+            Err(_) => {
+                let lossy =
+                    zeroize::Zeroizing::new(String::from_utf8_lossy(bytes.as_slice()).into_owned());
+                truncate_clipboard_transient(&lossy)
+            }
+        }
     }
 }
 

@@ -16,7 +16,7 @@ const WINDOWS_LOCAL_PIPE_PREFIX: &str = r"\\.\pipe\";
 /// Maximum character length permitted for a Windows Named Pipe name after `\\.\pipe\`.
 const MAX_WINDOWS_PIPE_SUFFIX_LEN: usize = 200;
 
-/// Maximum permitted length for a Windows SID string (`S-1-5-...`).
+/// Maximum permitted length for a Windows SID string (`S-1-5-...` or Entra ID `S-1-12-1-...`).
 const MAX_WINDOWS_SID_LEN: usize = 128;
 
 /// File inside `data_dir` recording the single authorized installing user for `SystemService` IPC.
@@ -34,7 +34,7 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// in addition to the daemon's own user (`SYSTEM`/`root`) and local administrators.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AllowedPeer {
-    /// Validated Windows user SID (`S-1-5-...`).
+    /// Validated Windows NT (`S-1-5-...`) or Entra ID / Azure AD (`S-1-12-1-...`) user SID.
     WindowsSid(String),
     /// Unix numeric user ID (`uid_t`).
     UnixUid(u32),
@@ -95,21 +95,30 @@ pub fn candidate_ipc_endpoints(user_data_dir: &Path) -> Vec<String> {
     }
 }
 
-/// Strictly validates a Windows NT authority SID (`^S-1-5-[0-9-]+$`, `<= 128` chars, no empty
-/// sub-authority segments) before embedding it in a Named Pipe SDDL string.
+/// Strictly validates a Windows NT authority (`^S-1-5-[0-9-]+$`) or Microsoft Entra ID / Azure AD
+/// (`^S-1-12-1-[0-9]+(-[0-9]+){3,}$`) user SID (`<= 128` chars, no empty sub-authority segments)
+/// before embedding it in a Named Pipe SDDL string.
 #[must_use]
 pub fn validate_windows_sid(sid: &str) -> bool {
     if sid.len() > MAX_WINDOWS_SID_LEN {
         return false;
     }
-    let Some(rest) = sid.strip_prefix("S-1-5-") else {
+    let (rest, min_segments) = if let Some(rest) = sid.strip_prefix("S-1-5-") {
+        (rest, 1usize)
+    } else if let Some(rest) = sid.strip_prefix("S-1-12-1-") {
+        (rest, 4usize)
+    } else {
         return false;
     };
-    !rest.is_empty()
-        && !rest.starts_with('-')
-        && !rest.ends_with('-')
-        && !rest.contains("--")
-        && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    if rest.is_empty()
+        || rest.starts_with('-')
+        || rest.ends_with('-')
+        || rest.contains("--")
+        || !rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    {
+        return false;
+    }
+    rest.split('-').count() >= min_segments
 }
 
 /// Builds the protected Windows Named Pipe SDDL string granting access strictly to
@@ -1301,7 +1310,11 @@ mod windows_impl {
                         ))));
                     };
                     // SAFETY: `wide_name` is a NUL-terminated UTF-16 string.
-                    let _ = unsafe { WaitNamedPipeW(PCWSTR(wide_name.as_ptr()), rem_ms.min(200)) };
+                    let waited =
+                        unsafe { WaitNamedPipeW(PCWSTR(wide_name.as_ptr()), rem_ms.min(200)) };
+                    if !waited.as_bool() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                 }
                 Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => {
                     return Err(ConnectError::Other(KraitError::PermissionDenied {
@@ -1465,9 +1478,13 @@ mod windows_impl {
 
             // Wait briefly for the client to finish draining the response and close its pipe handle
             // (bounded by `CLIENT_DRAIN_GRACE` so a stalled client can never hang the daemon).
-            let mut drain_buf = [0u8; 1];
-            let drain_deadline = Instant::now() + CLIENT_DRAIN_GRACE;
-            let _ = read_overlapped(self.pipe.0, &mut drain_buf, drain_deadline);
+            // Skip drain grace entirely when the client I/O deadline has already expired.
+            let now = Instant::now();
+            if now < stream.deadline {
+                let mut drain_buf = [0u8; 1];
+                let drain_deadline = now + CLIENT_DRAIN_GRACE;
+                let _ = read_overlapped(self.pipe.0, &mut drain_buf, drain_deadline);
+            }
 
             // SAFETY: `self.pipe.0` is a live server named pipe handle whose connection is finished.
             let _ = unsafe { DisconnectNamedPipe(self.pipe.0) };

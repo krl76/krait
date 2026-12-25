@@ -2785,6 +2785,7 @@ dependencies = [
  "tempfile",
  "trash",
  "windows",
+ "zeroize",
 ]
 
 [[package]]

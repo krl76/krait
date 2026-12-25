@@ -157,6 +157,13 @@ pub trait PrivacyBackend: Send + Sync {
     /// Lists applications currently or recently accessing camera or microphone hardware.
     fn list_media_usage(&self) -> KraitResult<Vec<MediaUsageEntry>>;
 
+    /// Returns an OS clipboard sequence counter without opening or locking the clipboard
+    /// when supported by the platform (e.g. Win32 `GetClipboardSequenceNumber()`).
+    /// Returns `None` when unsupported or unavailable.
+    fn clipboard_sequence_number(&self) -> Option<u64> {
+        None
+    }
+
     /// Performs a transient, in-memory-only read of UTF-8 text currently in the OS clipboard,
     /// hard-capped at [`crate::parsers::MAX_CLIPBOARD_TRANSIENT_BYTES`] (4096 bytes).
     /// Returns `Ok(None)` when the clipboard is empty, non-text, or unavailable.

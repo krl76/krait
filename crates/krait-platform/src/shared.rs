@@ -1,7 +1,7 @@
 //! Internal helpers shared across Windows, macOS, and Linux backends.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -13,6 +13,8 @@ use krait_common::safety::{validate_cleanable_path, validate_controllable_proces
 use sysinfo::{
     Disks, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind,
 };
+#[cfg(unix)]
+use zeroize::Zeroizing;
 
 use crate::traits::{SecretProtectionBackend, TrashBackend};
 
@@ -349,7 +351,14 @@ pub fn read_bounded_file_with_limit(path: &Path, max_bytes: u64) -> KraitResult<
         ));
     }
 
-    let file = File::open(path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(KraitError::InvalidInput(format!(
@@ -379,12 +388,7 @@ pub fn read_bounded_file_with_limit(path: &Path, max_bytes: u64) -> KraitResult<
     allow(dead_code)
 )]
 pub fn read_bounded_file(path: &Path) -> KraitResult<Vec<u8>> {
-    read_bounded_file_with_limit(path, MAX_ELEVATE_RESPONSE_BYTES).map_err(|err| match err {
-        KraitError::InvalidInput(_) => {
-            KraitError::InvalidInput("elevated response exceeds maximum allowed size".into())
-        }
-        other => other,
-    })
+    read_bounded_file_with_limit(path, MAX_ELEVATE_RESPONSE_BYTES)
 }
 
 /// Maximum total wall-clock wait for transient Unix helper commands (such as clipboard readers).
@@ -394,13 +398,14 @@ const COMMAND_STDOUT_TIMEOUT_MS: u64 = 1_500;
 /// Spawns a Unix helper command with piped stdout and reads at most `max_bytes` bytes
 /// within a bounded timeout (`1_500 ms` total), killing and reaping the child immediately
 /// on timeout or cap overflow so unresponsive clipboard owners can never hang callers or leave
-/// zombie processes.
+/// zombie processes. Intermediate stdout bytes are wrapped in [`Zeroizing`] so transient
+/// clipboard payloads are wiped on drop.
 #[cfg(unix)]
 pub fn read_command_stdout_bounded(
     program: &str,
     args: &[&str],
     max_bytes: usize,
-) -> Option<Vec<u8>> {
+) -> Option<Zeroizing<Vec<u8>>> {
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::thread;
@@ -423,11 +428,11 @@ pub fn read_command_stdout_bounded(
         return None;
     };
 
-    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    let (tx, rx) = mpsc::sync_channel::<Zeroizing<Vec<u8>>>(1);
     let Ok(reader) = thread::Builder::new()
         .name("krait-cmd-stdout".to_string())
         .spawn(move || {
-            let mut buf = Vec::with_capacity(max_bytes.min(4096));
+            let mut buf = Zeroizing::new(Vec::with_capacity(max_bytes.min(4096)));
             let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
             let _ = tx.send(buf);
         })
@@ -437,7 +442,8 @@ pub fn read_command_stdout_bounded(
         return None;
     };
 
-    let buf = match rx.recv_timeout(timeout) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let buf = match rx.recv_timeout(remaining) {
         Ok(bytes) => {
             let _ = reader.join();
             bytes
@@ -564,12 +570,21 @@ mod tests {
             .expect_err("oversized file must be rejected");
         assert!(matches!(err, KraitError::InvalidInput(_)));
 
-        // Directory rejected as non-regular.
+        // Directory rejected as non-regular, and `read_bounded_file` preserves the specific message.
         let sub_dir = dir.path().join("subdir");
         fs::create_dir(&sub_dir).unwrap_or_else(|e| panic!("mkdir failed: {e}"));
         let dir_err =
             read_bounded_file_with_limit(&sub_dir, 64).expect_err("directory must be rejected");
         assert!(matches!(dir_err, KraitError::InvalidInput(_)));
+        let bounded_dir_err = read_bounded_file(&sub_dir)
+            .expect_err("read_bounded_file must reject directories with specific reason");
+        match bounded_dir_err {
+            KraitError::InvalidInput(msg) => assert!(
+                msg.contains("expected regular file"),
+                "expected specific regular-file message, got: {msg}"
+            ),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
 
         #[cfg(unix)]
         {

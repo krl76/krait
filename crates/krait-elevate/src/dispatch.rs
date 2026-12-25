@@ -463,8 +463,8 @@ pub fn extract_request_owner_peer(request_path: &Path, req_file: &File) -> Optio
     }
     #[cfg(windows)]
     {
-        let _ = req_file;
-        windows_file_owner_sid(request_path).map(AllowedPeer::WindowsSid)
+        let _ = request_path;
+        windows_file_owner_sid(req_file).map(AllowedPeer::WindowsSid)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -474,49 +474,46 @@ pub fn extract_request_owner_peer(request_path: &Path, req_file: &File) -> Optio
 }
 
 #[cfg(windows)]
-fn windows_file_owner_sid(path: &Path) -> Option<String> {
+fn windows_file_owner_sid(file: &File) -> Option<String> {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
 
     use krait_ipc::transport::validate_windows_sid;
-    use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+        ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::PWSTR;
 
     struct OwnedLocalMem(*mut c_void);
     impl Drop for OwnedLocalMem {
         fn drop(&mut self) {
             if !self.0.is_null() {
-                // SAFETY: `self.0` was allocated by `GetNamedSecurityInfoW` or
+                // SAFETY: `self.0` was allocated by `GetSecurityInfo` or
                 // `ConvertSidToStringSidW` and must be released with `LocalFree`.
                 let _ = unsafe { LocalFree(Some(HLOCAL(self.0))) };
             }
         }
     }
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let handle = HANDLE(file.as_raw_handle());
     let mut owner_sid = PSID::default();
     let mut sd = PSECURITY_DESCRIPTOR::default();
 
-    // SAFETY: `wide` is NUL-terminated UTF-16; `owner_sid` points inside `sd`, and `sd` is
+    // SAFETY: `handle` is borrowed from the already-opened `file` (alive for this entire call),
+    // eliminating any path-to-handle TOCTOU window; `owner_sid` points inside `sd`, and `sd` is
     // freed by `_sd_guard` via `LocalFree` when this function returns.
     let status = unsafe {
-        GetNamedSecurityInfoW(
-            PCWSTR(wide.as_ptr()),
+        GetSecurityInfo(
+            handle,
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION,
             Some(&mut owner_sid),
             None,
             None,
             None,
-            &mut sd,
+            Some(&mut sd),
         )
     };
     if status != ERROR_SUCCESS || sd.0.is_null() || owner_sid.is_invalid() {

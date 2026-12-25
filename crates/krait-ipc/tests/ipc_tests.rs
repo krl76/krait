@@ -807,3 +807,42 @@ fn test_authorized_peer_nested_daemon_dir_preserves_traversable_ancestor() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_validate_windows_sid_accepts_entra_id_and_rejects_malformed() {
+    use krait_ipc::transport::{
+        AllowedPeer, build_pipe_sddl, read_authorized_peer_file, validate_windows_sid,
+        write_authorized_peer_file,
+    };
+
+    let entra_sid = "S-1-12-1-2716254107-1123456789-3214567890-987654321";
+    assert!(validate_windows_sid(entra_sid));
+    assert!(validate_windows_sid(
+        "S-1-12-1-2716254107-1123456789-3214567890-987654321-1001"
+    ));
+    assert!(validate_windows_sid(
+        "S-1-5-21-3623811015-3361044348-30300820-1001"
+    ));
+
+    // Entra ID SIDs with fewer than 4 sub-authorities or malformed syntax must be rejected.
+    assert!(!validate_windows_sid("S-1-12-1-"));
+    assert!(!validate_windows_sid("S-1-12-1-12345-67890-11111"));
+    assert!(!validate_windows_sid("S-1-12-0-1-2-3-4"));
+    assert!(!validate_windows_sid("S-1-12-1-1--2-3-4"));
+    assert!(!validate_windows_sid("S-1-12-1-1-2-3-4-"));
+    assert!(!validate_windows_sid("S-1-12-1-1-2-3-4)(A;;GA;;;WD)"));
+    assert!(!validate_windows_sid("S-1-1-0"));
+
+    assert_eq!(
+        build_pipe_sddl(Some(entra_sid)).expect("Entra SID SDDL"),
+        format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;OW)(A;;GRGW;;;{entra_sid})")
+    );
+    assert!(build_pipe_sddl(Some("S-1-12-1-1-2-3")).is_err());
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(unique_test_id("entra-sid-peer"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let peer = AllowedPeer::WindowsSid(entra_sid.to_string());
+    write_authorized_peer_file(&dir, &peer).expect("write Entra SID peer");
+    assert_eq!(read_authorized_peer_file(&dir), Some(peer));
+    let _ = std::fs::remove_dir_all(&dir);
+}
