@@ -56,7 +56,7 @@ rule Krait_Script_Hidden_Encoded_PS
 rule Krait_Script_Curl_Pipe_Shell
 {
     meta:
-        description = "Detects obfuscated remote dropper patterns piping curl or wget downloads into a shell interpreter"
+        description = "Detects high-signal obfuscated remote dropper pipelines piping curl or wget downloads through base64 decoding, raw IPs, or dropper indicators into a shell"
         severity = 70
         critical = false
         author = "Krait"
@@ -64,17 +64,21 @@ rule Krait_Script_Curl_Pipe_Shell
         reference = "https://github.com/krl76/krait"
         date = "2026-12-25"
     strings:
-        $drop_curl = /curl\s+[^\n]{0,80}https?:\/\/[^\s|;]{4,160}\s{0,4}\|\s{0,4}(base64\s+(--decode|-d)\s{0,4}\|\s{0,4})?(ba|z|da)?sh\b/ ascii
-        $drop_wget = /wget\s+[^\n]{0,80}https?:\/\/[^\s|;]{4,160}\s{0,4}\|\s{0,4}(base64\s+(--decode|-d)\s{0,4}\|\s{0,4})?(ba|z|da)?sh\b/ ascii
-        $obf1 = "base64 -d" ascii
-        $obf2 = "base64 --decode" ascii
-        $obf3 = "--insecure" ascii
-        $obf4 = "nohup " ascii
-        $obf5 = "/dev/tcp/" ascii
-        $obf6 = ">/dev/null 2>&1" ascii
-        $obf7 = "chmod +x /tmp/" ascii
+        $b64_curl = /curl\s{1,4}[^\n|]{0,80}https?:\/\/[^\s|;]{4,160}\s{0,4}\|\s{0,4}base64\s{1,4}(-d|--decode)\s{0,4}\|\s{0,4}(ba|z|da)?sh\b/ ascii
+        $b64_wget = /wget\s{1,4}[^\n|]{0,80}https?:\/\/[^\s|;]{4,160}\s{0,4}\|\s{0,4}base64\s{1,4}(-d|--decode)\s{0,4}\|\s{0,4}(ba|z|da)?sh\b/ ascii
+        $rawip_curl = /curl\s{1,4}[^\n|]{0,80}https?:\/\/(\d{1,3}\.){3}\d{1,3}(:\d{1,5})?\/[^\s|;]{1,160}\s{0,4}\|\s{0,4}(ba|z|da)?sh\b/ ascii
+        $rawip_wget = /wget\s{1,4}[^\n|]{0,80}https?:\/\/(\d{1,3}\.){3}\d{1,3}(:\d{1,5})?\/[^\s|;]{1,160}\s{0,4}\|\s{0,4}(ba|z|da)?sh\b/ ascii
+        $drop_curl = /curl\s{1,4}[^\n|]{0,80}https?:\/\/[^\s|;]{4,160}\s{0,4}\|\s{0,4}(ba|z|da)?sh\b/ ascii
+        $drop_wget = /wget\s{1,4}[^\n|]{0,80}https?:\/\/[^\s|;]{4,160}\s{0,4}\|\s{0,4}(ba|z|da)?sh\b/ ascii
+        $high1 = "/dev/tcp/" ascii
+        $high2 = "chmod +x /tmp/" ascii
+        $high3 = "--insecure" ascii
     condition:
         filesize < 5MB and
-        any of ($drop*) and
-        any of ($obf*)
+        (
+            any of ($b64_*) or
+            any of ($rawip_*) or
+            (any of ($drop_*) and $high1) or
+            (any of ($drop_*) and $high2 and $high3)
+        )
 }
