@@ -424,20 +424,31 @@ mod unix_impl {
                 match self.listener.accept() {
                     Ok((stream, _addr)) => {
                         // Ensure blocking mode with bounded read/write timeouts (macOS can inherit nonblocking).
-                        stream.set_nonblocking(false)?;
-                        if verify_peer_authorized(&stream, &self.socket_path).is_err() {
-                            // Unauthorized peer UID: drop immediately without exchanging any frames.
+                        // Treat per-connection setup failures (e.g. peer closed immediately -> EINVAL/ECONNRESET)
+                        // as transient so a single abrupt client never terminates `serve_until_shutdown`.
+                        if stream.set_nonblocking(false).is_err()
+                            || verify_peer_authorized(&stream, &self.socket_path).is_err()
+                            || stream.set_read_timeout(Some(io_timeout)).is_err()
+                            || stream.set_write_timeout(Some(io_timeout)).is_err()
+                        {
                             drop(stream);
                             return Ok(());
                         }
-                        stream.set_read_timeout(Some(io_timeout))?;
-                        stream.set_write_timeout(Some(io_timeout))?;
                         let mut local = LocalStream { stream };
                         handler(&mut local);
                         return Ok(());
                     }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => continue,
-                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            ErrorKind::WouldBlock
+                                | ErrorKind::Interrupted
+                                | ErrorKind::ConnectionAborted
+                                | ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        continue;
+                    }
                     Err(err) => return Err(KraitError::Io(err)),
                 }
             }
@@ -470,9 +481,9 @@ mod windows_impl {
     use krait_common::error::{KraitError, KraitResult};
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
-        ERROR_IO_PENDING, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-        ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
-        WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY,
+        ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        HLOCAL, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -685,6 +696,10 @@ mod windows_impl {
         }
     }
 
+    fn is_transient_pipe_connect_error(err: &windows::core::Error) -> bool {
+        err.code() == ERROR_NO_DATA.to_hresult() || err.code() == ERROR_BROKEN_PIPE.to_hresult()
+    }
+
     fn map_pipe_read_error(err: &windows::core::Error) -> io::Error {
         if err.code() == ERROR_BROKEN_PIPE.to_hresult()
             || err.code() == ERROR_PIPE_NOT_CONNECTED.to_hresult()
@@ -894,6 +909,12 @@ mod windows_impl {
             let connected = match unsafe { ConnectNamedPipe(self.pipe.0, Some(&mut overlapped)) } {
                 Ok(()) => true,
                 Err(err) if err.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
+                Err(err) if is_transient_pipe_connect_error(&err) => {
+                    // Client disconnected mid-handshake: reset pipe instance and keep serving.
+                    // SAFETY: `self.pipe.0` is a live server named pipe handle.
+                    let _ = unsafe { DisconnectNamedPipe(self.pipe.0) };
+                    return Ok(());
+                }
                 Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => loop {
                     // SAFETY: `event.0` is a live Win32 manual-reset event handle.
                     let wait = unsafe { WaitForSingleObject(event.0, ACCEPT_POLL_MS) };
@@ -904,6 +925,12 @@ mod windows_impl {
                             GetOverlappedResult(self.pipe.0, &overlapped, &mut transferred, false)
                         } {
                             Ok(()) => break true,
+                            Err(e) if is_transient_pipe_connect_error(&e) => {
+                                // Client disconnected mid-handshake: reset pipe instance and keep serving.
+                                // SAFETY: `self.pipe.0` is a live server named pipe handle.
+                                let _ = unsafe { DisconnectNamedPipe(self.pipe.0) };
+                                return Ok(());
+                            }
                             Err(e) => return Err(KraitError::Io(io::Error::other(e.to_string()))),
                         }
                     } else if wait == WAIT_TIMEOUT {

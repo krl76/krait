@@ -510,3 +510,69 @@ fn test_daemon_elevation_launcher_uses_ipc_when_up_and_falls_back_when_offline()
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[test]
+fn test_ipc_server_survives_immediate_client_disconnect_without_bytes() {
+    let (temp_dir, endpoint) = test_endpoint("abrupt");
+    let server = IpcServer::bind(&endpoint).expect("IpcServer::bind must succeed");
+    let handler = Arc::new(MockHandler::new(endpoint.clone()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server_shutdown = Arc::clone(&shutdown);
+    let server_handle =
+        thread::spawn(move || server.serve_until_shutdown(handler, server_shutdown));
+
+    // Repeatedly connect and immediately drop the raw handle without writing a single byte.
+    for _ in 0..5 {
+        #[cfg(unix)]
+        {
+            let stream = std::os::unix::net::UnixStream::connect(&endpoint)
+                .expect("raw Unix connect must succeed");
+            drop(stream);
+        }
+        #[cfg(windows)]
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&endpoint)
+                {
+                    Ok(pipe) => {
+                        drop(pipe);
+                        break;
+                    }
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("raw Windows pipe connect failed: {err}"),
+                }
+            }
+        }
+    }
+
+    // Server must still be alive and handle a valid Ping + Shutdown cleanly.
+    let client = IpcClient::new(endpoint.clone()).with_timeout(Duration::from_secs(5));
+    let pong = client
+        .call(&IpcRequest::Ping)
+        .expect("Ping must still succeed after abrupt client disconnects");
+    match pong {
+        IpcResponse::Pong { status } => assert!(status.running),
+        other => panic!("expected Pong, got {other:?}"),
+    }
+
+    assert_eq!(
+        client
+            .call(&IpcRequest::Shutdown)
+            .expect("Shutdown must succeed"),
+        IpcResponse::Ack
+    );
+    server_handle
+        .join()
+        .expect("server thread must not panic")
+        .expect("server must exit cleanly after abrupt client disconnects");
+
+    if let Some(dir) = temp_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
