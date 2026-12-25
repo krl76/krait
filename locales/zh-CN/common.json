@@ -106,6 +106,7 @@
   "storage.duplicates_each": "每份 {{size}}",
   "storage.duplicates_keep_guard": "每组至少保留一份副本",
   "storage.duplicates_kept_badge": "保留",
+  "storage.duplicates_rescan_required": "清理过程中跳过了部分项目。请在继续删除重复文件前重新扫描，以确保每组至少保留一份副本。",
   "storage.duplicates_select_aria": "选择重复文件 {{path}}",
   "storage.stale_select_aria": "选择 {{path}}",
   "storage.cache_select_aria": "选择缓存 {{label}}",

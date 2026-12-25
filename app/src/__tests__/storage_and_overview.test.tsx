@@ -468,10 +468,10 @@ describe("OverviewPage & StoragePage", () => {
         category: "DockerBuildCache",
         label: { key: "cache.docker.label" },
         description: { key: "cache.docker.desc" },
-        is_dev_cache: false,
+        is_dev_cache: true,
         is_docker_prune: true,
         file_count: 0,
-        total_bytes: 0,
+        total_bytes: 128 * MIB,
         sample_paths: [],
       },
     ];
@@ -486,6 +486,17 @@ describe("OverviewPage & StoragePage", () => {
 
     // Absent dev caches must not appear
     expect(screen.queryByText("Developer Caches")).not.toBeInTheDocument();
+
+    // Docker preview displays localized label, description, and reclaimable size
+    expect(screen.getByText("Docker Build Cache")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Dangling Docker build layers cleared permanently via Docker CLI.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText(formatBytes(128 * MIB)).length).toBeGreaterThan(
+      0,
+    );
 
     const osTempCb = screen.getByRole("checkbox", {
       name: "Select cache Temporary OS Files",
@@ -510,9 +521,10 @@ describe("OverviewPage & StoragePage", () => {
       );
     });
 
-    // Now explicitly check the isolated Docker checkbox
+    // Explicitly check the isolated Docker checkbox together with os_temp
     await waitFor(() => {
       expect(osTempCb).not.toBeChecked();
+      expect(dockerCb).not.toBeChecked();
     });
     await user.click(osTempCb);
     await user.click(dockerCb);
@@ -523,9 +535,104 @@ describe("OverviewPage & StoragePage", () => {
     await waitFor(() => {
       expect(mockApi.applySafeCaches).toHaveBeenNthCalledWith(
         2,
-        ["os_temp"],
+        ["os_temp", "docker_build"],
         true,
       );
     });
+
+    // Docker-only cleanup also includes the docker_build target id
+    await waitFor(() => {
+      expect(osTempCb).not.toBeChecked();
+      expect(dockerCb).not.toBeChecked();
+    });
+    await user.click(dockerCb);
+    await user.click(
+      screen.getByRole("button", { name: "Clean selected caches" }),
+    );
+
+    await waitFor(() => {
+      expect(mockApi.applySafeCaches).toHaveBeenNthCalledWith(
+        3,
+        ["docker_build"],
+        true,
+      );
+    });
+  });
+
+  it("test_duplicates_post_cleanup_prunes_rows_and_guards_partial_skips", async () => {
+    // First cleanup deletes 1 of 3 copies cleanly -> 2 copies remain, still guarded.
+    mockApi.executeUserFileCleanup
+      .mockResolvedValueOnce({
+        removed_count: 1,
+        freed_bytes: 0,
+        moved_to_trash_bytes: 50 * MIB,
+        skipped_count: 0,
+        skipped_reasons: [],
+      } satisfies CleanupSummary)
+      .mockResolvedValueOnce({
+        removed_count: 0,
+        freed_bytes: 0,
+        moved_to_trash_bytes: 0,
+        skipped_count: 1,
+        skipped_reasons: [{ key: "cleanup.skipped_locked" }],
+      } satisfies CleanupSummary);
+
+    const user = userEvent.setup();
+    render(<StoragePage />);
+
+    await user.click(screen.getByRole("tab", { name: "Duplicates" }));
+    await user.click(screen.getByRole("button", { name: "Add folder" }));
+    await user.click(screen.getByRole("button", { name: "Scan" }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("/Users/alice/Photos/trip-newest.jpg"),
+      ).toBeInTheDocument();
+    });
+
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "Select duplicate /Users/alice/Photos/trip-newest.jpg",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Move to Trash" }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByText("/Users/alice/Photos/trip-newest.jpg"),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByText("/Users/alice/Photos/trip-oldest.jpg"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("/Users/alice/Photos/trip-middle.jpg"),
+    ).toBeInTheDocument();
+
+    // Selecting one of the 2 remaining copies disables the last surviving copy.
+    const oldestCb = screen.getByRole("checkbox", {
+      name: "Select duplicate /Users/alice/Photos/trip-oldest.jpg",
+    });
+    const middleCb = screen.getByRole("checkbox", {
+      name: "Select duplicate /Users/alice/Photos/trip-middle.jpg",
+    });
+    await user.click(middleCb);
+    expect(oldestCb).toBeDisabled();
+
+    // Partial skip clears stale duplicate rows and shows calm re-scan prompt.
+    await user.click(screen.getByRole("button", { name: "Move to Trash" }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Some items were skipped during cleanup. Re-scan before deleting more duplicates so at least one copy always stays safe.",
+        ),
+      ).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByText("/Users/alice/Photos/trip-oldest.jpg"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("/Users/alice/Photos/trip-middle.jpg"),
+    ).not.toBeInTheDocument();
   });
 });

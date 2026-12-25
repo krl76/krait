@@ -225,6 +225,7 @@ export function StoragePage() {
     null,
   );
   const [dupGroups, setDupGroups] = useState<DuplicateGroup[] | null>(null);
+  const [dupRescanRequired, setDupRescanRequired] = useState(false);
   const [selectedDupPaths, setSelectedDupPaths] = useState<Set<string>>(
     () => new Set(),
   );
@@ -361,14 +362,23 @@ export function StoragePage() {
   };
 
   const handleApplySafeCaches = async () => {
-    if (selectedRegularCacheIds.length === 0 && !includeDockerPrune) {
+    const selectedIds = includeDockerPrune
+      ? Array.from(
+          new Set([
+            ...selectedRegularCacheIds,
+            ...dockerCaches.map((item) => item.id),
+          ]),
+        )
+      : selectedRegularCacheIds;
+
+    if (selectedIds.length === 0) {
       return;
     }
     setCachesCleaning(true);
     setCachesError(null);
     try {
       const summary = await kraitApi.applySafeCaches(
-        selectedRegularCacheIds,
+        selectedIds,
         includeDockerPrune,
       );
       setCacheSummary({ summary, mode: "Permanent" });
@@ -521,12 +531,45 @@ export function StoragePage() {
 
     try {
       const summary = await kraitApi.executeUserFileCleanup(paths, mode, kind);
+      const cleanedSet = new Set(paths);
       if (kind === "stale") {
         setStaleSummary({ summary, mode });
         setSelectedStalePaths(new Set());
+        if (summary.skipped_count === 0) {
+          setDiskReport((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  stale_items: prev.stale_items.filter(
+                    (item) => !cleanedSet.has(item.path),
+                  ),
+                }
+              : prev,
+          );
+        }
       } else {
         setDupSummary({ summary, mode });
         setSelectedDupPaths(new Set());
+        if (summary.skipped_count === 0) {
+          setDupRescanRequired(false);
+          setDupGroups((prev) =>
+            prev
+              ? prev
+                  .map((group) => ({
+                    ...group,
+                    files: group.files.filter(
+                      (file) => !cleanedSet.has(file.path),
+                    ),
+                  }))
+                  .filter((group) => group.files.length >= 2)
+              : prev,
+          );
+        } else {
+          // CleanupSummary does not list exact skipped paths; require a fresh scan
+          // so a subsequent cleanup can never delete the last surviving copy.
+          setDupGroups(null);
+          setDupRescanRequired(true);
+        }
       }
     } catch (err) {
       const msg = t("storage.cleanup_error", {
@@ -570,6 +613,7 @@ export function StoragePage() {
     setDupProgress(null);
     setDupError(null);
     setDupSummary(null);
+    setDupRescanRequired(false);
     setSelectedDupPaths(new Set());
     try {
       const groups = await kraitApi.startDuplicateScan(dupRoots);
@@ -836,17 +880,49 @@ export function StoragePage() {
 
               {dockerCaches.length > 0 ? (
                 <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-5 dark:border-amber-900/60 dark:bg-amber-950/30">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-sm font-semibold text-amber-950 dark:text-amber-100">
-                      {t("storage.docker_section_title")}
-                    </h3>
-                    <span className="rounded-full bg-amber-200/80 px-2 py-0.5 text-xs font-medium text-amber-950 dark:bg-amber-900/70 dark:text-amber-200">
-                      {t("storage.review_badge")}
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-semibold text-amber-950 dark:text-amber-100">
+                        {t("storage.docker_section_title")}
+                      </h3>
+                      <span className="rounded-full bg-amber-200/80 px-2 py-0.5 text-xs font-medium text-amber-950 dark:bg-amber-900/70 dark:text-amber-200">
+                        {t("storage.review_badge")}
+                      </span>
+                    </div>
+                    {dockerCaches.length > 1 ? (
+                      <span className="text-xs font-semibold tabular-nums text-amber-950 dark:text-amber-100">
+                        {formatBytes(
+                          dockerCaches.reduce(
+                            (sum, item) => sum + item.total_bytes,
+                            0,
+                          ),
+                        )}
+                      </span>
+                    ) : null}
                   </div>
                   <p className="mt-1 text-xs text-amber-900/90 dark:text-amber-200/90">
                     {t("storage.docker_section_note")}
                   </p>
+                  <ul className="mt-3 space-y-2 rounded-xl border border-amber-200/70 bg-white/60 p-3 dark:border-amber-900/50 dark:bg-slate-900/40">
+                    {dockerCaches.map((item) => (
+                      <li
+                        key={item.id}
+                        className="flex flex-wrap items-start justify-between gap-2"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-semibold text-amber-950 dark:text-amber-100">
+                            {formatLocalizedText(item.label)}
+                          </p>
+                          <p className="mt-0.5 text-xs leading-relaxed text-amber-900/90 dark:text-amber-200/85">
+                            {formatLocalizedText(item.description)}
+                          </p>
+                        </div>
+                        <span className="shrink-0 text-xs font-semibold tabular-nums text-amber-950 dark:text-amber-100">
+                          {formatBytes(item.total_bytes)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
                   <label className="mt-3 flex cursor-pointer items-start gap-2.5 text-xs font-medium text-amber-950 dark:text-amber-100">
                     <input
                       type="checkbox"
@@ -868,7 +944,7 @@ export function StoragePage() {
                   disabled={
                     cachesCleaning ||
                     (selectedRegularCacheIds.length === 0 &&
-                      !includeDockerPrune)
+                      !(includeDockerPrune && dockerCaches.length > 0))
                   }
                   onClick={() => void handleApplySafeCaches()}
                   className="rounded-lg bg-brand-700 px-5 py-2.5 text-sm font-medium text-white shadow-sm transition-colors hover:bg-brand-800 disabled:cursor-not-allowed disabled:opacity-45"
@@ -1191,6 +1267,15 @@ export function StoragePage() {
               mode={dupSummary.mode}
               onDismiss={() => setDupSummary(null)}
             />
+          ) : null}
+
+          {dupRescanRequired ? (
+            <div
+              role="status"
+              className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-100"
+            >
+              {t("storage.duplicates_rescan_required")}
+            </div>
           ) : null}
 
           {dupGroups !== null ? (

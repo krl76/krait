@@ -106,6 +106,7 @@
   "storage.duplicates_each": "{{size}} each",
   "storage.duplicates_keep_guard": "Keep at least one copy in this group",
   "storage.duplicates_kept_badge": "Kept",
+  "storage.duplicates_rescan_required": "Some items were skipped during cleanup. Re-scan before deleting more duplicates so at least one copy always stays safe.",
   "storage.duplicates_select_aria": "Select duplicate {{path}}",
   "storage.stale_select_aria": "Select {{path}}",
   "storage.cache_select_aria": "Select cache {{label}}",

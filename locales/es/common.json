@@ -106,6 +106,7 @@
   "storage.duplicates_each": "{{size}} cada uno",
   "storage.duplicates_keep_guard": "Conserva al menos una copia en este grupo",
   "storage.duplicates_kept_badge": "Conservada",
+  "storage.duplicates_rescan_required": "Algunos elementos se omitieron durante la limpieza. Vuelve a analizar antes de borrar más duplicados para conservar siempre al menos una copia.",
   "storage.duplicates_select_aria": "Seleccionar duplicado {{path}}",
   "storage.stale_select_aria": "Seleccionar {{path}}",
   "storage.cache_select_aria": "Seleccionar caché {{label}}",

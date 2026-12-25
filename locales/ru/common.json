@@ -106,6 +106,7 @@
   "storage.duplicates_each": "по {{size}}",
   "storage.duplicates_keep_guard": "Оставьте хотя бы одну копию в группе",
   "storage.duplicates_kept_badge": "Остаётся",
+  "storage.duplicates_rescan_required": "Часть файлов была пропущена при очистке. Запустите повторное сканирование перед удалением других дубликатов, чтобы всегда сохранялась хотя бы одна копия.",
   "storage.duplicates_select_aria": "Выбрать дубликат {{path}}",
   "storage.stale_select_aria": "Выбрать {{path}}",
   "storage.cache_select_aria": "Выбрать кэш {{label}}",
