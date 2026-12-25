@@ -7,7 +7,7 @@ import {
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { kraitApi } from "../api/tauri";
@@ -15,14 +15,61 @@ import { i18n } from "../i18n";
 import type { DriveInfo, HardwareHealthReport } from "../types/krait";
 import { formatBytes, formatErrorDetail } from "../utils/format";
 
-function driveNeedsAttention(drive: DriveInfo): boolean {
+interface DriveHealthPresentation {
+  label: string;
+  badgeClass: string;
+  barWarning: boolean;
+}
+
+function getDriveHealthPresentation(
+  drive: DriveInfo,
+  t: (key: string) => string,
+): DriveHealthPresentation {
+  const raw = drive.basic_health.trim().toLowerCase();
   const lowSpace =
     drive.total_bytes > 0 && drive.available_bytes / drive.total_bytes < 0.05;
-  const health = drive.basic_health.trim().toLowerCase();
-  return (
-    lowSpace ||
-    ["failing", "unhealthy", "bad", "critical", "error"].includes(health)
-  );
+
+  if (["failing", "unhealthy", "bad", "critical", "error"].includes(raw)) {
+    return {
+      label: t("health.drive_health_critical"),
+      badgeClass:
+        "bg-rose-100 text-rose-900 dark:bg-rose-900/40 dark:text-rose-200",
+      barWarning: true,
+    };
+  }
+  if (["warning", "degraded", "caution"].includes(raw)) {
+    return {
+      label: t("health.drive_health_warning"),
+      badgeClass:
+        "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200",
+      barWarning: true,
+    };
+  }
+  if (lowSpace) {
+    return {
+      label: t("health.drive_health_low_space"),
+      badgeClass:
+        "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200",
+      barWarning: true,
+    };
+  }
+  if (["ok", "healthy", "good"].includes(raw)) {
+    return {
+      label: t("health.drive_health_healthy"),
+      badgeClass:
+        "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-200",
+      barWarning: false,
+    };
+  }
+  return {
+    label:
+      raw === "" || raw === "unknown"
+        ? t("health.drive_health_unknown")
+        : drive.basic_health,
+    badgeClass:
+      "bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200",
+    barWarning: false,
+  };
 }
 
 export function HardwarePage() {
@@ -33,8 +80,13 @@ export function HardwarePage() {
   const [busySleep, setBusySleep] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const requestIdRef = useRef(0);
+  const anyBusy = loading || busySmart || busySleep;
+
   const loadHealth = useCallback(
     async (includeSmart: boolean, allowElevation: boolean) => {
+      const reqId = ++requestIdRef.current;
       if (includeSmart && allowElevation) {
         setBusySmart(true);
       } else if (!includeSmart && allowElevation) {
@@ -48,22 +100,39 @@ export function HardwarePage() {
           includeSmart,
           allowElevation,
         );
+        if (!mountedRef.current || reqId !== requestIdRef.current) {
+          return;
+        }
         setReport((prev) => {
-          if (
-            prev &&
-            !includeSmart &&
-            next.smart.length === 0 &&
-            prev.smart.length > 0
-          ) {
-            return {
-              ...next,
-              smart: prev.smart,
-              smart_requires_elevation: prev.smart_requires_elevation,
-            };
+          if (!prev) {
+            return next;
           }
-          return next;
+          const preserveSmart =
+            !includeSmart && next.smart.length === 0 && prev.smart.length > 0;
+          const preserveSleep =
+            next.sleep_blockers_require_elevation &&
+            !prev.sleep_blockers_require_elevation;
+          if (!preserveSmart && !preserveSleep) {
+            return next;
+          }
+          return {
+            ...next,
+            smart: preserveSmart ? prev.smart : next.smart,
+            smart_requires_elevation: preserveSmart
+              ? prev.smart_requires_elevation
+              : next.smart_requires_elevation,
+            sleep_blockers: preserveSleep
+              ? prev.sleep_blockers
+              : next.sleep_blockers,
+            sleep_blockers_require_elevation: preserveSleep
+              ? prev.sleep_blockers_require_elevation
+              : next.sleep_blockers_require_elevation,
+          };
         });
       } catch (err) {
+        if (!mountedRef.current || reqId !== requestIdRef.current) {
+          return;
+        }
         const key =
           includeSmart && allowElevation
             ? "health.smart_failed"
@@ -76,16 +145,23 @@ export function HardwarePage() {
           }),
         );
       } finally {
-        setLoading(false);
-        setBusySmart(false);
-        setBusySleep(false);
+        if (mountedRef.current && reqId === requestIdRef.current) {
+          setLoading(false);
+          setBusySmart(false);
+          setBusySleep(false);
+        }
       }
     },
     [],
   );
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadHealth(false, false);
+    return () => {
+      mountedRef.current = false;
+      requestIdRef.current += 1;
+    };
   }, [loadHealth]);
 
   if (loading && !report) {
@@ -123,7 +199,7 @@ export function HardwarePage() {
       <div className="flex flex-wrap items-center justify-end gap-2">
         <button
           type="button"
-          disabled={loading || busySmart || busySleep}
+          disabled={anyBusy}
           onClick={() => void loadHealth(false, false)}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
         >
@@ -181,7 +257,7 @@ export function HardwarePage() {
                       Math.round((usedBytes / drive.total_bytes) * 100),
                     )
                   : 0;
-              const warning = driveNeedsAttention(drive);
+              const health = getDriveHealthPresentation(drive, t);
               return (
                 <div
                   key={`${drive.mount_point}-${drive.name}`}
@@ -203,13 +279,9 @@ export function HardwarePage() {
                         </span>
                       ) : null}
                       <span
-                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                          warning
-                            ? "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200"
-                            : "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-200"
-                        }`}
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${health.badgeClass}`}
                       >
-                        {drive.basic_health}
+                        {health.label}
                       </span>
                     </div>
                   </div>
@@ -218,7 +290,7 @@ export function HardwarePage() {
                     <div
                       style={{ width: `${usedPct}%` }}
                       className={`h-full rounded-full ${
-                        warning ? "bg-amber-500" : "bg-brand-600"
+                        health.barWarning ? "bg-amber-500" : "bg-brand-600"
                       }`}
                     />
                   </div>
@@ -250,7 +322,7 @@ export function HardwarePage() {
             {report.smart_requires_elevation ? (
               <button
                 type="button"
-                disabled={busySmart}
+                disabled={anyBusy}
                 onClick={() => void loadHealth(true, true)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-brand-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-brand-800 disabled:opacity-50"
               >
@@ -506,7 +578,7 @@ export function HardwarePage() {
 
           <button
             type="button"
-            disabled={busySleep || loading}
+            disabled={anyBusy}
             onClick={() => void loadHealth(false, false)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
           >
@@ -520,7 +592,7 @@ export function HardwarePage() {
             <p className="text-xs">{t("health.sleep_blockers_elevation")}</p>
             <button
               type="button"
-              disabled={busySleep}
+              disabled={anyBusy}
               onClick={() => void loadHealth(false, true)}
               className="rounded-lg bg-amber-800 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-900 disabled:opacity-50"
             >

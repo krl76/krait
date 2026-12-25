@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { kraitApi } from "./api/tauri";
@@ -56,15 +56,20 @@ export function App() {
   const [frozenExitNeedsElevation, setFrozenExitNeedsElevation] =
     useState(false);
 
+  const committedSettingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
+  const settingsSaveSeqRef = useRef(0);
+  const lastCommittedSeqRef = useRef(0);
+
   useEffect(() => {
     let active = true;
 
     void kraitApi
       .getSettings()
       .then((loaded) => {
-        if (!active) {
+        if (!active || settingsSaveSeqRef.current > 0) {
           return;
         }
+        committedSettingsRef.current = loaded;
         setSettings(loaded);
         void i18n.changeLanguage(loaded.locale);
         applyTheme(loaded.theme);
@@ -125,16 +130,23 @@ export function App() {
   }, [settings.theme]);
 
   const updateSettings = async (next: AppSettings) => {
-    const previous = settings;
+    const seq = ++settingsSaveSeqRef.current;
     setSettings(next);
     void i18n.changeLanguage(next.locale);
     applyTheme(next.theme);
     try {
       await kraitApi.saveSettings(next);
+      if (seq > lastCommittedSeqRef.current) {
+        lastCommittedSeqRef.current = seq;
+        committedSettingsRef.current = next;
+      }
     } catch (err) {
-      setSettings(previous);
-      void i18n.changeLanguage(previous.locale);
-      applyTheme(previous.theme);
+      if (seq === settingsSaveSeqRef.current) {
+        const rollback = committedSettingsRef.current;
+        setSettings(rollback);
+        void i18n.changeLanguage(rollback.locale);
+        applyTheme(rollback.theme);
+      }
       throw err;
     }
   };

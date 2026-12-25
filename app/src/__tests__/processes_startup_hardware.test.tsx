@@ -619,4 +619,120 @@ describe("Processes, Startup, Hardware & Settings pages", () => {
     );
     expect(mockApi.openMacosFdaSettings).toHaveBeenCalledTimes(1);
   });
+
+  it("test_hardware_localizes_unknown_drive_health_and_guards_overlapping_refresh", async () => {
+    let resolveRefresh!: (value: HardwareHealthReport) => void;
+    const deferredRefresh = new Promise<HardwareHealthReport>((resolve) => {
+      resolveRefresh = resolve;
+    });
+
+    const unknownDriveReport: HardwareHealthReport = {
+      ...INITIAL_HARDWARE_REPORT,
+      drives: [
+        {
+          ...INITIAL_HARDWARE_REPORT.drives[0]!,
+          basic_health: "unknown",
+        },
+      ],
+    };
+
+    const fullElevatedReport: HardwareHealthReport = {
+      ...unknownDriveReport,
+      smart: ELEVATED_SMART_REPORT.smart,
+      smart_requires_elevation: false,
+      sleep_blockers: [
+        {
+          category: "DISPLAY",
+          process_or_source: "video-player.exe",
+          reason: "Playing video",
+        },
+      ],
+      sleep_blockers_require_elevation: false,
+    };
+
+    mockApi.getHardwareHealth
+      .mockResolvedValueOnce(unknownDriveReport)
+      .mockResolvedValueOnce(fullElevatedReport)
+      .mockReturnValueOnce(deferredRefresh);
+
+    const user = userEvent.setup();
+    render(<HardwarePage />);
+
+    // "unknown" renders localized in neutral slate pill, never raw "unknown" or green emerald
+    await waitFor(() => {
+      expect(screen.getByText("Health unknown")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("unknown")).not.toBeInTheDocument();
+    const badge = screen.getByText("Health unknown");
+    expect(badge.className).toContain("slate");
+    expect(badge.className).not.toContain("emerald");
+
+    // Switch locale to Russian and confirm localized unknown health string updates
+    await act(async () => {
+      await i18n.changeLanguage("ru");
+    });
+    expect(screen.getByText("Статус неизвестен")).toBeInTheDocument();
+    await act(async () => {
+      await i18n.changeLanguage("en");
+    });
+
+    // Load both S.M.A.R.T. and sleep blockers, then trigger overlapping unprivileged refresh
+    await user.click(
+      screen.getByRole("button", { name: "Inspect Detailed S.M.A.R.T." }),
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Samsung 990 Pro")).toBeInTheDocument();
+      expect(screen.getByText("video-player.exe")).toBeInTheDocument();
+    });
+
+    const refreshButtons = screen.getAllByRole("button", { name: /Refresh/i });
+    await user.click(refreshButtons[0]!);
+
+    // Both Refresh buttons are disabled while the request is in flight
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Refresh" }),
+      ).toBeDisabled();
+      expect(
+        screen.getByRole("button", { name: "Refresh Sleep Blockers" }),
+      ).toBeDisabled();
+    });
+
+    // Unprivileged refresh returning empty/elevation-required preserves both S.M.A.R.T. and sleep blockers
+    await act(async () => {
+      resolveRefresh(unknownDriveReport);
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Refresh" }),
+      ).toBeEnabled();
+    });
+    expect(screen.getByText("Samsung 990 Pro")).toBeInTheDocument();
+    expect(screen.getByText("video-player.exe")).toBeInTheDocument();
+  });
+
+  it("test_settings_surfaces_language_save_error_at_top_level", async () => {
+    const onSettingsChange = vi.fn().mockRejectedValueOnce({
+      code: "io_error",
+      message: { key: "error.io", params: { detail: "disk full" } },
+    });
+
+    const user = userEvent.setup();
+    render(
+      <SettingsPage
+        settings={BASE_SETTINGS}
+        macosFdaStatus={null}
+        onSettingsChange={onSettingsChange}
+        onOpenMacosFdaSettings={mockApi.openMacosFdaSettings}
+      />,
+    );
+
+    await user.selectOptions(screen.getByLabelText(/language/i), "ru");
+
+    await waitFor(() => {
+      const alert = screen.getByRole("alert");
+      expect(alert).toHaveTextContent("Could not save settings");
+      expect(alert.closest("form")).toBeNull();
+    });
+  });
 });

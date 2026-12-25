@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const mockApi = vi.hoisted(() => ({
@@ -28,6 +28,11 @@ import { App } from "../App";
 import { i18n } from "../i18n";
 
 describe("App shell", () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
   beforeEach(async () => {
     await i18n.changeLanguage("en");
     document.documentElement.classList.remove("dark");
@@ -184,6 +189,48 @@ describe("App shell", () => {
     await user.click(retryBtn);
     await waitFor(() => {
       expect(mockApi.unfreezeAllAndQuit).toHaveBeenNthCalledWith(2, true);
+    });
+  });
+
+  it("rolls back settings to latest committed value without stale closure overwrite", async () => {
+    let rejectFirst!: (err: unknown) => void;
+    const firstSave = new Promise<void>((_, reject) => {
+      rejectFirst = reject;
+    });
+    mockApi.saveSettings
+      .mockReturnValueOnce(firstSave)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce({
+        code: "io_error",
+        message: { key: "error.io", params: { detail: "read-only" } },
+      });
+
+    render(<App />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Settings" }));
+
+    const langSelect = await screen.findByLabelText(/language/i);
+    // Edit 1 (ru) hangs, Edit 2 (es) succeeds -> committed is now "es"
+    await user.selectOptions(langSelect, "ru");
+    await user.selectOptions(langSelect, "es");
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Resumen" })).toBeInTheDocument();
+    });
+
+    // Late failure of Edit 1 must NOT roll back Edit 2
+    await act(async () => {
+      rejectFirst({
+        code: "io_error",
+        message: { key: "error.io", params: { detail: "stale failure" } },
+      });
+    });
+    expect(screen.getByRole("button", { name: "Resumen" })).toBeInTheDocument();
+
+    // Edit 3 (zh-CN) fails -> rolls back to latest committed "es", NOT initial "en"
+    await user.selectOptions(langSelect, "zh-CN");
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Resumen" })).toBeInTheDocument();
+      expect(screen.getByRole("alert")).toBeInTheDocument();
     });
   });
 });
