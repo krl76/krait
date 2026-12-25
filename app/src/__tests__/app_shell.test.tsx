@@ -1,0 +1,107 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+
+const mockApi = vi.hoisted(() => ({
+  getSettings: vi.fn(),
+  saveSettings: vi.fn(),
+  getMacosFdaStatus: vi.fn(),
+  openMacosFdaSettings: vi.fn(),
+  listFrozenPids: vi.fn(),
+  unfreezeAllAndQuit: vi.fn(),
+  forceQuitApp: vi.fn(),
+  onConfirmExitFrozen: vi.fn(),
+}));
+
+vi.mock("../api/tauri", () => ({
+  kraitApi: mockApi,
+}));
+
+import { App } from "../App";
+import { i18n } from "../i18n";
+
+describe("App shell", () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage("en");
+    document.documentElement.classList.remove("dark");
+    mockApi.getSettings.mockResolvedValue({
+      locale: "en",
+      theme: "System",
+      stale_days_threshold: 30,
+      large_file_min_mb: 100,
+      duplicate_min_mb: 1,
+    });
+    mockApi.saveSettings.mockResolvedValue(undefined);
+    mockApi.getMacosFdaStatus.mockResolvedValue(null);
+    mockApi.openMacosFdaSettings.mockResolvedValue(undefined);
+    mockApi.listFrozenPids.mockResolvedValue([]);
+    mockApi.unfreezeAllAndQuit.mockResolvedValue([]);
+    mockApi.forceQuitApp.mockResolvedValue(undefined);
+    mockApi.onConfirmExitFrozen.mockResolvedValue(() => {});
+  });
+
+  it("renders all 6 nav sections with no locked/Pro tabs and switches across all 4 locales", async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Overview" })).toBeInTheDocument();
+    });
+
+    const nav = screen.getByRole("navigation");
+    const buttons = nav.querySelectorAll("button");
+    expect(buttons).toHaveLength(6);
+    expect(screen.getByRole("button", { name: "Storage & Cleanup" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Processes & Speed" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Startup" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Hardware & Power" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+
+    expect(screen.queryByText(/\bpro\b/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/locked/i)).not.toBeInTheDocument();
+
+    // Switch across all 4 supported locales via the Settings view selector
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+
+    const langSelect = await screen.findByLabelText(/language/i);
+    await user.selectOptions(langSelect, "ru");
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Обзор" })).toBeInTheDocument();
+    });
+
+    await user.selectOptions(langSelect, "es");
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Resumen" })).toBeInTheDocument();
+    });
+
+    await user.selectOptions(langSelect, "zh-CN");
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "概览" })).toBeInTheDocument();
+    });
+  });
+
+  it("shows MacOsFdaBanner only when get_macos_fda_status returns false and hides when null or true", async () => {
+    mockApi.getMacosFdaStatus.mockResolvedValueOnce(false);
+    const { unmount } = render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Optional: Full Disk Access on macOS")).toBeInTheDocument();
+    });
+    unmount();
+
+    mockApi.getMacosFdaStatus.mockResolvedValueOnce(null);
+    const nullRender = render(<App />);
+    await waitFor(() => {
+      expect(mockApi.getMacosFdaStatus).toHaveBeenCalledTimes(2);
+    });
+    expect(screen.queryByText("Optional: Full Disk Access on macOS")).not.toBeInTheDocument();
+    nullRender.unmount();
+
+    mockApi.getMacosFdaStatus.mockResolvedValueOnce(true);
+    render(<App />);
+    await waitFor(() => {
+      expect(mockApi.getMacosFdaStatus).toHaveBeenCalledTimes(3);
+    });
+    expect(screen.queryByText("Optional: Full Disk Access on macOS")).not.toBeInTheDocument();
+  });
+});

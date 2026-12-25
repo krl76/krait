@@ -10,6 +10,8 @@ dist-ssr/
 *.local
 app/src-tauri/target/
 app/src-tauri/gen/
+app/src-tauri/binaries/krait-elevate-*
+!app/src-tauri/binaries/.gitkeep
 
 # Local databases, rules cache & quarantine (never commit runtime state)
 *.db
