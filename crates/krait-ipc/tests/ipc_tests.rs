@@ -693,3 +693,57 @@ fn test_system_service_paths_and_authorized_peer_file_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_authorized_peer_nested_daemon_dir_preserves_traversable_ancestor() {
+    use krait_ipc::transport::{
+        AllowedPeer, read_authorized_peer_file, write_authorized_peer_file,
+    };
+
+    let root =
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(unique_test_id("nested-peer"));
+    let ancestor = root.join("Krait");
+    let daemon_dir = ancestor.join("daemon");
+    let _ = std::fs::remove_dir_all(&root);
+
+    let peer = AllowedPeer::UnixUid(501);
+    write_authorized_peer_file(&daemon_dir, &peer).expect("create nested daemon dir and peer file");
+    assert_eq!(read_authorized_peer_file(&daemon_dir), Some(peer));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ancestor_mode = std::fs::symlink_metadata(&ancestor)
+            .expect("ancestor metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let leaf_mode = std::fs::symlink_metadata(&daemon_dir)
+            .expect("daemon dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            ancestor_mode, 0o755,
+            "intermediate Krait directory must remain traversable (0755) on clean Unix/macOS installs"
+        );
+        assert_eq!(leaf_mode, 0o700, "leaf daemon dir starts at 0700");
+
+        // Binding with an allowed peer widens ONLY the leaf dir to 0711 while keeping ancestor 0755.
+        let sock_path = daemon_dir.join("kraitd.sock");
+        let server = IpcServer::bind_with_allowed_peer(
+            sock_path.to_str().expect("utf8 sock"),
+            Some(AllowedPeer::UnixUid(501)),
+        )
+        .expect("bind with allowed peer");
+        let leaf_after = std::fs::symlink_metadata(&daemon_dir)
+            .expect("daemon dir metadata after bind")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(leaf_after, 0o711);
+        drop(server);
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

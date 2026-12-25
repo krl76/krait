@@ -90,11 +90,35 @@ impl InstanceLock {
         } else {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::DirBuilderExt;
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(data_dir)?;
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                if let Some(ancestor) = data_dir.parent()
+                    && !ancestor.as_os_str().is_empty()
+                    && !ancestor.exists()
+                {
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o755)
+                        .create(ancestor)?;
+                    if let Ok(meta) = fs::symlink_metadata(ancestor)
+                        && !meta.file_type().is_symlink()
+                        && meta.is_dir()
+                    {
+                        let _ = fs::set_permissions(ancestor, fs::Permissions::from_mode(0o755));
+                    }
+                }
+                match fs::DirBuilder::new().mode(0o700).create(data_dir) {
+                    Ok(()) => {
+                        if let Ok(meta) = fs::symlink_metadata(data_dir)
+                            && !meta.file_type().is_symlink()
+                            && meta.is_dir()
+                        {
+                            let _ =
+                                fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(KraitError::Io(err)),
+                }
             }
             #[cfg(not(unix))]
             {

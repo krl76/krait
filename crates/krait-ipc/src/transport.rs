@@ -179,11 +179,7 @@ pub fn write_authorized_peer_file(data_dir: &Path, peer: &AllowedPeer) -> KraitR
         Err(err) if err.kind() == ErrorKind::NotFound => {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::DirBuilderExt;
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(data_dir)?;
+                unix_impl::create_dir_with_leaf_mode(data_dir, 0o700)?;
             }
             #[cfg(not(unix))]
             {
@@ -471,6 +467,43 @@ mod unix_impl {
         Ok(path)
     }
 
+    /// Creates any missing intermediate ancestor directories with traversable
+    /// `0o755` permissions and creates the leaf `dir` itself with `leaf_mode`.
+    ///
+    /// This prevents clean macOS installs from accidentally locking intermediate
+    /// directories such as `/Library/Application Support/Krait` at `root 0700`
+    /// when creating `/Library/Application Support/Krait/daemon`.
+    pub(super) fn create_dir_with_leaf_mode(dir: &Path, leaf_mode: u32) -> std::io::Result<()> {
+        if let Some(ancestor) = dir.parent()
+            && !ancestor.as_os_str().is_empty()
+            && !ancestor.exists()
+        {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(ancestor)?;
+            if let Ok(meta) = fs::symlink_metadata(ancestor)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
+                let _ = fs::set_permissions(ancestor, Permissions::from_mode(0o755));
+            }
+        }
+        match DirBuilder::new().mode(leaf_mode).create(dir) {
+            Ok(()) => {
+                if let Ok(meta) = fs::symlink_metadata(dir)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_dir()
+                {
+                    let _ = fs::set_permissions(dir, Permissions::from_mode(leaf_mode));
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
     pub(super) fn prepare_secure_parent_dir(
         parent: &Path,
         allow_traversable_for_peer: bool,
@@ -528,10 +561,7 @@ mod unix_impl {
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                DirBuilder::new()
-                    .recursive(true)
-                    .mode(desired_mode)
-                    .create(parent)?;
+                create_dir_with_leaf_mode(parent, desired_mode)?;
                 created_by_us = true;
             }
             Err(err) => return Err(KraitError::Io(err)),

@@ -131,11 +131,34 @@ impl LocalStore {
         {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::DirBuilderExt;
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)?;
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                if let Some(ancestor) = parent.parent()
+                    && !ancestor.as_os_str().is_empty()
+                    && !ancestor.exists()
+                {
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o755)
+                        .create(ancestor)?;
+                    if let Ok(meta) = fs::symlink_metadata(ancestor)
+                        && !meta.file_type().is_symlink()
+                        && meta.is_dir()
+                    {
+                        let _ = fs::set_permissions(ancestor, fs::Permissions::from_mode(0o755));
+                    }
+                }
+                match fs::DirBuilder::new().mode(0o700).create(parent) {
+                    Ok(()) => {
+                        if let Ok(meta) = fs::symlink_metadata(parent)
+                            && !meta.file_type().is_symlink()
+                            && meta.is_dir()
+                        {
+                            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(KraitError::Io(err)),
+                }
             }
             #[cfg(not(unix))]
             {
@@ -152,6 +175,24 @@ impl LocalStore {
         )
         .map_err(store_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(store_err)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let owner_only = fs::Permissions::from_mode(0o600);
+            for suffix in ["", "-wal", "-shm"] {
+                let candidate = if suffix.is_empty() {
+                    path.to_path_buf()
+                } else {
+                    let mut os = path.as_os_str().to_os_string();
+                    os.push(suffix);
+                    PathBuf::from(os)
+                };
+                if fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
+                    let _ = fs::set_permissions(&candidate, owner_only.clone());
+                }
+            }
+        }
 
         Ok(Self { conn })
     }
