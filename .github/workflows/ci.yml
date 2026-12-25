@@ -18,11 +18,102 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - name: Verify required open-source files exist
+        shell: bash
         run: |
           for f in README.md README.ru.md README.es.md README.zh-CN.md ARCHITECTURE.md LICENSE SECURITY.md CONTRIBUTING.md; do
-            test -f "$f" || (echo "Missing required file: $f" && exit 1)
+            test -f "$f" || { echo "Missing required file: $f"; exit 1; }
           done
+
+      - name: Verify 4-way locale key and placeholder parity
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          import sys
+          from collections import Counter
+          from pathlib import Path
+
+          locales = ["en", "ru", "es", "zh-CN"]
+          placeholder_re = re.compile(r"\{\{([a-zA-Z0-9_.-]+)\}\}")
+
+          baseline_keys = None
+          baseline_placeholders = None
+          errors = []
+
+          for loc in locales:
+              path = Path("locales") / loc / "common.json"
+              if not path.is_file():
+                  errors.append(f"Missing locale file: {path}")
+                  continue
+              data = json.loads(path.read_text(encoding="utf-8"))
+              if not isinstance(data, dict) or not data:
+                  errors.append(f"Locale file must be a non-empty JSON object: {path}")
+                  continue
+              keys = set(data.keys())
+              placeholders = {}
+              for key, val in data.items():
+                  if not isinstance(val, str) or not val.strip():
+                      errors.append(f"{path}: key {key!r} must be a non-empty string")
+                      continue
+                  placeholders[key] = Counter(placeholder_re.findall(val))
+
+              if baseline_keys is None:
+                  baseline_keys = keys
+                  baseline_placeholders = placeholders
+                  continue
+
+              missing = sorted(baseline_keys - keys)
+              extra = sorted(keys - baseline_keys)
+              if missing:
+                  errors.append(f"{path}: missing keys compared to en: {missing}")
+              if extra:
+                  errors.append(f"{path}: extra keys compared to en: {extra}")
+
+              for key in sorted(baseline_keys & keys):
+                  if key in placeholders and placeholders[key] != baseline_placeholders[key]:
+                      errors.append(
+                          f"{path}: placeholder mismatch for {key!r}: "
+                          f"got {dict(placeholders[key])}, expected {dict(baseline_placeholders[key])}"
+                      )
+
+          if errors:
+              for err in errors:
+                  print(err, file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Locale parity OK: {len(locales)} locales, {len(baseline_keys)} keys each.")
+          PY
+
+      - name: Verify .grace XML well-formedness
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          xml_files = sorted(Path(".grace").rglob("*.xml"))
+          if not xml_files:
+              print("No XML files found under .grace/", file=sys.stderr)
+              sys.exit(1)
+
+          errors = []
+          for path in xml_files:
+              try:
+                  ET.parse(path)
+              except ET.ParseError as exc:
+                  errors.append(f"{path}: XML parse error: {exc}")
+
+          if errors:
+              for err in errors:
+                  print(err, file=sys.stderr)
+              sys.exit(1)
+
+          print(f".grace XML well-formedness OK: {len(xml_files)} files parsed.")
+          PY
 
   rust-matrix:
     name: Rust (${{ matrix.os }})
@@ -34,34 +125,86 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check if Cargo workspace is initialized
-        id: has_cargo
+      - name: Install Linux GTK and WebKit dependencies
+        if: runner.os == 'Linux'
         shell: bash
         run: |
-          if [ -f "Cargo.toml" ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libssl-dev \
+            libxdo-dev
 
       - name: Install Rust toolchain
-        if: steps.has_cargo.outputs.exists == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
-        if: steps.has_cargo.outputs.exists == 'true'
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            app/src-tauri -> app/src-tauri/target
 
-      - name: Check formatting
-        if: steps.has_cargo.outputs.exists == 'true'
+      - name: Check workspace formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy
-        if: steps.has_cargo.outputs.exists == 'true'
+      - name: Run workspace Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run Tests
-        if: steps.has_cargo.outputs.exists == 'true'
+      - name: Run workspace tests
         run: cargo test --workspace
+
+      - name: Stage krait-elevate sidecar (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/stage-sidecar.sh
+
+      - name: Stage krait-elevate sidecar (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts/stage-sidecar.ps1
+
+      - name: Ensure frontend dist placeholder exists
+        shell: bash
+        run: |
+          mkdir -p app/dist
+          if [ ! -f app/dist/index.html ]; then
+            printf '<!doctype html><html><body></body></html>\n' > app/dist/index.html
+          fi
+
+      - name: Check Tauri shell formatting
+        run: cargo fmt --manifest-path app/src-tauri/Cargo.toml -- --check
+
+      - name: Run Tauri shell Clippy
+        run: cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run Tauri shell tests
+        run: cargo test --manifest-path app/src-tauri/Cargo.toml
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm --prefix app ci
+
+      - name: Run frontend tests
+        run: npm --prefix app test -- --run
+
+      - name: Typecheck and build frontend
+        run: npm --prefix app run build

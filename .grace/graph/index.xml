@@ -4,6 +4,13 @@
       <Path>graph/main.xml</Path>
       <Owns>
         <M-KRAIT-COMMON></M-KRAIT-COMMON>
+        <M-KRAIT-PLATFORM></M-KRAIT-PLATFORM>
+        <M-KRAIT-TELEMETRY></M-KRAIT-TELEMETRY>
+        <M-KRAIT-REMEDIATION></M-KRAIT-REMEDIATION>
+        <M-KRAIT-ELEVATE></M-KRAIT-ELEVATE>
+        <M-KRAIT-CLI></M-KRAIT-CLI>
+        <M-KRAIT-APP-TAURI></M-KRAIT-APP-TAURI>
+        <M-KRAIT-APP-UI></M-KRAIT-APP-UI>
       </Owns>
     </GD-MAIN>
   </GraphDocuments>

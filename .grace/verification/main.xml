@@ -3,10 +3,88 @@
     <V-M-KRAIT-COMMON>
       <Module>M-KRAIT-COMMON</Module>
       <MustPassCommand>cargo test -p krait-common</MustPassCommand>
+      <Command>cargo test -p krait-common --test common_tests</Command>
+      <Scenario>Protected OS paths, credential directories, traversal escapes, critical PIDs/names, unknown ElevatedRequest fields, SQLite WAL persistence roundtrip, and 4-locale key parity.</Scenario>
       <TestFiles>
         <File>crates/krait-common/tests/common_tests.rs</File>
       </TestFiles>
       <TraceAssertion>Protected OS paths, credential directories, traversal escapes, critical PIDs/names, unknown ElevatedRequest fields, SQLite WAL roundtrip, and 4-locale key parity are verified deterministically.</TraceAssertion>
     </V-M-KRAIT-COMMON>
+    <V-M-KRAIT-PLATFORM>
+      <Module>M-KRAIT-PLATFORM</Module>
+      <MustPassCommand>cargo test -p krait-platform</MustPassCommand>
+      <Command>cargo test -p krait-platform --test platform_tests</Command>
+      <Scenario>Cross-OS parsers (powercfg, pmset, systemd-inhibit, smartctl, schtasks, launchd, btm, XDG desktop), startup identifier validation, origin classification, and MockPlatform contracts.</Scenario>
+      <TestFiles>
+        <File>crates/krait-platform/tests/platform_tests.rs</File>
+      </TestFiles>
+      <TraceAssertion>All platform parsers handle valid, localized denied, and malformed inputs without panicking, and startup validators reject injection payloads.</TraceAssertion>
+    </V-M-KRAIT-PLATFORM>
+    <V-M-KRAIT-TELEMETRY>
+      <Module>M-KRAIT-TELEMETRY</Module>
+      <MustPassCommand>cargo test -p krait-telemetry</MustPassCommand>
+      <Command>cargo test -p krait-telemetry --test telemetry_tests</Command>
+      <Scenario>Process grouping, sustained CPU streak detection, heavy disk-writer sorting, desktop missing-battery honesty, and opt-in S.M.A.R.T. elevation gating.</Scenario>
+      <TestFiles>
+        <File>crates/krait-telemetry/tests/telemetry_tests.rs</File>
+      </TestFiles>
+      <TraceAssertion>ProcessMonitor tracks sustained streaks across samples, prunes exited PIDs, and collect_hardware_health never fabricates missing hardware data or elevates S.M.A.R.T. when include_smart is false.</TraceAssertion>
+    </V-M-KRAIT-TELEMETRY>
+    <V-M-KRAIT-REMEDIATION>
+      <Module>M-KRAIT-REMEDIATION</Module>
+      <MustPassCommand>cargo test -p krait-remediation</MustPassCommand>
+      <Command>cargo test -p krait-remediation --test caches_tests</Command>
+      <Command>cargo test -p krait-remediation --test disk_and_duplicates_tests</Command>
+      <Command>cargo test -p krait-remediation --test processes_and_startup_tests</Command>
+      <Scenario>Allowlisted cache preview/apply, symlink/credential/browser-state guards, opt-in Docker prune, mtime stale/build-dir discovery, 3-stage BLAKE3 duplicate detection with hardlink dedup, Trash/permanent delete guards, safe process control, and reversible startup toggles.</Scenario>
+      <TestFiles>
+        <File>crates/krait-remediation/tests/caches_tests.rs</File>
+        <File>crates/krait-remediation/tests/disk_and_duplicates_tests.rs</File>
+        <File>crates/krait-remediation/tests/processes_and_startup_tests.rs</File>
+      </TestFiles>
+      <TraceAssertion>Cache cleanup, disk scanning, duplicate grouping, safe deletion, process control, and startup auditing enforce every safety guard and preserve unverified Wave 1 metadata honesty.</TraceAssertion>
+    </V-M-KRAIT-REMEDIATION>
+    <V-M-KRAIT-ELEVATE>
+      <Module>M-KRAIT-ELEVATE</Module>
+      <MustPassCommand>cargo test -p krait-elevate</MustPassCommand>
+      <Command>cargo test -p krait-elevate --test elevate_security_tests</Command>
+      <Scenario>Oversized/unknown-field/duplicate-key ElevatedRequest rejection, protected-process blocking, startup validation, symlink/non-shared parent rejection, and valid one-shot file exchange.</Scenario>
+      <TestFiles>
+        <File>crates/krait-elevate/tests/elevate_security_tests.rs</File>
+      </TestFiles>
+      <TraceAssertion>krait-elevate rejects malformed, oversized, symlinked, or disallowed requests before invoking privileged platform backends.</TraceAssertion>
+    </V-M-KRAIT-ELEVATE>
+    <V-M-KRAIT-CLI>
+      <Module>M-KRAIT-CLI</Module>
+      <MustPassCommand>cargo test -p krait-cli</MustPassCommand>
+      <Command>cargo test -p krait-cli --test cli_tests</Command>
+      <Scenario>Dry-run clean preview, explicit clean apply on temp root, disk stale/duplicates JSON output, processes, startup list, health inspection, and multilingual output.</Scenario>
+      <TestFiles>
+        <File>crates/krait-cli/tests/cli_tests.rs</File>
+      </TestFiles>
+      <TraceAssertion>krait CLI subcommands produce valid localized text and structured JSON output without mutating files in preview mode.</TraceAssertion>
+    </V-M-KRAIT-CLI>
+    <V-M-KRAIT-APP-TAURI>
+      <Module>M-KRAIT-APP-TAURI</Module>
+      <MustPassCommand>cargo test --manifest-path app/src-tauri/Cargo.toml</MustPassCommand>
+      <Command>cargo test --manifest-path app/src-tauri/Cargo.toml --test tauri_contract_tests</Command>
+      <Scenario>Hardened tauri.conf.json CSP and capability permissions, externalBin sidecar declaration, critical PID blocking, frozen-PID tracking, unverified startup metadata, settings/exclusions persistence, app_data_dir protection, and cleanup history logging.</Scenario>
+      <TestFiles>
+        <File>app/src-tauri/tests/tauri_contract_tests.rs</File>
+      </TestFiles>
+      <TraceAssertion>Tauri shell configuration forbids shell/fs wildcards and unsafe-eval, and IPC core handlers enforce Wave 1 safety, honesty, and persistence contracts via MockPlatform.</TraceAssertion>
+    </V-M-KRAIT-APP-TAURI>
+    <V-M-KRAIT-APP-UI>
+      <Module>M-KRAIT-APP-UI</Module>
+      <MustPassCommand>npm --prefix app test -- --run</MustPassCommand>
+      <Command>npm --prefix app run build</Command>
+      <Scenario>App shell navigation, 4-language switching, theme switching, frozen-exit confirmation modal, Overview, Safe Caches, Disk Map, Stale/Large Files, Duplicates keep-one guard, Processes, Startup, Hardware/Power, and Settings workflows.</Scenario>
+      <TestFiles>
+        <File>app/src/__tests__/app_shell.test.tsx</File>
+        <File>app/src/__tests__/storage_and_overview.test.tsx</File>
+        <File>app/src/__tests__/processes_startup_hardware.test.tsx</File>
+      </TestFiles>
+      <TraceAssertion>Frontend Vitest suites and TypeScript/Vite production build pass with zero errors and keep all 4 locale bundles wired through react-i18next.</TraceAssertion>
+    </V-M-KRAIT-APP-UI>
   </VD-MAIN>
 </GraceVerificationDocument>

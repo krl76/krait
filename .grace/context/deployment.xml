@@ -1,5 +1,5 @@
 <GraceDeployment graceVersion="4.0">
   <Applicability>applicable</Applicability>
   <Target>GitHub Actions public-repo CI (ubuntu-latest, windows-latest, macos-latest) and tag-triggered unsigned/ad-hoc signed Tauri 2 preview installers (bundle ID: io.github.krl76.krait).</Target>
-  <Notes>CI checks repo hygiene, .grace lint, 4-locale key parity, cargo fmt, clippy, cargo test, and frontend builds on every push/PR. Release installers (.msi/.exe, .dmg, .AppImage/.deb) build on v* tags or manual workflow_dispatch. Wave 1 installers are unsigned (Windows/Linux) and ad-hoc signed (macOS).</Notes>
+  <Notes>CI (.github/workflows/ci.yml) checks required docs, 4-locale key and {{param}} placeholder parity, .grace XML well-formedness, cargo fmt, clippy (-D warnings), cargo test for both workspace and app/src-tauri (with staged krait-elevate sidecar and dist placeholder), plus frontend Vitest/typecheck/build on every push to main and pull request. Local governance runs grace lint. Preview release installers (.msi/.exe, .dmg, .AppImage/.deb/.rpm) build via .github/workflows/release.yml strictly on v* tags or workflow_dispatch using staged release krait-elevate sidecars; Windows/Linux installers are unsigned and macOS uses ad-hoc signing (APPLE_SIGNING_IDENTITY=-). Tag builds publish a draft GitHub Release via softprops/action-gh-release@v2.</Notes>
 </GraceDeployment>

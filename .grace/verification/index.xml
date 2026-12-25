@@ -4,6 +4,13 @@
       <Path>verification/main.xml</Path>
       <Owns>
         <V-M-KRAIT-COMMON></V-M-KRAIT-COMMON>
+        <V-M-KRAIT-PLATFORM></V-M-KRAIT-PLATFORM>
+        <V-M-KRAIT-TELEMETRY></V-M-KRAIT-TELEMETRY>
+        <V-M-KRAIT-REMEDIATION></V-M-KRAIT-REMEDIATION>
+        <V-M-KRAIT-ELEVATE></V-M-KRAIT-ELEVATE>
+        <V-M-KRAIT-CLI></V-M-KRAIT-CLI>
+        <V-M-KRAIT-APP-TAURI></V-M-KRAIT-APP-TAURI>
+        <V-M-KRAIT-APP-UI></V-M-KRAIT-APP-UI>
       </Owns>
     </VD-MAIN>
   </VerificationDocuments>

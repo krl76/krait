@@ -17,5 +17,112 @@
         <Export>LocalStore</Export>
       </Exports>
     </M-KRAIT-COMMON>
+    <M-KRAIT-PLATFORM>
+      <Role>adapter</Role>
+      <Layer>platform</Layer>
+      <Summary>Cross-platform OS abstraction traits, isolated unsafe FFI adapters for Windows/macOS/Linux, pure command/manifest parsers, startup identifier validators, and deterministic MockPlatform.</Summary>
+      <Path>crates/krait-platform</Path>
+      <Exports>
+        <Export>PlatformBundle</Export>
+        <Export>native_platform</Export>
+        <Export>ProcessBackend</Export>
+        <Export>StartupBackend</Export>
+        <Export>HardwareBackend</Export>
+        <Export>TrashBackend</Export>
+        <Export>PermissionBackend</Export>
+        <Export>ElevationLauncher</Export>
+        <Export>MockPlatform</Export>
+        <Export>parse_powercfg_requests</Export>
+        <Export>parse_pmset_assertions</Export>
+        <Export>parse_systemd_inhibit</Export>
+        <Export>parse_smartctl_json</Export>
+        <Export>parse_schtasks_xml</Export>
+        <Export>parse_launchd_plist</Export>
+        <Export>parse_btm_dump</Export>
+        <Export>parse_xdg_desktop_entry</Export>
+        <Export>validate_startup_label</Export>
+        <Export>validate_systemd_unit_name</Export>
+        <Export>validate_scheduled_task_uri</Export>
+      </Exports>
+    </M-KRAIT-PLATFORM>
+    <M-KRAIT-TELEMETRY>
+      <Role>domain</Role>
+      <Layer>core</Layer>
+      <Summary>Live process sampling, app-level grouping, sustained resource-hog detection, heavy disk-writer extraction, and honest hardware/S.M.A.R.T./battery/sleep-blocker aggregation.</Summary>
+      <Path>crates/krait-telemetry</Path>
+      <Exports>
+        <Export>HogThresholds</Export>
+        <Export>ProcessSnapshot</Export>
+        <Export>ProcessMonitor</Export>
+        <Export>collect_hardware_health</Export>
+      </Exports>
+    </M-KRAIT-TELEMETRY>
+    <M-KRAIT-REMEDIATION>
+      <Role>domain</Role>
+      <Layer>core</Layer>
+      <Summary>Allowlisted safe cache preview/cleanup with opt-in Docker prune, parallel disk map and mtime stale hunter, 3-stage BLAKE3 duplicate finder, guarded Trash/permanent deletion, safe ProcessController, and reversible StartupAuditor.</Summary>
+      <Path>crates/krait-remediation</Path>
+      <Exports>
+        <Export>DEV_CACHE_MIN_BYTES</Export>
+        <Export>CacheTargetEntry</Export>
+        <Export>CacheTargetConfig</Export>
+        <Export>DockerProbe</Export>
+        <Export>NativeDockerProbe</Export>
+        <Export>preview_safe_caches</Export>
+        <Export>apply_safe_caches</Export>
+        <Export>DiskScanOptions</Export>
+        <Export>DiskScanReport</Export>
+        <Export>scan_disk_and_stale</Export>
+        <Export>DuplicateOptions</Export>
+        <Export>find_exact_duplicates</Export>
+        <Export>execute_user_file_cleanup</Export>
+        <Export>ProcessController</Export>
+        <Export>StartupAuditor</Export>
+      </Exports>
+    </M-KRAIT-REMEDIATION>
+    <M-KRAIT-ELEVATE>
+      <Role>service</Role>
+      <Layer>security</Layer>
+      <Summary>Minimal one-shot privileged sidecar enforcing size/schema/non-symlink/uid/O_NONBLOCK file exchange and strict allowlisted ElevatedRequest dispatch.</Summary>
+      <Path>crates/krait-elevate</Path>
+      <Exports>
+        <Export>MAX_REQUEST_BYTES</Export>
+        <Export>parse_request_bytes</Export>
+        <Export>handle_request</Export>
+        <Export>run_file_exchange</Export>
+      </Exports>
+    </M-KRAIT-ELEVATE>
+    <M-KRAIT-CLI>
+      <Role>entrypoint</Role>
+      <Layer>interface</Layer>
+      <Summary>Thin 4-language cross-platform CLI exposing clean, disk, processes, startup, and health subcommands with human-readable and --json output modes.</Summary>
+      <Path>crates/krait-cli</Path>
+      <Exports>
+        <Export>krait</Export>
+      </Exports>
+    </M-KRAIT-CLI>
+    <M-KRAIT-APP-TAURI>
+      <Role>entrypoint</Role>
+      <Layer>interface</Layer>
+      <Summary>Unprivileged Tauri 2 desktop host (excluded from root workspace) providing hardened CSP/capabilities, managed AppState, typed IPC commands, frozen-exit close confirmation, and staged krait-elevate sidecar bundling.</Summary>
+      <Path>app/src-tauri</Path>
+      <Exports>
+        <Export>run</Export>
+        <Export>AppState</Export>
+        <Export>ApiError</Export>
+      </Exports>
+    </M-KRAIT-APP-TAURI>
+    <M-KRAIT-APP-UI>
+      <Role>ui</Role>
+      <Layer>interface</Layer>
+      <Summary>React 19, TypeScript, Tailwind CSS, TanStack Table/Virtual, and react-i18next 4-language desktop UI covering Overview, Storage &amp; Cleanup, Processes &amp; Speed, Startup, Hardware &amp; Power, and Settings.</Summary>
+      <Path>app</Path>
+      <Exports>
+        <Export>App</Export>
+        <Export>kraitApi</Export>
+        <Export>SUPPORTED_LOCALES</Export>
+        <Export>formatLocalizedText</Export>
+      </Exports>
+    </M-KRAIT-APP-UI>
   </GD-MAIN>
 </GraceGraphDocument>
