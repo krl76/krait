@@ -1927,6 +1927,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "krait-ipc"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "krait-common",
+ "krait-platform",
+ "libc",
+ "serde",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
 name = "krait-platform"
 version = "0.1.0"
 dependencies = [

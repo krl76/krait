@@ -1,0 +1,29 @@
+[package]
+name = "krait-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ACL-protected local JSON-RPC IPC transport, server, client, and transparent daemon elevation launcher for Krait."
+
+[dependencies]
+blake3.workspace = true
+hex.workspace = true
+krait-common = { path = "../krait-common" }
+krait-platform = { path = "../krait-platform" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

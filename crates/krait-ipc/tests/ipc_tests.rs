@@ -1,0 +1,512 @@
+//! Integration tests for `krait-ipc`: framing safety, strict serde, OS ACL transport,
+//! server/client roundtrip + clean shutdown, and `DaemonElevationLauncher` fallback.
+
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+use krait_common::error::{KraitError, KraitResult};
+use krait_common::guard::{DaemonMode, DaemonStatus, SmartProfile};
+use krait_common::models::SmartHealth;
+use krait_ipc::client::{DaemonElevationLauncher, IpcClient};
+use krait_ipc::protocol::{IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, read_frame, write_frame};
+use krait_ipc::server::{IpcHandler, IpcServer};
+use krait_ipc::transport::default_ipc_endpoint;
+use krait_platform::traits::ElevationLauncher;
+
+fn unique_test_id(label: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{label}-{}-{:x}", std::process::id(), nanos & 0xffff_ffff)
+}
+
+fn test_endpoint(label: &str) -> (Option<PathBuf>, String) {
+    let id = unique_test_id(label);
+    #[cfg(unix)]
+    {
+        // Keep path concise to stay safely below macOS's 104-byte `sun_path` limit on CI.
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("kipc-{id}"));
+        let endpoint = default_ipc_endpoint(&dir);
+        (Some(dir), endpoint)
+    }
+    #[cfg(windows)]
+    {
+        let endpoint = format!(r"\\.\pipe\kraitd-test-{id}");
+        (None, endpoint)
+    }
+}
+
+struct MockHandler {
+    endpoint: String,
+    profile: Mutex<SmartProfile>,
+    return_safety_error_on_elevated: AtomicBool,
+}
+
+impl MockHandler {
+    fn new(endpoint: String) -> Self {
+        Self {
+            endpoint,
+            profile: Mutex::new(SmartProfile::Standard),
+            return_safety_error_on_elevated: AtomicBool::new(false),
+        }
+    }
+
+    fn current_status(&self) -> DaemonStatus {
+        let profile = self
+            .profile
+            .lock()
+            .map(|p| *p)
+            .unwrap_or(SmartProfile::Standard);
+        DaemonStatus {
+            mode: DaemonMode::Session,
+            running: true,
+            service_installed: false,
+            pid: Some(std::process::id()),
+            profile,
+            ipc_endpoint: self.endpoint.clone(),
+            uptime_secs: 42,
+        }
+    }
+}
+
+impl IpcHandler for MockHandler {
+    fn handle(&self, req: IpcRequest) -> IpcResponse {
+        match req {
+            IpcRequest::Ping => IpcResponse::Pong {
+                status: self.current_status(),
+            },
+            IpcRequest::GetStatus => IpcResponse::Status {
+                status: self.current_status(),
+            },
+            IpcRequest::SetProfile { profile } => {
+                if let Ok(mut guard) = self.profile.lock() {
+                    *guard = profile;
+                }
+                IpcResponse::Ack
+            }
+            IpcRequest::GetTimeline { .. } => IpcResponse::Timeline {
+                samples: Vec::new(),
+                spikes: Vec::new(),
+            },
+            IpcRequest::ListIdleTrapFindings { .. } => IpcResponse::IdleTrapFindings {
+                findings: Vec::new(),
+            },
+            IpcRequest::AuditTampering => IpcResponse::TamperFindings {
+                findings: Vec::new(),
+            },
+            IpcRequest::RunElevated { request } => {
+                if self.return_safety_error_on_elevated.load(Ordering::Acquire) {
+                    return IpcResponse::Error {
+                        code: "safety_violation".to_string(),
+                        message: "protected system process".to_string(),
+                    };
+                }
+                match request {
+                    ElevatedRequest::QuerySmart => IpcResponse::Elevated {
+                        response: ElevatedResponse::Smart {
+                            items: vec![SmartHealth {
+                                device_id: "daemon-nvme0".to_string(),
+                                model: "Daemon SMART Disk".to_string(),
+                                healthy: true,
+                                temperature_celsius: Some(36),
+                                wear_percent_used: Some(4),
+                                power_on_hours: Some(120),
+                                media_errors: Some(0),
+                            }],
+                        },
+                    },
+                    _ => IpcResponse::Elevated {
+                        response: ElevatedResponse::ProcessControlled,
+                    },
+                }
+            }
+            IpcRequest::Shutdown => IpcResponse::Ack,
+        }
+    }
+}
+
+struct MockFallbackElevation {
+    calls: AtomicUsize,
+}
+
+impl MockFallbackElevation {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::Acquire)
+    }
+}
+
+impl ElevationLauncher for MockFallbackElevation {
+    fn run_elevated(&self, _req: &ElevatedRequest) -> KraitResult<ElevatedResponse> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        Ok(ElevatedResponse::Smart {
+            items: vec![SmartHealth {
+                device_id: "fallback-nvme0".to_string(),
+                model: "Fallback Sidecar Disk".to_string(),
+                healthy: true,
+                temperature_celsius: Some(39),
+                wear_percent_used: Some(7),
+                power_on_hours: Some(250),
+                media_errors: Some(0),
+            }],
+        })
+    }
+}
+
+#[test]
+fn test_frame_protocol_rejects_oversized_and_truncated_frames_without_allocating() {
+    // Length prefix u32::MAX must be rejected before allocating (no OOM/panic).
+    let mut max_u32_reader = Cursor::new(u32::MAX.to_be_bytes().to_vec());
+    let err = read_frame(&mut max_u32_reader).expect_err("u32::MAX length must be rejected");
+    assert!(
+        matches!(err, KraitError::InvalidInput(_)),
+        "expected InvalidInput, got {err:?}"
+    );
+
+    // Length prefix MAX_IPC_FRAME_BYTES + 1 must be rejected before allocating.
+    let over_limit = (MAX_IPC_FRAME_BYTES as u32) + 1;
+    let mut over_limit_reader = Cursor::new(over_limit.to_be_bytes().to_vec());
+    let err =
+        read_frame(&mut over_limit_reader).expect_err("MAX_IPC_FRAME_BYTES + 1 must be rejected");
+    assert!(
+        matches!(err, KraitError::InvalidInput(_)),
+        "expected InvalidInput, got {err:?}"
+    );
+
+    // Zero-length frame must be rejected on both read and write.
+    let mut zero_reader = Cursor::new(0u32.to_be_bytes().to_vec());
+    assert!(matches!(
+        read_frame(&mut zero_reader),
+        Err(KraitError::InvalidInput(_))
+    ));
+    let mut out = Vec::new();
+    assert!(matches!(
+        write_frame(&mut out, &[]),
+        Err(KraitError::InvalidInput(_))
+    ));
+    let oversized_payload = vec![b'x'; MAX_IPC_FRAME_BYTES + 1];
+    assert!(matches!(
+        write_frame(&mut out, &oversized_payload),
+        Err(KraitError::InvalidInput(_))
+    ));
+
+    // Truncated payload must return clean InvalidInput without panic.
+    let mut truncated_payload = Vec::new();
+    truncated_payload.extend_from_slice(&128u32.to_be_bytes());
+    truncated_payload.extend_from_slice(b"short");
+    let mut truncated_reader = Cursor::new(truncated_payload);
+    let err = read_frame(&mut truncated_reader).expect_err("truncated payload must fail");
+    assert!(
+        matches!(err, KraitError::InvalidInput(_)),
+        "expected InvalidInput, got {err:?}"
+    );
+
+    // Truncated header must also return clean InvalidInput.
+    let mut short_header_reader = Cursor::new(vec![0u8, 1u8]);
+    let err = read_frame(&mut short_header_reader).expect_err("truncated header must fail");
+    assert!(
+        matches!(err, KraitError::InvalidInput(_)),
+        "expected InvalidInput, got {err:?}"
+    );
+
+    // Valid roundtrip must succeed verbatim.
+    let payload = br#"{"method":"Ping"}"#;
+    let mut wire = Vec::new();
+    write_frame(&mut wire, payload).expect("valid frame write must succeed");
+    let mut valid_reader = Cursor::new(wire);
+    let decoded = read_frame(&mut valid_reader).expect("valid frame read must succeed");
+    assert_eq!(decoded, payload);
+}
+
+#[test]
+fn test_ipc_request_strict_serde_rejects_unknown_fields_on_unit_and_struct_variants() {
+    let invalid_cases = [
+        r#"{"method":"Ping","extra":1}"#,
+        r#"{"method":"GetStatus","extra":true}"#,
+        r#"{"method":"AuditTampering","unknown":"val"}"#,
+        r#"{"method":"Shutdown","force":true}"#,
+        r#"{"method":"SetProfile","profile":"AfkGuard","extra":1}"#,
+        r#"{"method":"GetTimeline","window_secs":3600,"extra":1}"#,
+        r#"{"method":"ListIdleTrapFindings","limit":10,"extra":1}"#,
+        r#"{"method":"RunElevated","request":{"type":"QuerySmart"},"extra":1}"#,
+        r#"{"method":"RunElevated","request":{"type":"QuerySmart","extra":1}}"#,
+        r#"{"method":"Ping","method":"Ping"}"#,
+        r#"{"method":"SetProfile","profile":"Standard","profile":"AfkGuard"}"#,
+        r#"{"method":"RunElevated","request":{"type":"QuerySmart","type":"QuerySmart"}}"#,
+        r#"{"method":"UnknownMethod"}"#,
+        r#"{}"#,
+    ];
+
+    for raw in invalid_cases {
+        let parsed: Result<IpcRequest, _> = serde_json::from_str(raw);
+        assert!(
+            parsed.is_err(),
+            "expected strict IpcRequest deserialization to reject: {raw}"
+        );
+    }
+
+    // Valid roundtrips for unit and struct variants.
+    let valid_cases = [
+        IpcRequest::Ping,
+        IpcRequest::GetStatus,
+        IpcRequest::SetProfile {
+            profile: SmartProfile::AfkGuard,
+        },
+        IpcRequest::GetTimeline { window_secs: 86400 },
+        IpcRequest::ListIdleTrapFindings { limit: 25 },
+        IpcRequest::AuditTampering,
+        IpcRequest::RunElevated {
+            request: ElevatedRequest::QuerySmart,
+        },
+        IpcRequest::Shutdown,
+    ];
+
+    for req in valid_cases {
+        let encoded = serde_json::to_string(&req).expect("IpcRequest serialization must work");
+        let decoded: IpcRequest =
+            serde_json::from_str(&encoded).expect("valid IpcRequest must deserialize");
+        assert_eq!(decoded, req);
+    }
+}
+
+#[test]
+fn test_ipc_server_client_roundtrip_and_clean_shutdown() {
+    let (temp_dir, endpoint) = test_endpoint("roundtrip");
+
+    // Verify default_ipc_endpoint produces a valid local endpoint.
+    let sample_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("krait-ipc-default-check");
+    let default_ep = default_ipc_endpoint(&sample_dir);
+    #[cfg(windows)]
+    assert!(
+        default_ep.starts_with(r"\\.\pipe\kraitd-"),
+        "unexpected Windows default endpoint: {default_ep}"
+    );
+    #[cfg(unix)]
+    assert!(
+        default_ep.ends_with("kraitd.sock"),
+        "unexpected Unix default endpoint: {default_ep}"
+    );
+
+    let server = IpcServer::bind(&endpoint).expect("IpcServer::bind must succeed");
+
+    // Second bind on an active endpoint must fail (anti-squatting / exclusive bind).
+    assert!(
+        IpcServer::bind(&endpoint).is_err(),
+        "second bind on active endpoint must fail"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sock_meta = std::fs::symlink_metadata(&endpoint).expect("socket must exist");
+        assert_eq!(sock_meta.permissions().mode() & 0o777, 0o600);
+        if let Some(dir) = &temp_dir {
+            let dir_meta = std::fs::symlink_metadata(dir).expect("parent dir must exist");
+            assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    let handler = Arc::new(MockHandler::new(endpoint.clone()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server_shutdown = Arc::clone(&shutdown);
+    let server_handle =
+        thread::spawn(move || server.serve_until_shutdown(handler, server_shutdown));
+
+    let client = IpcClient::new(endpoint.clone()).with_timeout(Duration::from_secs(5));
+
+    // Ping
+    let pong = client
+        .call(&IpcRequest::Ping)
+        .expect("Ping call must succeed");
+    match pong {
+        IpcResponse::Pong { status } => {
+            assert!(status.running);
+            assert_eq!(status.profile, SmartProfile::Standard);
+        }
+        other => panic!("expected Pong, got {other:?}"),
+    }
+
+    // SetProfile -> GetStatus reflects change
+    let ack = client
+        .call(&IpcRequest::SetProfile {
+            profile: SmartProfile::AfkGuard,
+        })
+        .expect("SetProfile call must succeed");
+    assert_eq!(ack, IpcResponse::Ack);
+
+    let status_resp = client
+        .call(&IpcRequest::GetStatus)
+        .expect("GetStatus call must succeed");
+    match status_resp {
+        IpcResponse::Status { status } => assert_eq!(status.profile, SmartProfile::AfkGuard),
+        other => panic!("expected Status, got {other:?}"),
+    }
+
+    // RunElevated
+    let elevated_resp = client
+        .call(&IpcRequest::RunElevated {
+            request: ElevatedRequest::QuerySmart,
+        })
+        .expect("RunElevated call must succeed");
+    match elevated_resp {
+        IpcResponse::Elevated {
+            response: ElevatedResponse::Smart { items },
+        } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].device_id, "daemon-nvme0");
+        }
+        other => panic!("expected Elevated::Smart, got {other:?}"),
+    }
+
+    // Shutdown
+    let shutdown_resp = client
+        .call(&IpcRequest::Shutdown)
+        .expect("Shutdown call must succeed");
+    assert_eq!(shutdown_resp, IpcResponse::Ack);
+
+    server_handle
+        .join()
+        .expect("server thread must not panic")
+        .expect("server must exit cleanly");
+    assert!(shutdown.load(Ordering::Acquire));
+
+    #[cfg(unix)]
+    {
+        assert!(
+            !std::path::Path::new(&endpoint).exists(),
+            "Unix socket file must be removed on clean shutdown"
+        );
+    }
+
+    if let Some(dir) = temp_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn test_ipc_server_exits_promptly_on_external_shutdown_flag() {
+    let (temp_dir, endpoint) = test_endpoint("extstop");
+    let server = IpcServer::bind(&endpoint).expect("IpcServer::bind must succeed");
+    let handler = Arc::new(MockHandler::new(endpoint.clone()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server_shutdown = Arc::clone(&shutdown);
+    let server_handle =
+        thread::spawn(move || server.serve_until_shutdown(handler, server_shutdown));
+
+    // Give the server a brief moment to enter the accept wait, then trigger external shutdown.
+    thread::sleep(Duration::from_millis(50));
+    let started = std::time::Instant::now();
+    shutdown.store(true, Ordering::Release);
+
+    server_handle
+        .join()
+        .expect("server thread must not panic")
+        .expect("server must exit cleanly on external shutdown");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "server should exit promptly on external shutdown flag"
+    );
+
+    #[cfg(unix)]
+    assert!(
+        !std::path::Path::new(&endpoint).exists(),
+        "Unix socket file must be cleaned up on drop"
+    );
+
+    if let Some(dir) = temp_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn test_daemon_elevation_launcher_uses_ipc_when_up_and_falls_back_when_offline() {
+    let (temp_dir, endpoint) = test_endpoint("elev");
+
+    let server = IpcServer::bind(&endpoint).expect("IpcServer::bind must succeed");
+    let handler = Arc::new(MockHandler::new(endpoint.clone()));
+    let handler_ref = Arc::clone(&handler);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server_shutdown = Arc::clone(&shutdown);
+    let server_handle =
+        thread::spawn(move || server.serve_until_shutdown(handler_ref, server_shutdown));
+
+    let fallback = Arc::new(MockFallbackElevation::new());
+    let launcher = DaemonElevationLauncher {
+        ipc_endpoint: endpoint.clone(),
+        fallback: Arc::clone(&fallback) as Arc<dyn ElevationLauncher>,
+    };
+
+    // 1. Daemon is UP -> dispatches via IPC, fallback is NOT invoked.
+    let resp = launcher
+        .run_elevated(&ElevatedRequest::QuerySmart)
+        .expect("elevated call via running daemon must succeed");
+    match resp {
+        ElevatedResponse::Smart { items } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].device_id, "daemon-nvme0");
+        }
+        other => panic!("expected daemon SMART response, got {other:?}"),
+    }
+    assert_eq!(
+        fallback.call_count(),
+        0,
+        "fallback must NOT run while daemon is reachable"
+    );
+
+    // 2. Daemon returns a valid SafetyViolation error -> MUST NOT fall back!
+    handler
+        .return_safety_error_on_elevated
+        .store(true, Ordering::Release);
+    let err = launcher
+        .run_elevated(&ElevatedRequest::QuerySmart)
+        .expect_err("SafetyViolation from daemon must propagate as error");
+    assert!(
+        matches!(err, KraitError::SafetyViolation { .. }),
+        "expected SafetyViolation, got {err:?}"
+    );
+    assert_eq!(
+        fallback.call_count(),
+        0,
+        "fallback must NOT run on valid daemon SafetyViolation error"
+    );
+
+    // 3. Shut down daemon cleanly -> subsequent call MUST fall back to sidecar launcher.
+    let client = IpcClient::new(endpoint.clone());
+    assert_eq!(
+        client
+            .call(&IpcRequest::Shutdown)
+            .expect("Shutdown must succeed"),
+        IpcResponse::Ack
+    );
+    server_handle
+        .join()
+        .expect("server thread must not panic")
+        .expect("server must shut down cleanly");
+
+    let fallback_resp = launcher
+        .run_elevated(&ElevatedRequest::QuerySmart)
+        .expect("offline daemon must cleanly fall back to sidecar launcher");
+    match fallback_resp {
+        ElevatedResponse::Smart { items } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].device_id, "fallback-nvme0");
+        }
+        other => panic!("expected fallback SMART response, got {other:?}"),
+    }
+    assert_eq!(fallback.call_count(), 1);
+
+    if let Some(dir) = temp_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
