@@ -177,13 +177,17 @@ impl ClipperDetector {
             return None;
         };
 
-        let digest = sha256_zeroizing(trimmed.as_bytes());
+        let digest = sha256_zeroizing_for_asset(asset, trimmed.as_bytes());
         let redacted = redact_address(trimmed);
 
-        if let Some(prev) = &self.last {
+        if let Some(prev) = self.last.as_mut() {
             if *prev.sha256_digest == *digest {
-                // Identical address still in clipboard: preserve original `seen_ms` so polling
-                // loops neither suppress fast swaps nor false-positive after the window expires.
+                // Identical address still in clipboard: preserve original `seen_ms` during
+                // forward polling, but clamp on clock rollback so a subsequent genuine swap
+                // is not ignored until the clock catches up.
+                if now_unix_ms < prev.seen_ms {
+                    prev.seen_ms = now_unix_ms;
+                }
                 return None;
             }
 
@@ -231,11 +235,19 @@ impl ClipperDetector {
     }
 }
 
+#[derive(Debug, Clone)]
+struct WatchedRootEntry {
+    raw: PathBuf,
+    raw_norm: String,
+    canonical_norm: String,
+}
+
 /// Opt-in filesystem watcher alerting on create/modify/remove activity inside user-selected
 /// sensitive directories.
 ///
 /// Watches ONLY existing non-symlink directories and joins its worker thread cleanly on
-/// [`Self::stop`] or [`Drop`].
+/// [`Self::stop`] or [`Drop`]. If no valid directories remain after filtering, no OS watcher
+/// or worker thread is spawned.
 pub struct SensitiveFolderWatcher {
     stop: Arc<AtomicBool>,
     watched_roots: Vec<PathBuf>,
@@ -250,6 +262,38 @@ impl SensitiveFolderWatcher {
     where
         F: Fn(SensitiveFolderAlert) + Send + Sync + 'static,
     {
+        let mut root_entries: Vec<WatchedRootEntry> = Vec::new();
+        let mut seen_canonical: HashSet<String> = HashSet::new();
+
+        for dir in roots {
+            let Ok(meta) = fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+                continue;
+            }
+            let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            let canonical_norm = normalize_path_for_match(&canonical);
+            if !seen_canonical.insert(canonical_norm.clone()) {
+                continue;
+            }
+            let raw_norm = normalize_path_for_match(&dir);
+            root_entries.push(WatchedRootEntry {
+                raw: dir,
+                raw_norm,
+                canonical_norm,
+            });
+        }
+
+        if root_entries.is_empty() {
+            return Ok(Self {
+                stop: Arc::new(AtomicBool::new(true)),
+                watched_roots: Vec::new(),
+                watcher: None,
+                worker: None,
+            });
+        }
+
         let on_alert: Arc<dyn Fn(SensitiveFolderAlert) + Send + Sync> = Arc::new(on_alert);
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<(&'static str, PathBuf)>();
@@ -276,38 +320,24 @@ impl SensitiveFolderWatcher {
             )))
         })?;
 
-        let mut watched_roots: Vec<PathBuf> = Vec::new();
-        let mut seen_roots: HashSet<String> = HashSet::new();
-
-        for dir in roots {
-            let Ok(meta) = fs::symlink_metadata(&dir) else {
-                continue;
-            };
-            if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
-                continue;
-            }
-            let dedup_key = normalize_path_for_match(&dir);
-            if !seen_roots.insert(dedup_key) {
-                continue;
-            }
+        for entry in &root_entries {
             watcher
-                .watch(&dir, RecursiveMode::Recursive)
+                .watch(&entry.raw, RecursiveMode::Recursive)
                 .map_err(|err| {
                     KraitError::Io(std::io::Error::other(format!(
                         "failed to watch sensitive directory {}: {err}",
-                        dir.display()
+                        entry.raw.display()
                     )))
                 })?;
-            watched_roots.push(dir);
         }
 
-        let worker_roots = watched_roots.clone();
+        let watched_roots: Vec<PathBuf> = root_entries.iter().map(|e| e.raw.clone()).collect();
         let worker_stop = Arc::clone(&stop);
         let worker_cb = Arc::clone(&on_alert);
         let worker = thread::Builder::new()
             .name("krait-privacy-fs".to_owned())
             .spawn(move || {
-                run_sensitive_folder_worker(&rx, &worker_stop, &worker_roots, &*worker_cb);
+                run_sensitive_folder_worker(&rx, &worker_stop, &root_entries, &*worker_cb);
             })
             .map_err(KraitError::Io)?;
 
@@ -317,6 +347,12 @@ impl SensitiveFolderWatcher {
             watcher: Some(watcher),
             worker: Some(worker),
         })
+    }
+
+    /// Returns `true` when an active OS watcher and worker thread are running.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.watcher.is_some() && self.worker.is_some() && !self.stop.load(Ordering::Acquire)
     }
 
     /// Returns the validated non-symlink directories currently being watched.
@@ -363,7 +399,7 @@ impl fmt::Debug for SensitiveFolderWatcher {
 fn run_sensitive_folder_worker(
     rx: &mpsc::Receiver<(&'static str, PathBuf)>,
     stop: &AtomicBool,
-    watched_roots: &[PathBuf],
+    watched_roots: &[WatchedRootEntry],
     on_alert: &(dyn Fn(SensitiveFolderAlert) + Send + Sync),
 ) {
     let mut seq = 0_u64;
@@ -405,23 +441,34 @@ fn run_sensitive_folder_worker(
     }
 }
 
-fn resolve_watched_root(touched_path: &Path, watched_roots: &[PathBuf]) -> PathBuf {
-    let touched_norm = normalize_path_for_match(touched_path);
+fn path_matches_prefix(candidate_norm: &str, prefix_norm: &str) -> bool {
+    candidate_norm == prefix_norm
+        || candidate_norm
+            .strip_prefix(prefix_norm)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn resolve_watched_root(touched_path: &Path, watched_roots: &[WatchedRootEntry]) -> PathBuf {
+    let touched_raw_norm = normalize_path_for_match(touched_path);
+    let touched_canon_norm = fs::canonicalize(touched_path)
+        .ok()
+        .map(|p| normalize_path_for_match(&p));
     let mut best: Option<(usize, &PathBuf)> = None;
 
-    for root in watched_roots {
-        let root_norm = normalize_path_for_match(root);
-        let matches = touched_norm == root_norm
-            || touched_norm
-                .strip_prefix(&root_norm)
-                .is_some_and(|rest| rest.starts_with('/'));
-        if matches && best.is_none_or(|(best_len, _)| root_norm.len() > best_len) {
-            best = Some((root_norm.len(), root));
+    for entry in watched_roots {
+        for root_prefix in [entry.raw_norm.as_str(), entry.canonical_norm.as_str()] {
+            let matched = path_matches_prefix(&touched_raw_norm, root_prefix)
+                || touched_canon_norm
+                    .as_deref()
+                    .is_some_and(|canon| path_matches_prefix(canon, root_prefix));
+            if matched && best.is_none_or(|(best_len, _)| root_prefix.len() > best_len) {
+                best = Some((root_prefix.len(), &entry.raw));
+            }
         }
     }
 
     best.map(|(_, r)| r.clone())
-        .or_else(|| watched_roots.first().cloned())
+        .or_else(|| watched_roots.first().map(|e| e.raw.clone()))
         .or_else(|| touched_path.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| touched_path.to_path_buf())
 }
@@ -513,9 +560,15 @@ fn deterministic_folder_alert_id(
     format!("folder-{detected_unix_secs}-{short}")
 }
 
-fn sha256_zeroizing(bytes: &[u8]) -> Zeroizing<[u8; 32]> {
+fn sha256_zeroizing_for_asset(asset: CryptoAssetKind, bytes: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut hasher = Sha256::new();
-    hasher.update(bytes);
+    if asset == CryptoAssetKind::Ethereum {
+        for &b in bytes {
+            hasher.update([b.to_ascii_lowercase()]);
+        }
+    } else {
+        hasher.update(bytes);
+    }
     let mut out = Zeroizing::new([0_u8; 32]);
     out.copy_from_slice(&hasher.finalize());
     out

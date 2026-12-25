@@ -467,14 +467,31 @@ fn test_clipper_detector_catches_fast_swap_redacts_addresses_and_avoids_false_po
         "backward timestamp must not trigger clipper alert"
     );
 
+    // Ethereum EIP-55 mixed-case vs all-lowercase is the same address -> NO false positive.
+    let eth_orig_lower = eth_orig.to_ascii_lowercase();
+    assert!(detector.observe(Some(eth_orig), 55_000).is_none());
+    assert!(
+        detector.observe(Some(&eth_orig_lower), 55_200).is_none(),
+        "Ethereum EIP-55 mixed-case vs lowercase normalization must NOT false-positive"
+    );
+
+    // Same-digest clock rollback clamps seen_ms so a subsequent genuine swap still fires.
+    assert!(detector.observe(Some(btc_orig), 70_000).is_none());
+    assert!(detector.observe(Some(btc_orig), 65_000).is_none());
+    let rollback_alert = detector
+        .observe(Some(btc_swap), 65_300)
+        .unwrap_or_else(|| panic!("expected ClipperAlert after same-digest clock rollback"));
+    assert_eq!(rollback_alert.asset, CryptoAssetKind::Bitcoin);
+    assert_eq!(rollback_alert.swap_latency_ms, 300);
+
     // Owned transient helper zeroizes caller buffer and catches rapid swap.
     assert!(
         detector
-            .observe_owned(Some(eth_orig.to_owned()), 60_000)
+            .observe_owned(Some(eth_orig.to_owned()), 80_000)
             .is_none()
     );
     let owned_alert = detector
-        .observe_owned(Some(eth_swap.to_owned()), 60_250)
+        .observe_owned(Some(eth_swap.to_owned()), 80_250)
         .unwrap_or_else(|| panic!("expected ClipperAlert from observe_owned"));
     assert_eq!(owned_alert.asset, CryptoAssetKind::Ethereum);
     assert_eq!(owned_alert.swap_latency_ms, 250);
@@ -566,4 +583,92 @@ fn test_sensitive_folder_watcher_detects_write_and_stops_cleanly() {
         count_after_stop, count_later,
         "stopped watcher must emit zero alerts"
     );
+}
+
+#[test]
+fn test_sensitive_folder_watcher_empty_filtered_roots_spawns_nothing_and_two_root_attribution() {
+    let temp = tempfile::Builder::new()
+        .prefix("krait-privacy-multi-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+
+    let missing_dir = temp.path().join("nonexistent_dir");
+    let plain_file = temp.path().join("plain.txt");
+    fs::write(&plain_file, b"plain").unwrap_or_else(|e| panic!("write file failed: {e}"));
+
+    // (a) Empty / fully-filtered roots must NOT spawn an OS watcher or worker thread.
+    let empty_watcher = SensitiveFolderWatcher::start(Vec::new(), |_| {})
+        .unwrap_or_else(|e| panic!("empty start failed: {e}"));
+    assert!(empty_watcher.watched_roots().is_empty());
+    assert!(
+        !empty_watcher.is_active(),
+        "empty roots must not spawn watcher or worker thread"
+    );
+    empty_watcher.stop();
+
+    let filtered_watcher = SensitiveFolderWatcher::start(vec![missing_dir, plain_file], |_| {})
+        .unwrap_or_else(|e| panic!("filtered start failed: {e}"));
+    assert!(filtered_watcher.watched_roots().is_empty());
+    assert!(
+        !filtered_watcher.is_active(),
+        "fully-filtered roots must not spawn watcher or worker thread"
+    );
+    filtered_watcher.stop();
+
+    // (b) 2-root attribution + canonical deduplication (`root_a/./` vs `root_a`).
+    let root_a = temp.path().join("root_a");
+    let root_b = temp.path().join("root_b");
+    fs::create_dir_all(&root_a).unwrap_or_else(|e| panic!("mkdir root_a failed: {e}"));
+    fs::create_dir_all(&root_b).unwrap_or_else(|e| panic!("mkdir root_b failed: {e}"));
+    let root_a_alias = root_a.join(".");
+
+    let alerts: Arc<Mutex<Vec<SensitiveFolderAlert>>> = Arc::new(Mutex::new(Vec::new()));
+    let alerts_cb = Arc::clone(&alerts);
+    let watcher = SensitiveFolderWatcher::start(
+        vec![root_a.clone(), root_a_alias, root_b.clone()],
+        move |alert| {
+            if let Ok(mut guard) = alerts_cb.lock() {
+                guard.push(alert);
+            }
+        },
+    )
+    .unwrap_or_else(|e| panic!("2-root watcher start failed: {e}"));
+
+    assert!(watcher.is_active());
+    assert_eq!(
+        watcher.watched_roots(),
+        &[root_a.clone(), root_b.clone()],
+        "canonical alias `root_a/.` must deduplicate against `root_a`"
+    );
+
+    std::thread::sleep(Duration::from_millis(100));
+
+    let file_in_b = root_b.join("wallet_b.dat");
+    fs::write(&file_in_b, b"synthetic wallet b bytes")
+        .unwrap_or_else(|e| panic!("write root_b fixture failed: {e}"));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut found_b: Option<SensitiveFolderAlert> = None;
+    while Instant::now() < deadline {
+        if let Ok(guard) = alerts.lock()
+            && let Some(alert) = guard.iter().find(|a| {
+                a.touched_path.file_name().and_then(|n| n.to_str()) == Some("wallet_b.dat")
+            })
+        {
+            found_b = Some(alert.clone());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let alert_b = found_b.unwrap_or_else(|| {
+        let seen = alerts.lock().map(|g| g.clone()).unwrap_or_default();
+        panic!("expected alert for root_b/wallet_b.dat; got: {seen:?}");
+    });
+    assert_eq!(
+        alert_b.watched_root, root_b,
+        "event in second watched root must attribute to root_b, not root_a"
+    );
+
+    watcher.stop();
 }
