@@ -11,17 +11,23 @@ repository = "https://github.com/krl76/krait"
 
 [workspace.dependencies]
 anyhow = "1"
+base64 = "0.23"
 blake3 = "1.8"
 clap = { version = "4", features = ["derive"] }
 fastbloom = "0.17"
+flate2 = "1.1"
+goblin = "0.10"
 hex = "0.4"
 jwalk = "0.9"
+rayon = "1.12"
 redb = "5"
 rusqlite = { version = "0.37", features = ["bundled"] }
 same-file = "1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 yara-x = "1.25"
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
