@@ -25,6 +25,7 @@ import { formatErrorDetail } from "../utils/format";
 interface SettingsPageProps {
   settings: AppSettings;
   macosFdaStatus: boolean | null;
+  daemonStatus?: DaemonStatus;
   onSettingsChange: (next: AppSettings) => Promise<void> | void;
   onOpenMacosFdaSettings: () => Promise<void> | void;
   onDaemonStatusChange?: (status: DaemonStatus) => void;
@@ -58,6 +59,7 @@ function parsePositiveInt(raw: string, max: number): number | null {
 export function SettingsPage({
   settings,
   macosFdaStatus,
+  daemonStatus: externalDaemonStatus,
   onSettingsChange,
   onOpenMacosFdaSettings,
   onDaemonStatusChange,
@@ -85,10 +87,15 @@ export function SettingsPage({
   const [appInfoError, setAppInfoError] = useState<string | null>(null);
 
   // Wave 3A: Background Guard (`kraitd`) settings & lifecycle state
-  const [guardSettings, setGuardSettings] = useState<GuardSettings>(
-    DEFAULT_GUARD_SETTINGS,
-  );
-  const [daemonStatus, setDaemonStatus] = useState<DaemonStatus | null>(null);
+  const [guardSettings, setGuardSettings] = useState<GuardSettings>(() => ({
+    ...DEFAULT_GUARD_SETTINGS,
+    daemon_mode: externalDaemonStatus?.mode ?? DEFAULT_GUARD_SETTINGS.daemon_mode,
+    active_profile:
+      externalDaemonStatus?.profile ?? DEFAULT_GUARD_SETTINGS.active_profile,
+  }));
+  const [localDaemonStatus, setLocalDaemonStatus] =
+    useState<DaemonStatus | null>(null);
+  const daemonStatus = externalDaemonStatus ?? localDaemonStatus;
   const [idleSecsInput, setIdleSecsInput] = useState(
     String(DEFAULT_GUARD_SETTINGS.idle_threshold_secs),
   );
@@ -154,7 +161,11 @@ export function SettingsPage({
       .getGuardSettings?.()
       .then((loaded) => {
         if (active) {
-          setGuardSettings(loaded);
+          setGuardSettings((prev) => ({
+            ...loaded,
+            active_profile: externalDaemonStatus?.profile ?? loaded.active_profile ?? prev.active_profile,
+            daemon_mode: externalDaemonStatus?.mode ?? loaded.daemon_mode ?? prev.daemon_mode,
+          }));
           setIdleSecsInput(String(loaded.idle_threshold_secs));
           setIdleCpuInput(String(loaded.idle_cpu_threshold));
           setIdleGpuInput(String(loaded.idle_gpu_threshold));
@@ -162,19 +173,39 @@ export function SettingsPage({
       })
       .catch(() => {});
 
-    void kraitApi
-      .getDaemonStatus?.()
-      .then((status) => {
-        if (active) {
-          setDaemonStatus(status);
-        }
-      })
-      .catch(() => {});
+    if (externalDaemonStatus === undefined) {
+      void kraitApi
+        .getDaemonStatus?.()
+        .then((status) => {
+          if (active) {
+            setLocalDaemonStatus(status);
+          }
+        })
+        .catch(() => {});
+    }
 
     return () => {
       active = false;
     };
+    // Mount-only initial load; externalDaemonStatus updates are synced in the effect below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!externalDaemonStatus) {
+      return;
+    }
+    setGuardSettings((prev) =>
+      prev.active_profile === externalDaemonStatus.profile &&
+      prev.daemon_mode === externalDaemonStatus.mode
+        ? prev
+        : {
+            ...prev,
+            active_profile: externalDaemonStatus.profile,
+            daemon_mode: externalDaemonStatus.mode,
+          },
+    );
+  }, [externalDaemonStatus]);
 
   const persistSettings = async (next: AppSettings, showSavedBanner: boolean) => {
     setSettingsError(null);
@@ -287,8 +318,12 @@ export function SettingsPage({
     setGuardNotice(null);
     try {
       const status = await kraitApi.setDaemonMode(mode);
-      setDaemonStatus(status);
-      setGuardSettings((prev) => ({ ...prev, daemon_mode: status.mode }));
+      setLocalDaemonStatus(status);
+      setGuardSettings((prev) => ({
+        ...prev,
+        daemon_mode: status.mode,
+        active_profile: status.profile,
+      }));
       onDaemonStatusChange?.(status);
       setAppDataInfo((prev) =>
         prev
@@ -332,6 +367,8 @@ export function SettingsPage({
     try {
       const saved = await kraitApi.saveGuardSettings({
         ...guardSettings,
+        daemon_mode: daemonStatus?.mode ?? guardSettings.daemon_mode,
+        active_profile: daemonStatus?.profile ?? guardSettings.active_profile,
         idle_threshold_secs: idleSecs,
         idle_cpu_threshold: cpuThr,
         idle_gpu_threshold: gpuThr,
@@ -356,8 +393,12 @@ export function SettingsPage({
     setGuardNotice(null);
     try {
       const status = await kraitApi.uninstallDaemonService();
-      setDaemonStatus(status);
-      setGuardSettings((prev) => ({ ...prev, daemon_mode: "Off" }));
+      setLocalDaemonStatus(status);
+      setGuardSettings((prev) => ({
+        ...prev,
+        daemon_mode: "Off",
+        active_profile: status.profile,
+      }));
       onDaemonStatusChange?.(status);
       setAppDataInfo((prev) =>
         prev ? { ...prev, background_service_installed: false } : prev,

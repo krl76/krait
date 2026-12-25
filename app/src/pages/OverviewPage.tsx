@@ -106,17 +106,6 @@ export function OverviewPage({
         }
       });
 
-    if (!externalDaemonStatus) {
-      void kraitApi
-        .getDaemonStatus?.()
-        .then((status) => {
-          if (active) {
-            setLocalDaemonStatus(status);
-          }
-        })
-        .catch(() => {});
-    }
-
     void kraitApi
       .getPerformanceTimeline?.(86400)
       .then((report) => {
@@ -126,6 +115,24 @@ export function OverviewPage({
       })
       .catch(() => {});
 
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (externalDaemonStatus !== undefined) {
+      return;
+    }
+    let active = true;
+    void kraitApi
+      .getDaemonStatus?.()
+      .then((status) => {
+        if (active) {
+          setLocalDaemonStatus(status);
+        }
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };

@@ -434,8 +434,9 @@ export interface TimelineReport {
 
 export interface RamRuleMatch {
   rule_name: string;
-  address: number;
-  description: string;
+  severity_weight: number;
+  region_address: number;
+  region_size: number;
 }
 
 export interface IdleTrapFinding {

@@ -266,25 +266,42 @@ impl AppState {
         }
     }
 
-    /// Gracefully stops and reaps any Session-mode `kraitd` child process tracked by this app.
+    /// Gracefully stops and reaps any running `kraitd` daemon tracked by this app or
+    /// reachable on `self.ipc_endpoint`, waiting until the IPC endpoint is released so
+    /// immediate mode transitions never race with `kraitd.lock` or socket teardown.
     pub fn stop_session_daemon(&self) {
         let client =
             IpcClient::new(self.ipc_endpoint.clone()).with_timeout(Duration::from_millis(800));
-        let _ = client.call(&IpcRequest::Shutdown);
+        let shutdown_sent = client.call(&IpcRequest::Shutdown).is_ok();
 
         let mut child = match self.session_daemon.lock() {
             Ok(mut slot) => slot.take(),
             Err(poisoned) => poisoned.into_inner().take(),
         };
         if let Some(ref mut proc_child) = child {
+            let mut exited = false;
             for _ in 0..10 {
                 if proc_child.try_wait().ok().flatten().is_some() {
-                    return;
+                    exited = true;
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let _ = proc_child.kill();
-            let _ = proc_child.wait();
+            if !exited {
+                let _ = proc_child.kill();
+                let _ = proc_child.wait();
+            }
+        }
+
+        if shutdown_sent || child.is_some() {
+            let probe =
+                IpcClient::new(self.ipc_endpoint.clone()).with_timeout(Duration::from_millis(150));
+            for _ in 0..30 {
+                if probe.call(&IpcRequest::Ping).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 }

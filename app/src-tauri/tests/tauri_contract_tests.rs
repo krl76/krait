@@ -1,5 +1,8 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use krait_app_lib::commands::{
     add_allowlist_entry_core, add_exclusion_core, audit_system_tampering_core,
@@ -13,15 +16,15 @@ use krait_app_lib::commands::{
     quarantine_threat_core, refresh_download_usb_guard_if_running, remove_allowlist_entry_core,
     remove_exclusion_core, repair_tampering_finding_core, restore_quarantine_core,
     sample_processes_core, save_guard_settings_core, save_security_settings_core,
-    save_settings_core, scan_processes_deep_core, set_download_usb_guard_core,
-    set_smart_profile_core, set_virustotal_api_key_core, start_security_scan_core,
-    unfreeze_all_core, uninstall_daemon_service_core,
+    save_settings_core, scan_processes_deep_core, set_daemon_mode_core,
+    set_download_usb_guard_core, set_smart_profile_core, set_virustotal_api_key_core,
+    start_security_scan_core, unfreeze_all_core, uninstall_daemon_service_core,
 };
 use krait_app_lib::state::AppState;
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
 use krait_common::guard::{
-    AtomicRemediationStep, DaemonMode, GpuMetrics, GuardSettings, IdleTrapFinding, ServiceAction,
-    SmartProfile, TamperFinding, TamperKind, TamperRepairResult, TamperSeverity,
+    AtomicRemediationStep, DaemonMode, DaemonStatus, GpuMetrics, GuardSettings, IdleTrapFinding,
+    ServiceAction, SmartProfile, TamperFinding, TamperKind, TamperRepairResult, TamperSeverity,
     TimelineProcessEntry, TimelineSample,
 };
 use krait_common::i18n::{LocaleCode, LocalizedText};
@@ -30,6 +33,9 @@ use krait_common::models::{
     SmartHealth, StartupEntry, StartupImpact, StartupOrigin, StartupScope, ThemeMode,
 };
 use krait_common::security::{AllowlistKind, ScanMode, SecuritySettings, VerdictKind};
+use krait_ipc::client::IpcClient;
+use krait_ipc::protocol::{IpcRequest, IpcResponse};
+use krait_ipc::server::{IpcHandler, IpcServer};
 use krait_platform::mock::MockPlatform;
 use serde_json::Value;
 
@@ -875,4 +881,165 @@ fn test_wave3a_guard_timeline_tamper_and_atomic_remediation_handlers() {
             action: ServiceAction::StopAndUninstall
         }
     )));
+}
+
+struct MockIpcDaemon {
+    status: DaemonStatus,
+    shutdown_delay: Duration,
+    shutdown_seen: Arc<AtomicBool>,
+}
+
+impl IpcHandler for MockIpcDaemon {
+    fn handle(&self, req: IpcRequest) -> IpcResponse {
+        match req {
+            IpcRequest::Ping => IpcResponse::Pong {
+                status: self.status.clone(),
+            },
+            IpcRequest::GetStatus | IpcRequest::SetProfile { .. } => IpcResponse::Status {
+                status: self.status.clone(),
+            },
+            IpcRequest::Shutdown => {
+                self.shutdown_seen.store(true, Ordering::SeqCst);
+                if !self.shutdown_delay.is_zero() {
+                    std::thread::sleep(self.shutdown_delay);
+                }
+                IpcResponse::Ack
+            }
+            _ => IpcResponse::Ack,
+        }
+    }
+}
+
+#[test]
+fn test_daemon_mode_session_uninstalls_existing_system_service_and_waits_for_shutdown() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let store_path = tmp.path().join("krait-mode-switch").join("krait.db");
+
+    let mock = MockPlatform::new();
+    let state = AppState::new_with_platform(mock.clone().into_bundle(), &store_path)
+        .expect("build AppState");
+
+    // 1. Verify stop_session_daemon waits for external daemon shutdown even when session_daemon is None.
+    let shutdown_seen_1 = Arc::new(AtomicBool::new(false));
+    let server_1 = IpcServer::bind(&state.ipc_endpoint).expect("bind mock daemon 1");
+    let flag_1 = Arc::new(AtomicBool::new(false));
+    let handler_1 = Arc::new(MockIpcDaemon {
+        status: DaemonStatus {
+            mode: DaemonMode::Session,
+            running: true,
+            service_installed: false,
+            pid: Some(4444),
+            profile: SmartProfile::Standard,
+            ipc_endpoint: state.ipc_endpoint.clone(),
+            uptime_secs: 5,
+        },
+        shutdown_delay: Duration::from_millis(120),
+        shutdown_seen: Arc::clone(&shutdown_seen_1),
+    });
+    let flag_1_thread = Arc::clone(&flag_1);
+    let handle_1 = std::thread::spawn(move || {
+        let _ = server_1.serve_until_shutdown(handler_1, flag_1_thread);
+    });
+
+    state.stop_session_daemon();
+    assert!(shutdown_seen_1.load(Ordering::Acquire));
+    assert!(
+        IpcClient::new(state.ipc_endpoint.clone())
+            .with_timeout(Duration::from_millis(200))
+            .call(&IpcRequest::Ping)
+            .is_err(),
+        "stop_session_daemon must wait until IPC endpoint is no longer reachable"
+    );
+    handle_1.join().expect("join mock daemon 1");
+
+    // 2. Verify SystemService -> Session stops/uninstalls the system service first
+    // and never accepts a running SystemService Pong as already_running for Session mode.
+    let shutdown_seen_2 = Arc::new(AtomicBool::new(false));
+    let server_2 = IpcServer::bind(&state.ipc_endpoint).expect("bind mock system service");
+    let flag_2 = Arc::new(AtomicBool::new(false));
+    let handler_2 = Arc::new(MockIpcDaemon {
+        status: DaemonStatus {
+            mode: DaemonMode::SystemService,
+            running: true,
+            service_installed: true,
+            pid: Some(5555),
+            profile: SmartProfile::Standard,
+            ipc_endpoint: state.ipc_endpoint.clone(),
+            uptime_secs: 60,
+        },
+        shutdown_delay: Duration::from_millis(50),
+        shutdown_seen: Arc::clone(&shutdown_seen_2),
+    });
+    let flag_2_thread = Arc::clone(&flag_2);
+    let handle_2 = std::thread::spawn(move || {
+        let _ = server_2.serve_until_shutdown(handler_2, flag_2_thread);
+    });
+
+    mock.configure(|s| {
+        s.service_installed = true;
+        s.service_running = true;
+        s.elevation_responses
+            .push_back(ElevatedResponse::ServiceManaged {
+                installed: false,
+                running: false,
+            });
+    });
+
+    // Spawning a new bundled kraitd is not available in the unit-test deps dir, so the
+    // transition returns NotFound AFTER shutting down and uninstalling the SystemService.
+    let transition = set_daemon_mode_core(&state, DaemonMode::Session);
+    assert!(
+        transition.is_err(),
+        "running SystemService must not be mistaken for an already-running Session daemon"
+    );
+    assert!(shutdown_seen_2.load(Ordering::Acquire));
+    assert!(
+        mock.snapshot().elevated_requests.iter().any(|req| matches!(
+            req,
+            ElevatedRequest::ManageDaemonService {
+                action: ServiceAction::StopAndUninstall
+            }
+        )),
+        "SystemService -> Session must uninstall the existing system service first"
+    );
+    handle_2.join().expect("join mock daemon 2");
+
+    // 3. When an actual Session daemon is running and no system service is installed,
+    // set_daemon_mode_core(Session) succeeds without triggering StopAndUninstall.
+    let shutdown_seen_3 = Arc::new(AtomicBool::new(false));
+    let server_3 = IpcServer::bind(&state.ipc_endpoint).expect("bind mock session daemon");
+    let flag_3 = Arc::new(AtomicBool::new(false));
+    let handler_3 = Arc::new(MockIpcDaemon {
+        status: DaemonStatus {
+            mode: DaemonMode::Session,
+            running: true,
+            service_installed: false,
+            pid: Some(6666),
+            profile: SmartProfile::Standard,
+            ipc_endpoint: state.ipc_endpoint.clone(),
+            uptime_secs: 10,
+        },
+        shutdown_delay: Duration::ZERO,
+        shutdown_seen: Arc::clone(&shutdown_seen_3),
+    });
+    let flag_3_thread = Arc::clone(&flag_3);
+    let handle_3 = std::thread::spawn(move || {
+        let _ = server_3.serve_until_shutdown(handler_3, flag_3_thread);
+    });
+
+    mock.configure(|s| {
+        s.service_installed = false;
+        s.service_running = false;
+        s.elevated_requests.clear();
+    });
+
+    let session_status =
+        set_daemon_mode_core(&state, DaemonMode::Session).expect("reuse running Session daemon");
+    assert_eq!(session_status.mode, DaemonMode::Session);
+    assert!(session_status.running);
+    assert!(!session_status.service_installed);
+    assert!(mock.snapshot().elevated_requests.is_empty());
+
+    state.stop_session_daemon();
+    handle_3.join().expect("join mock daemon 3");
 }

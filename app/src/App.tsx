@@ -288,6 +288,7 @@ export function App() {
             <SettingsPage
               settings={settings}
               macosFdaStatus={fdaStatus}
+              daemonStatus={daemonStatus}
               onSettingsChange={updateSettings}
               onOpenMacosFdaSettings={() => kraitApi.openMacosFdaSettings()}
               onDaemonStatusChange={setDaemonStatus}

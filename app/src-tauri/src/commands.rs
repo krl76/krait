@@ -1295,12 +1295,29 @@ pub fn set_daemon_mode_core(state: &AppState, mode: DaemonMode) -> Result<Daemon
             store.save_guard_settings(&settings)?;
         }
         DaemonMode::Session => {
+            let (service_installed, service_running) = state
+                .platform
+                .service
+                .service_status()
+                .unwrap_or((false, false));
+            if service_installed || service_running {
+                state.stop_session_daemon();
+                service_override = Some(run_elevated_service_action(
+                    state,
+                    ServiceAction::StopAndUninstall,
+                )?);
+            }
+
             let client = ipc_client(state);
             let already_running = matches!(
                 client.call(&IpcRequest::Ping),
-                Ok(IpcResponse::Pong { status }) if status.running
+                Ok(IpcResponse::Pong { status })
+                    if status.running && status.mode == DaemonMode::Session
             );
             if !already_running {
+                // If another non-session daemon is still bound on the endpoint, stop it first.
+                state.stop_session_daemon();
+
                 let daemon_bin = resolve_bundled_daemon_binary()?;
                 let mut cmd = Command::new(&daemon_bin);
                 cmd.arg("--foreground")

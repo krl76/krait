@@ -44,6 +44,7 @@ import type {
   ProcessInfo,
   ProcessSnapshot,
   TimelineReport,
+  TimelineSample,
 } from "../types/krait";
 import { formatBytes, formatErrorDetail, isApiError } from "../utils/format";
 
@@ -51,8 +52,67 @@ type ProcessesTab = "live" | "timeline";
 type ViewMode = "grouped" | "flat";
 type SortField = "cpu" | "memory" | "disk_write" | "name";
 
+const MAX_TIMELINE_BUCKETS = 60;
+
+interface TimelineBucket {
+  startUnixSecs: number;
+  endUnixSecs: number;
+  peakCpu: number;
+  peakGpu: number | null;
+}
+
 function formatMetricPercent(value: number): string {
   return String(Number(value.toFixed(1)));
+}
+
+function bucketTimelineSamples(
+  samples: TimelineSample[],
+  maxBuckets = MAX_TIMELINE_BUCKETS,
+): TimelineBucket[] {
+  if (samples.length === 0) {
+    return [];
+  }
+  if (samples.length <= maxBuckets) {
+    return samples.map((sample) => ({
+      startUnixSecs: sample.timestamp_unix_secs,
+      endUnixSecs: sample.timestamp_unix_secs,
+      peakCpu: sample.cpu_percent,
+      peakGpu: sample.gpu_utilization_percent,
+    }));
+  }
+
+  const buckets: TimelineBucket[] = [];
+  for (let i = 0; i < maxBuckets; i += 1) {
+    const startIdx = Math.floor((i * samples.length) / maxBuckets);
+    const endIdx = Math.max(
+      startIdx + 1,
+      Math.floor(((i + 1) * samples.length) / maxBuckets),
+    );
+    const slice = samples.slice(startIdx, endIdx);
+    if (slice.length === 0) {
+      continue;
+    }
+    let peakCpu = 0;
+    let peakGpu: number | null = null;
+    for (const s of slice) {
+      if (s.cpu_percent > peakCpu) {
+        peakCpu = s.cpu_percent;
+      }
+      if (s.gpu_utilization_percent !== null) {
+        peakGpu =
+          peakGpu === null
+            ? s.gpu_utilization_percent
+            : Math.max(peakGpu, s.gpu_utilization_percent);
+      }
+    }
+    buckets.push({
+      startUnixSecs: slice[0]!.timestamp_unix_secs,
+      endUnixSecs: slice[slice.length - 1]!.timestamp_unix_secs,
+      peakCpu,
+      peakGpu,
+    });
+  }
+  return buckets;
 }
 
 interface ProcessTarget {
@@ -213,8 +273,17 @@ export function ProcessesPage() {
   } | null>(null);
 
   const activeRef = useRef(true);
+  const mountedRef = useRef(true);
   const inFlightRef = useRef(false);
+  const timelineReqSeqRef = useRef(0);
   const tableContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const sampleOnce = useCallback(async (showInitialSpinner = false) => {
     if (inFlightRef.current) {
@@ -270,6 +339,7 @@ export function ProcessesPage() {
   }, [paused, sampleOnce]);
 
   const loadTimeline = useCallback(async (windowSecs: number) => {
+    const seq = ++timelineReqSeqRef.current;
     setTimelineLoading(true);
     setTimelineError(null);
     try {
@@ -277,18 +347,31 @@ export function ProcessesPage() {
         kraitApi.getPerformanceTimeline(windowSecs),
         kraitApi.listIdleTrapFindings(),
       ]);
+      if (!mountedRef.current || seq !== timelineReqSeqRef.current) {
+        return;
+      }
       setTimelineReport(report);
       setIdleFindings(findings);
     } catch (err) {
+      if (!mountedRef.current || seq !== timelineReqSeqRef.current) {
+        return;
+      }
       setTimelineError(
         i18n.t("processes.load_failed", {
           detail: formatErrorDetail(err, i18n.t("error.unknown")),
         }),
       );
     } finally {
-      setTimelineLoading(false);
+      if (mountedRef.current && seq === timelineReqSeqRef.current) {
+        setTimelineLoading(false);
+      }
     }
   }, []);
+
+  const timelineBuckets = useMemo(
+    () => bucketTimelineSamples(timelineReport?.samples ?? []),
+    [timelineReport],
+  );
 
   useEffect(() => {
     if (activeTab === "timeline") {
@@ -877,7 +960,7 @@ export function ProcessesPage() {
             <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
               {t("timeline.bar_chart_title")}
             </h3>
-            {!timelineReport || timelineReport.samples.length === 0 ? (
+            {timelineBuckets.length === 0 ? (
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {t("timeline.samples_empty")}
               </p>
@@ -886,18 +969,20 @@ export function ProcessesPage() {
                 aria-label={t("timeline.bar_chart_title")}
                 className="flex h-32 items-end gap-1 overflow-x-auto rounded-xl bg-slate-50 p-3 dark:bg-slate-800/60"
               >
-                {timelineReport.samples.slice(-60).map((sample, idx) => {
+                {timelineBuckets.map((bucket, idx) => {
                   const cpuHeight = Math.max(
                     4,
-                    Math.min(100, Math.round(sample.cpu_percent)),
+                    Math.min(100, Math.round(bucket.peakCpu)),
                   );
-                  const isHigh = sample.cpu_percent >= 75;
+                  const isHigh = bucket.peakCpu >= 75;
                   return (
                     <div
-                      key={`${sample.timestamp_unix_secs}-${idx}`}
-                      title={`CPU ${formatMetricPercent(sample.cpu_percent)}%${
-                        sample.gpu_utilization_percent !== null
-                          ? ` · GPU ${formatMetricPercent(sample.gpu_utilization_percent)}%`
+                      key={`${bucket.startUnixSecs}-${bucket.endUnixSecs}-${idx}`}
+                      data-testid="timeline-bar"
+                      data-peak-cpu={formatMetricPercent(bucket.peakCpu)}
+                      title={`CPU ${formatMetricPercent(bucket.peakCpu)}%${
+                        bucket.peakGpu !== null
+                          ? ` · GPU ${formatMetricPercent(bucket.peakGpu)}%`
                           : ""
                       }`}
                       className="flex h-full min-w-[6px] flex-1 flex-col justify-end"

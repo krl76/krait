@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  act,
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -179,7 +181,14 @@ const SAMPLE_IDLE_TRAP_FINDING: IdleTrapFinding = {
   post_input_cpu_percent: 0.4,
   drop_percent: 83.6,
   drop_latency_secs: 2,
-  ram_matches: [],
+  ram_matches: [
+    {
+      rule_name: "Krait_Miner_Stratum_Memory",
+      severity_weight: 50,
+      region_address: 0x7ff600100000,
+      region_size: 4096,
+    },
+  ],
   detected_unix_secs: 1766665010,
   score: 92,
   verdict: "Malicious",
@@ -623,5 +632,138 @@ describe("Wave 3A Background Guard, 24h Timeline, Tamper Audit & Atomic Remediat
       ).toBeInTheDocument();
     });
     expect(onCompleted).toHaveBeenCalledWith(SAMPLE_ATOMIC_REPORT);
+  });
+
+  it("test_header_profile_switch_does_not_reload_overview_and_persists_through_settings_save", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("All good")).toBeInTheDocument();
+    });
+    expect(mockApi.getOverviewSummary).toHaveBeenCalledTimes(1);
+
+    // Switch header profile while on Overview -> must NOT reload OverviewSummary
+    const header = screen.getByRole("banner");
+    await user.click(within(header).getByRole("button", { name: "AFK Guard" }));
+    await waitFor(() => {
+      expect(mockApi.setSmartProfile).toHaveBeenCalledWith("AfkGuard");
+      expect(
+        within(header).getByRole("button", { name: "AFK Guard" }),
+      ).toHaveAttribute("aria-pressed", "true");
+    });
+    expect(mockApi.getOverviewSummary).toHaveBeenCalledTimes(1);
+
+    // Navigate to Settings and save Idle-Trap thresholds -> active_profile stays AfkGuard
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const thresholdInput = await screen.findByLabelText(
+      "Idle threshold before monitoring (seconds)",
+    );
+    fireEvent.change(thresholdInput, { target: { value: "180" } });
+    await user.click(
+      screen.getByRole("button", { name: "Save Guard settings" }),
+    );
+
+    await waitFor(() => {
+      expect(mockApi.saveGuardSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          active_profile: "AfkGuard",
+          idle_threshold_secs: 180,
+        }),
+      );
+    });
+  });
+
+  it("test_timeline_buckets_full_24h_samples_and_guards_window_switch_race", async () => {
+    const startTs = 1766600000;
+    const samples120 = Array.from({ length: 120 }, (_, idx) => ({
+      timestamp_unix_secs: startTs + idx * 720,
+      cpu_percent: idx === 0 ? 96.0 : 12.0,
+      memory_used_bytes: 6 * GIB,
+      memory_total_bytes: 16 * GIB,
+      disk_write_bytes_per_sec: 0,
+      gpu_utilization_percent: idx === 0 ? 88.0 : 5.0,
+      user_idle_secs: idx === 0 ? 300 : 0,
+      top_processes: [],
+    }));
+
+    let resolveSlow6h!: (report: TimelineReport) => void;
+    const slow6hPromise = new Promise<TimelineReport>((resolve) => {
+      resolveSlow6h = resolve;
+    });
+
+    const fast1hReport: TimelineReport = {
+      samples: [
+        {
+          timestamp_unix_secs: startTs + 86000,
+          cpu_percent: 33.0,
+          memory_used_bytes: 4 * GIB,
+          memory_total_bytes: 16 * GIB,
+          disk_write_bytes_per_sec: 0,
+          gpu_utilization_percent: 10.0,
+          user_idle_secs: 0,
+          top_processes: [],
+        },
+      ],
+      spikes: [],
+      gpus: [],
+    };
+
+    mockApi.getPerformanceTimeline
+      .mockResolvedValueOnce({
+        samples: samples120,
+        spikes: [],
+        gpus: [],
+      })
+      .mockReturnValueOnce(slow6hPromise)
+      .mockResolvedValueOnce(fast1hReport);
+
+    const user = userEvent.setup();
+    render(<ProcessesPage />);
+
+    await user.click(
+      await screen.findByRole("tab", { name: "24h Timeline & Idle-Trap" }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("timeline-bar")).toHaveLength(60);
+    });
+
+    // Early 96% spike from 24h ago must be preserved in the first bucketed bar
+    const bars = screen.getAllByTestId("timeline-bar");
+    expect(bars[0]).toHaveAttribute("data-peak-cpu", "96");
+
+    // Rapid window switch: 6h (slow) -> 1h (fast); late 6h resolution must not overwrite 1h
+    await user.click(screen.getByRole("button", { name: "6h" }));
+    await user.click(screen.getByRole("button", { name: "1h" }));
+
+    await waitFor(() => {
+      const currentBars = screen.getAllByTestId("timeline-bar");
+      expect(currentBars).toHaveLength(1);
+      expect(currentBars[0]).toHaveAttribute("data-peak-cpu", "33");
+    });
+
+    await act(async () => {
+      resolveSlow6h({
+        samples: [
+          {
+            timestamp_unix_secs: startTs + 70000,
+            cpu_percent: 77.0,
+            memory_used_bytes: 5 * GIB,
+            memory_total_bytes: 16 * GIB,
+            disk_write_bytes_per_sec: 0,
+            gpu_utilization_percent: null,
+            user_idle_secs: 0,
+            top_processes: [],
+          },
+        ],
+        spikes: [],
+        gpus: [],
+      });
+    });
+
+    const finalBars = screen.getAllByTestId("timeline-bar");
+    expect(finalBars).toHaveLength(1);
+    expect(finalBars[0]).toHaveAttribute("data-peak-cpu", "33");
   });
 });
