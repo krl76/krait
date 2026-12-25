@@ -2,19 +2,29 @@ use std::fs;
 use std::path::PathBuf;
 
 use krait_app_lib::commands::{
-    add_allowlist_entry_core, add_exclusion_core, control_process_core, delete_quarantine_core,
-    execute_user_file_cleanup_core, get_hardware_health_core, get_macos_fda_status_core,
-    get_overview_summary_core, get_rule_db_status_core, get_security_settings_core,
+    add_allowlist_entry_core, add_exclusion_core, audit_system_tampering_core,
+    control_process_core, delete_quarantine_core, execute_atomic_remediation_core,
+    execute_user_file_cleanup_core, get_daemon_status_core, get_guard_settings_core,
+    get_hardware_health_core, get_macos_fda_status_core, get_overview_summary_core,
+    get_performance_timeline_core, get_rule_db_status_core, get_security_settings_core,
     get_settings_core, list_allowlist_core, list_cleanup_history_core, list_exclusions_core,
-    list_frozen_pids_core, list_quarantine_core, list_startup_entries_core, lookup_cloud_hash_core,
+    list_frozen_pids_core, list_idle_trap_findings_core, list_quarantine_core,
+    list_startup_entries_core, lookup_cloud_hash_core, preview_atomic_remediation_core,
     quarantine_threat_core, refresh_download_usb_guard_if_running, remove_allowlist_entry_core,
-    remove_exclusion_core, restore_quarantine_core, sample_processes_core,
-    save_security_settings_core, save_settings_core, scan_processes_deep_core,
-    set_download_usb_guard_core, set_virustotal_api_key_core, start_security_scan_core,
-    unfreeze_all_core,
+    remove_exclusion_core, repair_tampering_finding_core, restore_quarantine_core,
+    sample_processes_core, save_guard_settings_core, save_security_settings_core,
+    save_settings_core, scan_processes_deep_core, set_download_usb_guard_core,
+    set_smart_profile_core, set_virustotal_api_key_core, start_security_scan_core,
+    unfreeze_all_core, uninstall_daemon_service_core,
 };
 use krait_app_lib::state::AppState;
-use krait_common::i18n::LocaleCode;
+use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+use krait_common::guard::{
+    AtomicRemediationStep, DaemonMode, GpuMetrics, GuardSettings, IdleTrapFinding, ServiceAction,
+    SmartProfile, TamperFinding, TamperKind, TamperRepairResult, TamperSeverity,
+    TimelineProcessEntry, TimelineSample,
+};
+use krait_common::i18n::{LocaleCode, LocalizedText};
 use krait_common::models::{
     AppSettings, BatteryInfo, CleanupActionMode, DriveInfo, ProcessControlAction, ProcessInfo,
     SmartHealth, StartupEntry, StartupImpact, StartupOrigin, StartupScope, ThemeMode,
@@ -43,6 +53,12 @@ fn test_tauri_config_and_capabilities_are_hardened() {
             .iter()
             .any(|v| v.as_str() == Some("binaries/krait-elevate")),
         "externalBin must include binaries/krait-elevate"
+    );
+    assert!(
+        external_bins
+            .iter()
+            .any(|v| v.as_str() == Some("binaries/kraitd")),
+        "externalBin must include binaries/kraitd"
     );
 
     let csp = conf["app"]["security"]["csp"]
@@ -567,4 +583,296 @@ fn test_security_scan_quarantine_restore_allowlist_and_secret_privacy() {
     let deep_report = scan_processes_deep_core(&ram_state, true, false).expect("deep report");
     assert!(deep_report.findings.is_empty());
     assert_eq!(deep_report.ram_skipped_elevation_count, 1);
+}
+
+#[test]
+fn test_wave3a_guard_timeline_tamper_and_atomic_remediation_handlers() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let store_path = tmp.path().join("krait-wave3a").join("krait.db");
+    let malware_bin = tmp.path().join("stealth-miner.bin");
+    fs::write(&malware_bin, b"synthetic benign miner payload").expect("write synthetic binary");
+
+    let mock = MockPlatform::new();
+    mock.configure(|s| {
+        s.service_installed = false;
+        s.service_running = false;
+        s.gpus = vec![GpuMetrics {
+            name: "Mock GPU 4090".to_string(),
+            vendor: "MockVendor".to_string(),
+            utilization_percent: Some(42.5),
+            memory_used_bytes: Some(2 * 1024 * 1024 * 1024),
+            memory_total_bytes: Some(16 * 1024 * 1024 * 1024),
+            temperature_celsius: Some(58),
+        }];
+        s.tamper_findings = vec![
+            TamperFinding {
+                id: "hosts-1".to_string(),
+                kind: TamperKind::HostsHijack,
+                severity: TamperSeverity::Critical,
+                target: "127.0.0.1 virustotal.com".to_string(),
+                repairable: true,
+                summary: LocalizedText::new("tamper.hosts_hijack")
+                    .with_param("domain", "virustotal.com")
+                    .with_param("ip", "127.0.0.1"),
+                technical_detail: "line=127.0.0.1 virustotal.com".to_string(),
+            },
+            TamperFinding {
+                id: "sip-1".to_string(),
+                kind: TamperKind::SipDisabled,
+                severity: TamperSeverity::Warning,
+                target: "csrutil".to_string(),
+                repairable: false,
+                summary: LocalizedText::new("tamper.sip_disabled"),
+                technical_detail: "SIP disabled".to_string(),
+            },
+        ];
+        s.tamper_repair_requires_elevation = true;
+        s.processes = vec![
+            ProcessInfo {
+                pid: 8801,
+                parent_pid: Some(1),
+                name: "stealth-miner.bin".to_string(),
+                exe_path: Some(malware_bin.clone()),
+                cpu_percent: 88.0,
+                memory_bytes: 128 * 1024 * 1024,
+                disk_write_bytes_per_sec: 0,
+                disk_written_total_bytes: 0,
+                is_frozen: false,
+                is_throttled: false,
+                is_protected: false,
+                hogs: Vec::new(),
+            },
+            ProcessInfo {
+                pid: 8802,
+                parent_pid: Some(8801),
+                name: "stealth-watchdog.bin".to_string(),
+                exe_path: Some(malware_bin.clone()),
+                cpu_percent: 2.0,
+                memory_bytes: 16 * 1024 * 1024,
+                disk_write_bytes_per_sec: 0,
+                disk_written_total_bytes: 0,
+                is_frozen: false,
+                is_throttled: false,
+                is_protected: false,
+                hogs: Vec::new(),
+            },
+        ];
+        s.startup_entries = vec![StartupEntry {
+            id: "hkcu-miner".to_string(),
+            name: "Stealth Miner Persist".to_string(),
+            command: format!("\"{}\" --quiet", malware_bin.display()),
+            executable_path: Some(malware_bin.clone()),
+            declared_publisher: None,
+            verified_signature: false,
+            signature_status: krait_common::security::SignatureStatus::Unsigned,
+            origin: StartupOrigin::UserTempOrDownloads,
+            impact: StartupImpact::High,
+            impact_is_estimate: true,
+            scope: StartupScope::User,
+            source_kind: "mock".to_string(),
+            source_location: "HKCU\\Run".to_string(),
+            enabled: true,
+            requires_elevation: false,
+        }];
+    });
+
+    let state = AppState::new_with_platform(mock.clone().into_bundle(), &store_path)
+        .expect("build Wave 3A AppState");
+
+    // Zero-background-by-default invariant.
+    let guard_settings = get_guard_settings_core(&state).expect("default guard settings");
+    assert_eq!(guard_settings.daemon_mode, DaemonMode::Off);
+    assert_eq!(guard_settings.active_profile, SmartProfile::Standard);
+
+    let daemon_status = get_daemon_status_core(&state).expect("initial daemon status");
+    assert_eq!(daemon_status.mode, DaemonMode::Off);
+    assert!(!daemon_status.running);
+    assert!(!daemon_status.service_installed);
+    assert_eq!(daemon_status.profile, SmartProfile::Standard);
+
+    // Smart profile switching persists to SQLite and reflects in DaemonStatus.
+    let updated_status =
+        set_smart_profile_core(&state, SmartProfile::AfkGuard).expect("switch profile");
+    assert_eq!(updated_status.profile, SmartProfile::AfkGuard);
+    assert_eq!(
+        get_guard_settings_core(&state)
+            .expect("reloaded guard settings")
+            .active_profile,
+        SmartProfile::AfkGuard
+    );
+
+    // Validation rejects non-positive/non-finite guard settings.
+    let invalid = GuardSettings {
+        idle_threshold_secs: 0,
+        ..GuardSettings::default()
+    };
+    assert!(save_guard_settings_core(&state, invalid).is_err());
+
+    let valid_guard = GuardSettings {
+        daemon_mode: DaemonMode::Off,
+        active_profile: SmartProfile::FocusGame,
+        idle_trap_enabled: true,
+        idle_threshold_secs: 90,
+        idle_cpu_threshold: 55.0,
+        idle_gpu_threshold: 45.0,
+        focus_throttle_hogs: true,
+    };
+    let saved_guard =
+        save_guard_settings_core(&state, valid_guard.clone()).expect("save valid guard settings");
+    assert_eq!(saved_guard, valid_guard);
+
+    // Seed timeline samples and an Idle-Trap finding into LocalStore, then query via core handlers.
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix now")
+        .as_secs() as i64;
+    {
+        let store = state.store.lock().expect("store lock");
+        store
+            .insert_timeline_sample(&TimelineSample {
+                timestamp_unix_secs: now_secs - 60,
+                cpu_percent: 92.0,
+                memory_used_bytes: 8 * 1024 * 1024 * 1024,
+                memory_total_bytes: 16 * 1024 * 1024 * 1024,
+                disk_write_bytes_per_sec: 1024,
+                gpu_utilization_percent: Some(85.0),
+                user_idle_secs: 180,
+                top_processes: vec![TimelineProcessEntry {
+                    pid: 8801,
+                    name: "stealth-miner.bin".to_string(),
+                    cpu_percent: 88.0,
+                    memory_bytes: 128 * 1024 * 1024,
+                    disk_write_bytes_per_sec: 0,
+                }],
+            })
+            .expect("insert timeline sample");
+        store
+            .insert_idle_trap_finding(&IdleTrapFinding {
+                id: "idle-trap-8801".to_string(),
+                pid: 8801,
+                process_name: "stealth-miner.bin".to_string(),
+                exe_path: Some(malware_bin.clone()),
+                cmdline: vec!["--donate-level=1".to_string()],
+                parent_pid: Some(1),
+                sha256: Some("c".repeat(64)),
+                idle_secs_before_drop: 180,
+                peak_cpu_percent: 88.0,
+                peak_gpu_percent: Some(85.0),
+                post_input_cpu_percent: 0.5,
+                drop_percent: 87.5,
+                drop_latency_secs: 2,
+                ram_matches: Vec::new(),
+                detected_unix_secs: now_secs - 30,
+                score: 90,
+                verdict: VerdictKind::Malicious,
+                evidence: Vec::new(),
+            })
+            .expect("insert idle trap finding");
+    }
+
+    let timeline = get_performance_timeline_core(&state, 3600).expect("get timeline report");
+    assert_eq!(timeline.samples.len(), 1);
+    assert_eq!(timeline.spikes.len(), 1);
+    assert_eq!(timeline.spikes[0].primary_process_name, "stealth-miner.bin");
+    assert_eq!(timeline.gpus.len(), 1);
+    assert_eq!(timeline.gpus[0].name, "Mock GPU 4090");
+
+    let idle_findings = list_idle_trap_findings_core(&state).expect("list idle trap findings");
+    assert_eq!(idle_findings.len(), 1);
+    assert_eq!(idle_findings[0].id, "idle-trap-8801");
+
+    // Tamper audit & elevation-gated repair (plus at-most-once fallback when elevation fails/cancels).
+    let tamper = audit_system_tampering_core(&state).expect("audit tampering");
+    assert_eq!(tamper.len(), 2);
+
+    let needs_elev = repair_tampering_finding_core(
+        &state,
+        TamperKind::HostsHijack,
+        "127.0.0.1 virustotal.com".to_string(),
+        false,
+    )
+    .expect_err("repair should require elevation when allow_elevation=false");
+    assert_eq!(needs_elev.code, "elevation_required");
+
+    // Simulate cancelled UAC when kraitd is offline -> fallback must be invoked AT MOST ONCE.
+    mock.configure(|s| {
+        s.elevation_error = Some("cancelled".to_string());
+    });
+    let cancelled = repair_tampering_finding_core(
+        &state,
+        TamperKind::HostsHijack,
+        "127.0.0.1 virustotal.com".to_string(),
+        true,
+    )
+    .expect_err("cancelled elevation should fail cleanly");
+    assert_eq!(cancelled.code, "elevation_required");
+    assert_eq!(
+        mock.snapshot().elevated_requests.len(),
+        1,
+        "offline daemon + cancelled elevation must never double-prompt"
+    );
+
+    // Queue successful elevated repair response and verify repair succeeds.
+    mock.configure(|s| {
+        s.elevation_error = None;
+        s.elevation_responses
+            .push_back(ElevatedResponse::TamperingRepaired {
+                result: TamperRepairResult {
+                    finding_id: "hosts-1".to_string(),
+                    repaired: true,
+                    detail: LocalizedText::new("tamper.repaired_hosts_line"),
+                },
+            });
+    });
+    let repaired = repair_tampering_finding_core(
+        &state,
+        TamperKind::HostsHijack,
+        "127.0.0.1 virustotal.com".to_string(),
+        true,
+    )
+    .expect("repaired via elevation");
+    assert!(repaired.repaired);
+
+    // Preview & execute 5-step atomic remediation.
+    let plan = preview_atomic_remediation_core(&state, 8801).expect("preview atomic plan");
+    assert_eq!(plan.process_tree.len(), 2);
+    assert_eq!(plan.matching_startup_entries.len(), 1);
+    assert_eq!(plan.binaries_to_quarantine.len(), 1);
+
+    let report = execute_atomic_remediation_core(&state, 8801, false).expect("execute atomic plan");
+    assert_eq!(
+        report.steps_executed,
+        vec![
+            AtomicRemediationStep::FreezeTree,
+            AtomicRemediationStep::RemovePersistence,
+            AtomicRemediationStep::QuarantineBinaries,
+            AtomicRemediationStep::TerminateTree,
+            AtomicRemediationStep::AuditTampering,
+        ]
+    );
+    assert_eq!(report.frozen_pids, vec![8801, 8802]);
+    assert_eq!(report.disabled_startup_ids, vec!["hkcu-miner".to_string()]);
+    assert_eq!(report.quarantined_ids.len(), 1);
+    assert_eq!(report.terminated_pids, vec![8801, 8802]);
+    assert!(!malware_bin.exists());
+
+    // Uninstall daemon service when installed routes ManageDaemonService::StopAndUninstall via elevation.
+    mock.configure(|s| {
+        s.service_installed = true;
+        s.service_running = true;
+        s.elevation_responses
+            .push_back(ElevatedResponse::ServiceManaged {
+                installed: false,
+                running: false,
+            });
+    });
+    let after_uninstall = uninstall_daemon_service_core(&state).expect("uninstall service");
+    assert_eq!(after_uninstall.mode, DaemonMode::Off);
+    assert!(!after_uninstall.running);
+    assert!(mock.snapshot().elevated_requests.iter().any(|req| matches!(
+        req,
+        ElevatedRequest::ManageDaemonService {
+            action: ServiceAction::StopAndUninstall
+        }
+    )));
 }

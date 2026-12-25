@@ -221,15 +221,15 @@ jobs:
       - name: Run workspace Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run workspace tests
+      - name: Run workspace tests (including krait-ipc & kraitd)
         run: cargo test --workspace
 
-      - name: Stage krait-elevate sidecar (Unix)
+      - name: Stage krait-elevate & kraitd sidecars (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: bash scripts/stage-sidecar.sh
 
-      - name: Stage krait-elevate sidecar (Windows)
+      - name: Stage krait-elevate & kraitd sidecars (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts/stage-sidecar.ps1

@@ -151,6 +151,7 @@ export type DetectionLayer =
   | "StaticHeuristics"
   | "ScriptCmdline"
   | "ProcessRam"
+  | "IdleTrap"
   | "TrustGuard"
   | "CloudHash";
 
@@ -370,3 +371,155 @@ export type NavSection =
   | "startup"
   | "hardware"
   | "settings";
+
+export type SmartProfile = "Standard" | "AfkGuard" | "FocusGame";
+
+export type DaemonMode = "Off" | "Session" | "SystemService";
+
+export interface DaemonStatus {
+  mode: DaemonMode;
+  running: boolean;
+  service_installed: boolean;
+  pid: number | null;
+  profile: SmartProfile;
+  ipc_endpoint: string;
+  uptime_secs: number;
+}
+
+export interface GpuMetrics {
+  name: string;
+  vendor: string;
+  utilization_percent: number | null;
+  memory_used_bytes: number | null;
+  memory_total_bytes: number | null;
+  temperature_celsius: number | null;
+}
+
+export interface TimelineProcessEntry {
+  pid: number;
+  name: string;
+  cpu_percent: number;
+  memory_bytes: number;
+  disk_write_bytes_per_sec: number;
+}
+
+export interface TimelineSample {
+  timestamp_unix_secs: number;
+  cpu_percent: number;
+  memory_used_bytes: number;
+  memory_total_bytes: number;
+  disk_write_bytes_per_sec: number;
+  gpu_utilization_percent: number | null;
+  user_idle_secs: number;
+  top_processes: TimelineProcessEntry[];
+}
+
+export interface TimelineSpike {
+  start_unix_secs: number;
+  end_unix_secs: number;
+  peak_cpu_percent: number;
+  peak_gpu_percent: number | null;
+  peak_disk_write_bytes_per_sec: number;
+  primary_process_name: string;
+  primary_pid: number;
+  during_idle: boolean;
+  summary: LocalizedText;
+}
+
+export interface TimelineReport {
+  samples: TimelineSample[];
+  spikes: TimelineSpike[];
+  gpus: GpuMetrics[];
+}
+
+export interface RamRuleMatch {
+  rule_name: string;
+  address: number;
+  description: string;
+}
+
+export interface IdleTrapFinding {
+  id: string;
+  pid: number;
+  process_name: string;
+  exe_path: string | null;
+  cmdline: string[];
+  parent_pid: number | null;
+  sha256: string | null;
+  idle_secs_before_drop: number;
+  peak_cpu_percent: number;
+  peak_gpu_percent: number | null;
+  post_input_cpu_percent: number;
+  drop_percent: number;
+  drop_latency_secs: number;
+  ram_matches: RamRuleMatch[];
+  detected_unix_secs: number;
+  score: number;
+  verdict: VerdictKind;
+  evidence: EvidenceItem[];
+}
+
+export type TamperKind =
+  | "HostsHijack"
+  | "DefenderExclusion"
+  | "GatekeeperDisabled"
+  | "SipDisabled"
+  | "LdSoPreload";
+
+export type TamperSeverity = "Warning" | "Critical";
+
+export interface TamperFinding {
+  id: string;
+  kind: TamperKind;
+  severity: TamperSeverity;
+  target: string;
+  repairable: boolean;
+  summary: LocalizedText;
+  technical_detail: string;
+}
+
+export interface TamperRepairResult {
+  finding_id: string;
+  repaired: boolean;
+  detail: LocalizedText;
+}
+
+export type AtomicRemediationStep =
+  | "FreezeTree"
+  | "RemovePersistence"
+  | "QuarantineBinaries"
+  | "TerminateTree"
+  | "AuditTampering";
+
+export interface AtomicRemediationTarget {
+  pid: number;
+  name: string;
+  exe_path: string | null;
+}
+
+export interface AtomicRemediationPlan {
+  root_pid: number;
+  process_tree: AtomicRemediationTarget[];
+  matching_startup_entries: StartupEntry[];
+  binaries_to_quarantine: string[];
+}
+
+export interface AtomicRemediationReport {
+  steps_executed: AtomicRemediationStep[];
+  frozen_pids: number[];
+  disabled_startup_ids: string[];
+  quarantined_ids: string[];
+  terminated_pids: number[];
+  tamper_findings: TamperFinding[];
+  warnings: LocalizedText[];
+}
+
+export interface GuardSettings {
+  daemon_mode: DaemonMode;
+  active_profile: SmartProfile;
+  idle_trap_enabled: boolean;
+  idle_threshold_secs: number;
+  idle_cpu_threshold: number;
+  idle_gpu_threshold: number;
+  focus_throttle_hogs: boolean;
+}

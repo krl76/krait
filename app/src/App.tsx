@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { kraitApi } from "./api/tauri";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { MacOsFdaBanner } from "./components/MacOsFdaBanner";
+import { ProfileSwitcher } from "./components/ProfileSwitcher";
 import { Sidebar } from "./components/Sidebar";
 import { i18n } from "./i18n";
 import { HardwarePage } from "./pages/HardwarePage";
@@ -15,7 +16,9 @@ import { StartupPage } from "./pages/StartupPage";
 import { StoragePage } from "./pages/StoragePage";
 import type {
   AppSettings,
+  DaemonStatus,
   NavSection,
+  SmartProfile,
   ThemeMode,
   ThreatVerdict,
 } from "./types/krait";
@@ -27,6 +30,16 @@ const DEFAULT_SETTINGS: AppSettings = {
   stale_days_threshold: 30,
   large_file_min_mb: 100,
   duplicate_min_mb: 1,
+};
+
+const DEFAULT_DAEMON_STATUS: DaemonStatus = {
+  mode: "Off",
+  running: false,
+  service_installed: false,
+  pid: null,
+  profile: "Standard",
+  ipc_endpoint: "",
+  uptime_secs: 0,
 };
 
 const SECTION_TITLES: Record<NavSection, string> = {
@@ -59,6 +72,10 @@ export function App() {
   const [frozenExitNeedsElevation, setFrozenExitNeedsElevation] =
     useState(false);
   const [guardAlerts, setGuardAlerts] = useState<ThreatVerdict[]>([]);
+  const [daemonStatus, setDaemonStatus] = useState<DaemonStatus>(
+    DEFAULT_DAEMON_STATUS,
+  );
+  const [profileBusy, setProfileBusy] = useState(false);
 
   const committedSettingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
   const settingsSaveSeqRef = useRef(0);
@@ -94,6 +111,15 @@ export function App() {
           setFdaStatus(null);
         }
       });
+
+    void kraitApi
+      .getDaemonStatus?.()
+      .then((status) => {
+        if (active) {
+          setDaemonStatus(status);
+        }
+      })
+      .catch(() => {});
 
     let unlisten: (() => void) | undefined;
     let unlistenGuardAlert: (() => void) | undefined;
@@ -191,6 +217,18 @@ export function App() {
     setFrozenExitNeedsElevation(false);
   };
 
+  const handleSelectProfile = async (profile: SmartProfile) => {
+    setProfileBusy(true);
+    try {
+      const updated = await kraitApi.setSmartProfile(profile);
+      setDaemonStatus(updated);
+    } catch {
+      // Best-effort profile switch; SettingsPage surfaces detailed daemon errors.
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
   return (
     <div className="flex h-full min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <Sidebar
@@ -206,17 +244,28 @@ export function App() {
             onOpenSettings={() => kraitApi.openMacosFdaSettings()}
           />
 
-          <header className="mb-6">
-            <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-white">
-              {t(SECTION_TITLES[activeSection])}
-            </h1>
-            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-              {t("app.tagline")}
-            </p>
+          <header className="mb-6 flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-white">
+                {t(SECTION_TITLES[activeSection])}
+              </h1>
+              <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                {t("app.tagline")}
+              </p>
+            </div>
+            <ProfileSwitcher
+              daemonStatus={daemonStatus}
+              busy={profileBusy}
+              onSelectProfile={(profile) => void handleSelectProfile(profile)}
+              onOpenGuardSettings={() => setActiveSection("settings")}
+            />
           </header>
 
           {activeSection === "overview" ? (
-            <OverviewPage onNavigate={setActiveSection} />
+            <OverviewPage
+              onNavigate={setActiveSection}
+              daemonStatus={daemonStatus}
+            />
           ) : activeSection === "security" ? (
             <SecurityPage
               guardAlerts={guardAlerts}
@@ -241,6 +290,7 @@ export function App() {
               macosFdaStatus={fdaStatus}
               onSettingsChange={updateSettings}
               onOpenMacosFdaSettings={() => kraitApi.openMacosFdaSettings()}
+              onDaemonStatusChange={setDaemonStatus}
             />
           )}
         </div>

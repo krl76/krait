@@ -5,6 +5,7 @@ import {
   HardDrive,
   Power,
   RefreshCw,
+  Shield,
   ShieldCheck,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -13,12 +14,25 @@ import { useTranslation } from "react-i18next";
 import { kraitApi } from "../api/tauri";
 import { StatusBanner, type StatusTone } from "../components/StatusBanner";
 import { i18n } from "../i18n";
-import type { DriveInfo, NavSection, OverviewSummary } from "../types/krait";
+import type {
+  DaemonStatus,
+  DriveInfo,
+  NavSection,
+  OverviewSummary,
+  SmartProfile,
+} from "../types/krait";
 import { formatBytes, formatErrorDetail } from "../utils/format";
 
 interface OverviewPageProps {
   onNavigate: (section: NavSection) => void;
+  daemonStatus?: DaemonStatus;
 }
+
+const PROFILE_LABEL_KEY: Record<SmartProfile, string> = {
+  Standard: "profile.standard",
+  AfkGuard: "profile.afk_guard",
+  FocusGame: "profile.focus_game",
+};
 
 const REVIEW_CACHE_THRESHOLD_BYTES = 500 * 1024 * 1024;
 
@@ -33,13 +47,21 @@ function driveNeedsAttention(drive: DriveInfo): boolean {
   );
 }
 
-export function OverviewPage({ onNavigate }: OverviewPageProps) {
+export function OverviewPage({
+  onNavigate,
+  daemonStatus: externalDaemonStatus,
+}: OverviewPageProps) {
   const { t } = useTranslation();
   const [summary, setSummary] = useState<OverviewSummary | null>(null);
+  const [localDaemonStatus, setLocalDaemonStatus] =
+    useState<DaemonStatus | null>(null);
+  const [spikeCount24h, setSpikeCount24h] = useState(0);
   const [loading, setLoading] = useState(true);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [checkCompleted, setCheckCompleted] = useState(false);
+
+  const effectiveDaemonStatus = externalDaemonStatus ?? localDaemonStatus;
 
   const loadOverview = useCallback(async () => {
     setError(null);
@@ -84,10 +106,30 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
         }
       });
 
+    if (!externalDaemonStatus) {
+      void kraitApi
+        .getDaemonStatus?.()
+        .then((status) => {
+          if (active) {
+            setLocalDaemonStatus(status);
+          }
+        })
+        .catch(() => {});
+    }
+
+    void kraitApi
+      .getPerformanceTimeline?.(86400)
+      .then((report) => {
+        if (active) {
+          setSpikeCount24h(report.spikes.length);
+        }
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
     };
-  }, []);
+  }, [externalDaemonStatus]);
 
   const handleQuickHealthCheck = async () => {
     setChecking(true);
@@ -311,6 +353,56 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
               <span>
                 {t("overview.security_meta", {
                   count: String(summary.quarantine_count),
+                })}
+              </span>
+              <span className="inline-flex items-center gap-1 font-medium text-brand-700 transition-transform group-hover:translate-x-0.5 dark:text-brand-300">
+                {t("overview.open_section")}
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </span>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate("settings")}
+            className="group flex flex-col rounded-2xl border border-slate-200 bg-white p-5 text-left shadow-sm transition-colors hover:border-brand-300 hover:bg-brand-50/20 sm:col-span-2 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-brand-700"
+          >
+            <div className="flex w-full items-center justify-between gap-2">
+              <span className="text-sm font-medium text-slate-600 dark:text-slate-300">
+                {t("overview.card_guard")}
+              </span>
+              <Shield
+                className="h-5 w-5 text-brand-600 dark:text-brand-400"
+                aria-hidden="true"
+              />
+            </div>
+            <div className="mt-3 flex flex-wrap items-center gap-2.5">
+              <span className="text-lg font-semibold text-slate-900 dark:text-white">
+                {t(
+                  PROFILE_LABEL_KEY[
+                    effectiveDaemonStatus?.profile ?? "Standard"
+                  ],
+                )}
+              </span>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                  effectiveDaemonStatus?.running
+                    ? "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-200"
+                    : "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                }`}
+              >
+                {effectiveDaemonStatus?.running
+                  ? effectiveDaemonStatus.mode === "SystemService" ||
+                    effectiveDaemonStatus.service_installed
+                    ? t("guard.pill_service")
+                    : t("guard.pill_session")
+                  : t("guard.pill_off")}
+              </span>
+            </div>
+            <div className="mt-2 flex w-full items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+              <span>
+                {t("overview.guard_spikes_meta", {
+                  count: String(spikeCount24h),
                 })}
               </span>
               <span className="inline-flex items-center gap-1 font-medium text-brand-700 transition-transform group-hover:translate-x-0.5 dark:text-brand-300">

@@ -24,6 +24,13 @@ const mockApi = vi.hoisted(() => ({
   removeExclusion: vi.fn(),
   pickDirectory: vi.fn(),
   getAppDataInfo: vi.fn(),
+  getDaemonStatus: vi.fn(),
+  setDaemonMode: vi.fn(),
+  uninstallDaemonService: vi.fn(),
+  getGuardSettings: vi.fn(),
+  saveGuardSettings: vi.fn(),
+  setSmartProfile: vi.fn(),
+  getPerformanceTimeline: vi.fn(),
 }));
 
 vi.mock("../api/tauri", () => ({
@@ -100,6 +107,38 @@ describe("App shell", () => {
       data_dir: "/tmp/krait",
       version: "0.1.0",
       background_service_installed: false,
+    });
+    mockApi.getDaemonStatus.mockResolvedValue({
+      mode: "Off",
+      running: false,
+      service_installed: false,
+      pid: null,
+      profile: "Standard",
+      ipc_endpoint: "",
+      uptime_secs: 0,
+    });
+    mockApi.getGuardSettings.mockResolvedValue({
+      daemon_mode: "Off",
+      active_profile: "Standard",
+      idle_trap_enabled: true,
+      idle_threshold_secs: 120,
+      idle_cpu_threshold: 60,
+      idle_gpu_threshold: 50,
+      focus_throttle_hogs: false,
+    });
+    mockApi.setSmartProfile.mockImplementation(async (profile) => ({
+      mode: "Off",
+      running: false,
+      service_installed: false,
+      pid: null,
+      profile,
+      ipc_endpoint: "",
+      uptime_secs: 0,
+    }));
+    mockApi.getPerformanceTimeline.mockResolvedValue({
+      samples: [],
+      spikes: [],
+      gpus: [],
     });
   });
 

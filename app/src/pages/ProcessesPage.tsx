@@ -9,9 +9,12 @@ import {
   useVirtualizer,
 } from "@tanstack/react-virtual";
 import {
+  Activity,
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  Clock,
+  Cpu,
   ExternalLink,
   Gauge,
   LayoutList,
@@ -21,6 +24,7 @@ import {
   RefreshCw,
   Search,
   Shield,
+  ShieldAlert,
   Snowflake,
   Square,
   Sun,
@@ -29,19 +33,27 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { kraitApi } from "../api/tauri";
+import { AtomicRemediationModal } from "../components/AtomicRemediationModal";
 import { ConfirmModal } from "../components/ConfirmModal";
-import { i18n } from "../i18n";
+import { formatLocalizedText, i18n } from "../i18n";
 import type {
   AppProcessGroup,
   HogKind,
+  IdleTrapFinding,
   ProcessControlAction,
   ProcessInfo,
   ProcessSnapshot,
+  TimelineReport,
 } from "../types/krait";
 import { formatBytes, formatErrorDetail, isApiError } from "../utils/format";
 
+type ProcessesTab = "live" | "timeline";
 type ViewMode = "grouped" | "flat";
 type SortField = "cpu" | "memory" | "disk_write" | "name";
+
+function formatMetricPercent(value: number): string {
+  return String(Number(value.toFixed(1)));
+}
 
 interface ProcessTarget {
   pid: number;
@@ -170,6 +182,7 @@ function StatusBadges({
 
 export function ProcessesPage() {
   const { t } = useTranslation();
+  const [activeTab, setActiveTab] = useState<ProcessesTab>("live");
   const [snapshot, setSnapshot] = useState<ProcessSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useState<ViewMode>("grouped");
@@ -185,6 +198,19 @@ export function ProcessesPage() {
     useState<PendingElevationRetry | null>(null);
   const [pendingTerminate, setPendingTerminate] =
     useState<PendingTerminate | null>(null);
+
+  // Wave 3A: 24h Timeline, GPU Telemetry & Idle-Trap state
+  const [timelineWindowSecs, setTimelineWindowSecs] = useState<number>(86400);
+  const [timelineReport, setTimelineReport] = useState<TimelineReport | null>(
+    null,
+  );
+  const [idleFindings, setIdleFindings] = useState<IdleTrapFinding[]>([]);
+  const [timelineLoading, setTimelineLoading] = useState(false);
+  const [timelineError, setTimelineError] = useState<string | null>(null);
+  const [atomicTarget, setAtomicTarget] = useState<{
+    pid: number;
+    name: string;
+  } | null>(null);
 
   const activeRef = useRef(true);
   const inFlightRef = useRef(false);
@@ -242,6 +268,33 @@ export function ProcessesPage() {
     // Intentionally exclude `snapshot` so updates never reset the 2s interval.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paused, sampleOnce]);
+
+  const loadTimeline = useCallback(async (windowSecs: number) => {
+    setTimelineLoading(true);
+    setTimelineError(null);
+    try {
+      const [report, findings] = await Promise.all([
+        kraitApi.getPerformanceTimeline(windowSecs),
+        kraitApi.listIdleTrapFindings(),
+      ]);
+      setTimelineReport(report);
+      setIdleFindings(findings);
+    } catch (err) {
+      setTimelineError(
+        i18n.t("processes.load_failed", {
+          detail: formatErrorDetail(err, i18n.t("error.unknown")),
+        }),
+      );
+    } finally {
+      setTimelineLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === "timeline") {
+      void loadTimeline(timelineWindowSecs);
+    }
+  }, [activeTab, loadTimeline, timelineWindowSecs]);
 
   const rawByPid = useMemo(() => {
     const map = new Map<number, ProcessInfo>();
@@ -662,6 +715,351 @@ export function ProcessesPage() {
 
   return (
     <div className="space-y-5">
+      <div
+        role="tablist"
+        aria-label={t("nav.processes")}
+        className="inline-flex flex-wrap gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-sm dark:border-slate-800 dark:bg-slate-900"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "live"}
+          onClick={() => setActiveTab("live")}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition-colors ${
+            activeTab === "live"
+              ? "bg-brand-50 text-brand-800 dark:bg-brand-900/40 dark:text-brand-100"
+              : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+          }`}
+        >
+          <Activity className="h-4 w-4 shrink-0" aria-hidden="true" />
+          {t("processes.tab_live")}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "timeline"}
+          onClick={() => setActiveTab("timeline")}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition-colors ${
+            activeTab === "timeline"
+              ? "bg-brand-50 text-brand-800 dark:bg-brand-900/40 dark:text-brand-100"
+              : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+          }`}
+        >
+          <Clock className="h-4 w-4 shrink-0" aria-hidden="true" />
+          {t("processes.tab_timeline")}
+        </button>
+      </div>
+
+      {activeTab === "timeline" ? (
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                {t("timeline.title")}
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                {t("timeline.subtitle")}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800">
+                {(
+                  [
+                    [3600, "timeline.window_1h"],
+                    [21600, "timeline.window_6h"],
+                    [86400, "timeline.window_24h"],
+                  ] as const
+                ).map(([secs, labelKey]) => (
+                  <button
+                    key={secs}
+                    type="button"
+                    aria-pressed={timelineWindowSecs === secs}
+                    onClick={() => setTimelineWindowSecs(secs)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                      timelineWindowSecs === secs
+                        ? "bg-white text-brand-800 shadow-sm dark:bg-slate-700 dark:text-brand-200"
+                        : "text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                    }`}
+                  >
+                    {t(labelKey)}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={timelineLoading}
+                onClick={() => void loadTimeline(timelineWindowSecs)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${timelineLoading ? "animate-spin" : ""}`}
+                  aria-hidden="true"
+                />
+                {t("timeline.refresh")}
+              </button>
+            </div>
+          </div>
+
+          {timelineError ? (
+            <div
+              role="alert"
+              className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-100"
+            >
+              {timelineError}
+            </div>
+          ) : null}
+
+          {/* GPU Telemetry */}
+          <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center gap-2">
+              <Cpu
+                className="h-4 w-4 text-brand-600 dark:text-brand-400"
+                aria-hidden="true"
+              />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                {t("timeline.gpu_title")}
+              </h3>
+            </div>
+            {!timelineReport || timelineReport.gpus.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {t("timeline.gpu_unavailable")}
+              </p>
+            ) : (
+              <div className="grid gap-3 sm:grid-cols-2">
+                {timelineReport.gpus.map((gpu, idx) => (
+                  <div
+                    key={`${gpu.name}-${idx}`}
+                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-xs dark:border-slate-800 dark:bg-slate-800/60"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900 dark:text-white">
+                        {gpu.name}
+                      </span>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {gpu.vendor}
+                      </span>
+                    </div>
+                    <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-slate-700 dark:text-slate-200">
+                      {gpu.utilization_percent !== null ? (
+                        <span>
+                          {t("timeline.gpu_util", {
+                            percent: formatMetricPercent(
+                              gpu.utilization_percent,
+                            ),
+                          })}
+                        </span>
+                      ) : null}
+                      {gpu.temperature_celsius !== null ? (
+                        <span>
+                          {t("timeline.gpu_temp", {
+                            temp: String(gpu.temperature_celsius),
+                          })}
+                        </span>
+                      ) : null}
+                      {gpu.memory_used_bytes !== null &&
+                      gpu.memory_total_bytes !== null ? (
+                        <span>
+                          {t("timeline.gpu_memory", {
+                            used: formatBytes(gpu.memory_used_bytes),
+                            total: formatBytes(gpu.memory_total_bytes),
+                          })}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* 24h Interactive Load Bar Chart */}
+          <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              {t("timeline.bar_chart_title")}
+            </h3>
+            {!timelineReport || timelineReport.samples.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {t("timeline.samples_empty")}
+              </p>
+            ) : (
+              <div
+                aria-label={t("timeline.bar_chart_title")}
+                className="flex h-32 items-end gap-1 overflow-x-auto rounded-xl bg-slate-50 p-3 dark:bg-slate-800/60"
+              >
+                {timelineReport.samples.slice(-60).map((sample, idx) => {
+                  const cpuHeight = Math.max(
+                    4,
+                    Math.min(100, Math.round(sample.cpu_percent)),
+                  );
+                  const isHigh = sample.cpu_percent >= 75;
+                  return (
+                    <div
+                      key={`${sample.timestamp_unix_secs}-${idx}`}
+                      title={`CPU ${formatMetricPercent(sample.cpu_percent)}%${
+                        sample.gpu_utilization_percent !== null
+                          ? ` · GPU ${formatMetricPercent(sample.gpu_utilization_percent)}%`
+                          : ""
+                      }`}
+                      className="flex h-full min-w-[6px] flex-1 flex-col justify-end"
+                    >
+                      <div
+                        style={{ height: `${cpuHeight}%` }}
+                        className={`w-full rounded-t ${
+                          isHigh
+                            ? "bg-amber-500 dark:bg-amber-400"
+                            : "bg-brand-500 dark:bg-brand-400"
+                        }`}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Recent Load Spikes */}
+          <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              {t("timeline.spikes_title")}
+            </h3>
+            {!timelineReport || timelineReport.spikes.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {t("timeline.spikes_empty")}
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {timelineReport.spikes.map((spike, idx) => (
+                  <article
+                    key={`${spike.start_unix_secs}-${spike.primary_pid}-${idx}`}
+                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-xs dark:border-slate-800 dark:bg-slate-800/50"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-sm font-medium text-slate-900 dark:text-white">
+                        {formatLocalizedText(spike.summary)}
+                      </p>
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                          spike.during_idle
+                            ? "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200"
+                            : "bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200"
+                        }`}
+                      >
+                        {spike.during_idle
+                          ? t("timeline.spike_during_idle")
+                          : t("timeline.spike_during_active")}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-slate-500 dark:text-slate-400">
+                      <span>{`${spike.primary_process_name} (PID ${spike.primary_pid})`}</span>
+                      <span>{`CPU ${formatMetricPercent(spike.peak_cpu_percent)}%`}</span>
+                      {spike.peak_gpu_percent !== null ? (
+                        <span>{`GPU ${formatMetricPercent(spike.peak_gpu_percent)}%`}</span>
+                      ) : null}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Idle-Trap Stealth Miner Findings */}
+          <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center gap-2">
+              <ShieldAlert
+                className="h-4 w-4 text-rose-600 dark:text-rose-400"
+                aria-hidden="true"
+              />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                {t("timeline.idle_trap_title")}
+              </h3>
+            </div>
+            {idleFindings.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {t("timeline.idle_trap_empty")}
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {idleFindings.map((finding) => (
+                  <article
+                    key={finding.id}
+                    className="rounded-xl border border-rose-200 bg-white p-4 dark:border-rose-900/70 dark:bg-slate-900"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                            {finding.process_name}
+                          </span>
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                            {`PID ${finding.pid}`}
+                          </span>
+                          <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-medium text-rose-900 dark:bg-rose-900/40 dark:text-rose-200">
+                            {t("security.score_label", {
+                              score: String(finding.score),
+                            })}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600 dark:text-slate-300">
+                          {t("timeline.idle_trap_drop_meta", {
+                            idle_secs: String(finding.idle_secs_before_drop),
+                            peak_cpu: formatMetricPercent(
+                              finding.peak_cpu_percent,
+                            ),
+                            post_cpu: formatMetricPercent(
+                              finding.post_input_cpu_percent,
+                            ),
+                            drop_percent: formatMetricPercent(
+                              finding.drop_percent,
+                            ),
+                            latency_secs: String(finding.drop_latency_secs),
+                          })}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAtomicTarget({
+                            pid: finding.pid,
+                            name: finding.process_name,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-rose-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-800"
+                      >
+                        <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+                        {t("timeline.remediate_atomic")}
+                      </button>
+                    </div>
+
+                    <details className="mt-3 border-t border-slate-100 pt-2 text-xs dark:border-slate-800">
+                      <summary className="cursor-pointer select-none font-medium text-slate-600 hover:text-slate-900 dark:text-slate-300">
+                        {t("security.technical_details")}
+                      </summary>
+                      <div className="mt-2 space-y-1.5 rounded-lg bg-slate-50 p-3 text-slate-700 dark:bg-slate-800/60 dark:text-slate-200">
+                        {finding.exe_path ? (
+                          <code className="block break-all font-mono text-[11px]">
+                            {finding.exe_path}
+                          </code>
+                        ) : null}
+                        {finding.evidence.map((ev, eIdx) => (
+                          <div key={eIdx}>
+                            <div>{formatLocalizedText(ev.summary)}</div>
+                            {ev.technical_detail ? (
+                              <code className="block break-all font-mono text-[11px] text-slate-500">
+                                {ev.technical_detail}
+                              </code>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      ) : (
+        <>
       {/* Frozen safety banner */}
       {frozenCount > 0 ? (
         <div
@@ -1238,6 +1636,19 @@ export function ProcessesPage() {
         tone="danger"
         onConfirm={() => void handleConfirmTerminate()}
         onCancel={() => setPendingTerminate(null)}
+      />
+        </>
+      )}
+
+      <AtomicRemediationModal
+        open={atomicTarget !== null}
+        rootPid={atomicTarget?.pid ?? null}
+        targetName={atomicTarget?.name}
+        onClose={() => setAtomicTarget(null)}
+        onCompleted={() => {
+          void loadTimeline(timelineWindowSecs);
+          void sampleOnce(false);
+        }}
       />
     </div>
   );

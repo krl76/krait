@@ -28,7 +28,8 @@
     "active": true,
     "targets": "all",
     "externalBin": [
-      "binaries/krait-elevate"
+      "binaries/krait-elevate",
+      "binaries/kraitd"
     ],
     "icon": [
       "icons/32x32.png",

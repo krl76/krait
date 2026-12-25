@@ -2702,6 +2702,7 @@ dependencies = [
  "hex",
  "krait-common",
  "krait-engine",
+ "krait-ipc",
  "krait-platform",
  "krait-remediation",
  "krait-telemetry",
@@ -2754,6 +2755,20 @@ dependencies = [
  "yara-x",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "krait-ipc"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "krait-common",
+ "krait-platform",
+ "libc",
+ "serde",
+ "serde_json",
+ "windows",
 ]
 
 [[package]]

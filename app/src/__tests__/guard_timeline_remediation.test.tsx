@@ -1,0 +1,627 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+
+import type {
+  AtomicRemediationPlan,
+  AtomicRemediationReport,
+  DaemonStatus,
+  GuardSettings,
+  IdleTrapFinding,
+  ProcessSnapshot,
+  TamperFinding,
+  TimelineReport,
+} from "../types/krait";
+
+const mockApi = vi.hoisted(() => ({
+  getSettings: vi.fn(),
+  saveSettings: vi.fn(),
+  getMacosFdaStatus: vi.fn(),
+  openMacosFdaSettings: vi.fn(),
+  listFrozenPids: vi.fn(),
+  unfreezeAllAndQuit: vi.fn(),
+  forceQuitApp: vi.fn(),
+  onConfirmExitFrozen: vi.fn(),
+  onGuardAlert: vi.fn(),
+  onSecurityScanProgress: vi.fn(),
+  getOverviewSummary: vi.fn(),
+  previewSafeCaches: vi.fn(),
+  getSecuritySettings: vi.fn(),
+  saveSecuritySettings: vi.fn(),
+  setVirustotalApiKey: vi.fn(),
+  lookupCloudHash: vi.fn(),
+  setDownloadUsbGuard: vi.fn(),
+  getRuleDbStatus: vi.fn(),
+  applySignedDbBundle: vi.fn(),
+  startSecurityScan: vi.fn(),
+  cancelSecurityScan: vi.fn(),
+  scanProcessesDeep: vi.fn(),
+  quarantineThreat: vi.fn(),
+  listQuarantine: vi.fn(),
+  restoreQuarantine: vi.fn(),
+  deleteQuarantine: vi.fn(),
+  listAllowlist: vi.fn(),
+  addAllowlistEntry: vi.fn(),
+  removeAllowlistEntry: vi.fn(),
+  listExclusions: vi.fn(),
+  addExclusion: vi.fn(),
+  removeExclusion: vi.fn(),
+  pickDirectory: vi.fn(),
+  getAppDataInfo: vi.fn(),
+  sampleProcesses: vi.fn(),
+  controlProcess: vi.fn(),
+  unfreezeAllProcesses: vi.fn(),
+  revealPath: vi.fn(),
+  // Wave 3A APIs
+  getDaemonStatus: vi.fn(),
+  setDaemonMode: vi.fn(),
+  uninstallDaemonService: vi.fn(),
+  getGuardSettings: vi.fn(),
+  saveGuardSettings: vi.fn(),
+  setSmartProfile: vi.fn(),
+  getPerformanceTimeline: vi.fn(),
+  listIdleTrapFindings: vi.fn(),
+  auditSystemTampering: vi.fn(),
+  repairTamperingFinding: vi.fn(),
+  previewAtomicRemediation: vi.fn(),
+  executeAtomicRemediation: vi.fn(),
+}));
+
+vi.mock("../api/tauri", () => ({
+  kraitApi: mockApi,
+}));
+
+import { App } from "../App";
+import { AtomicRemediationModal } from "../components/AtomicRemediationModal";
+import { i18n } from "../i18n";
+import { ProcessesPage } from "../pages/ProcessesPage";
+import { SecurityPage } from "../pages/SecurityPage";
+
+const GIB = 1024 * 1024 * 1024;
+const MIB = 1024 * 1024;
+
+const DEFAULT_DAEMON_STATUS: DaemonStatus = {
+  mode: "Off",
+  running: false,
+  service_installed: false,
+  pid: null,
+  profile: "Standard",
+  ipc_endpoint: "\\\\.\\pipe\\kraitd-test",
+  uptime_secs: 0,
+};
+
+const DEFAULT_GUARD_SETTINGS: GuardSettings = {
+  daemon_mode: "Off",
+  active_profile: "Standard",
+  idle_trap_enabled: true,
+  idle_threshold_secs: 120,
+  idle_cpu_threshold: 60,
+  idle_gpu_threshold: 50,
+  focus_throttle_hogs: false,
+};
+
+const SAMPLE_PROCESS_SNAPSHOT: ProcessSnapshot = {
+  raw: [],
+  groups: [],
+  heavy_disk_writers: [],
+};
+
+const SAMPLE_TIMELINE_REPORT: TimelineReport = {
+  samples: [
+    {
+      timestamp_unix_secs: 1766665000,
+      cpu_percent: 88.5,
+      memory_used_bytes: 8 * GIB,
+      memory_total_bytes: 16 * GIB,
+      disk_write_bytes_per_sec: 4 * MIB,
+      gpu_utilization_percent: 91.0,
+      user_idle_secs: 240,
+      top_processes: [
+        {
+          pid: 7070,
+          name: "stealth-miner.exe",
+          cpu_percent: 84.0,
+          memory_bytes: 256 * MIB,
+          disk_write_bytes_per_sec: 0,
+        },
+      ],
+    },
+  ],
+  spikes: [
+    {
+      start_unix_secs: 1766664800,
+      end_unix_secs: 1766665000,
+      peak_cpu_percent: 88.5,
+      peak_gpu_percent: 91.0,
+      peak_disk_write_bytes_per_sec: 4 * MIB,
+      primary_process_name: "stealth-miner.exe",
+      primary_pid: 7070,
+      during_idle: true,
+      summary: {
+        key: "timeline.spike_summary_idle_cpu",
+        params: {
+          process: "stealth-miner.exe",
+          cpu: "88.5",
+          duration: "3m 20s",
+        },
+      },
+    },
+  ],
+  gpus: [
+    {
+      name: "NVIDIA RTX 4070",
+      vendor: "NVIDIA",
+      utilization_percent: 64.0,
+      memory_used_bytes: 4 * GIB,
+      memory_total_bytes: 12 * GIB,
+      temperature_celsius: 62,
+    },
+  ],
+};
+
+const SAMPLE_IDLE_TRAP_FINDING: IdleTrapFinding = {
+  id: "idle-trap-7070",
+  pid: 7070,
+  process_name: "stealth-miner.exe",
+  exe_path: "C:\\Users\\alice\\AppData\\Local\\Temp\\stealth-miner.exe",
+  cmdline: ["stealth-miner.exe", "--donate-level=1"],
+  parent_pid: 1,
+  sha256: "d".repeat(64),
+  idle_secs_before_drop: 240,
+  peak_cpu_percent: 84.0,
+  peak_gpu_percent: 91.0,
+  post_input_cpu_percent: 0.4,
+  drop_percent: 83.6,
+  drop_latency_secs: 2,
+  ram_matches: [],
+  detected_unix_secs: 1766665010,
+  score: 92,
+  verdict: "Malicious",
+  evidence: [
+    {
+      layer: "IdleTrap",
+      weight: 60,
+      summary: {
+        key: "evidence.idle_trap_evasion",
+        params: {
+          peak_cpu: "84.0",
+          idle_secs: "240",
+          drop_percent: "83.6",
+          latency_secs: "2",
+        },
+      },
+      technical_detail: "pid=7070; drop=83.6%; latency=2s",
+    },
+  ],
+};
+
+const SAMPLE_TAMPER_FINDINGS: TamperFinding[] = [
+  {
+    id: "hosts-hijack-1",
+    kind: "HostsHijack",
+    severity: "Critical",
+    target: "127.0.0.1 virustotal.com",
+    repairable: true,
+    summary: {
+      key: "tamper.hosts_hijack",
+      params: { domain: "virustotal.com", ip: "127.0.0.1" },
+    },
+    technical_detail: "C:\\Windows\\System32\\drivers\\etc\\hosts line 24",
+  },
+  {
+    id: "sip-disabled-1",
+    kind: "SipDisabled",
+    severity: "Warning",
+    target: "csrutil",
+    repairable: false,
+    summary: { key: "tamper.sip_disabled" },
+    technical_detail: "System Integrity Protection status: disabled.",
+  },
+];
+
+const SAMPLE_ATOMIC_PLAN: AtomicRemediationPlan = {
+  root_pid: 7070,
+  process_tree: [
+    {
+      pid: 7070,
+      name: "stealth-miner.exe",
+      exe_path: "C:\\Users\\alice\\AppData\\Local\\Temp\\stealth-miner.exe",
+    },
+    {
+      pid: 7071,
+      name: "stealth-watchdog.exe",
+      exe_path: "C:\\Users\\alice\\AppData\\Local\\Temp\\stealth-miner.exe",
+    },
+  ],
+  matching_startup_entries: [
+    {
+      id: "hkcu-miner-1",
+      name: "StealthPersist",
+      command: "C:\\Users\\alice\\AppData\\Local\\Temp\\stealth-miner.exe",
+      executable_path:
+        "C:\\Users\\alice\\AppData\\Local\\Temp\\stealth-miner.exe",
+      declared_publisher: null,
+      verified_signature: false,
+      signature_status: { status: "Unsigned" },
+      origin: "UserTempOrDownloads",
+      impact: "High",
+      impact_is_estimate: true,
+      scope: "User",
+      source_kind: "Registry Run",
+      source_location: "HKCU\\Run",
+      enabled: true,
+      requires_elevation: false,
+    },
+  ],
+  binaries_to_quarantine: [
+    "C:\\Users\\alice\\AppData\\Local\\Temp\\stealth-miner.exe",
+  ],
+};
+
+const SAMPLE_ATOMIC_REPORT: AtomicRemediationReport = {
+  steps_executed: [
+    "FreezeTree",
+    "RemovePersistence",
+    "QuarantineBinaries",
+    "TerminateTree",
+    "AuditTampering",
+  ],
+  frozen_pids: [7070, 7071],
+  disabled_startup_ids: ["hkcu-miner-1"],
+  quarantined_ids: ["q-atomic-1"],
+  terminated_pids: [7070, 7071],
+  tamper_findings: [],
+  warnings: [],
+};
+
+describe("Wave 3A Background Guard, 24h Timeline, Tamper Audit & Atomic Remediation", () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  beforeEach(async () => {
+    await i18n.changeLanguage("en");
+    mockApi.getSettings.mockResolvedValue({
+      locale: "en",
+      theme: "System",
+      stale_days_threshold: 30,
+      large_file_min_mb: 100,
+      duplicate_min_mb: 1,
+    });
+    mockApi.saveSettings.mockResolvedValue(undefined);
+    mockApi.getMacosFdaStatus.mockResolvedValue(null);
+    mockApi.openMacosFdaSettings.mockResolvedValue(undefined);
+    mockApi.listFrozenPids.mockResolvedValue([]);
+    mockApi.unfreezeAllAndQuit.mockResolvedValue([]);
+    mockApi.forceQuitApp.mockResolvedValue(undefined);
+    mockApi.onConfirmExitFrozen.mockResolvedValue(() => {});
+    mockApi.onGuardAlert.mockResolvedValue(() => {});
+    mockApi.onSecurityScanProgress.mockResolvedValue(() => {});
+    mockApi.getOverviewSummary.mockResolvedValue({
+      reclaimable_cache_bytes: 0,
+      cache_categories_count: 0,
+      active_startup_count: 0,
+      total_processes: 10,
+      resource_hog_count: 0,
+      cpu_usage_percent: 5,
+      memory_used_bytes: 1024,
+      memory_total_bytes: 4096,
+      drives: [],
+      battery: null,
+      has_critical_issue: false,
+      security_rule_count: 14,
+      security_using_bundled_starter: true,
+      download_usb_guard_enabled: true,
+      quarantine_count: 0,
+    });
+    mockApi.previewSafeCaches.mockResolvedValue([]);
+    mockApi.getSecuritySettings.mockResolvedValue({
+      download_usb_guard_enabled: true,
+      cloud_lookup_enabled: false,
+      malwarebazaar_enabled: true,
+      virustotal_api_key_configured: false,
+    });
+    mockApi.saveSecuritySettings.mockImplementation(async (s) => s);
+    mockApi.getRuleDbStatus.mockResolvedValue({
+      version: "starter-0.1.0",
+      rule_count: 14,
+      hash_count: 0,
+      signed_by_key_id: null,
+      updated_unix_secs: 0,
+      using_bundled_starter: true,
+    });
+    mockApi.listQuarantine.mockResolvedValue([]);
+    mockApi.listAllowlist.mockResolvedValue([]);
+    mockApi.listExclusions.mockResolvedValue([]);
+    mockApi.getAppDataInfo.mockResolvedValue({
+      data_dir: "/tmp/krait",
+      version: "0.1.0",
+      background_service_installed: false,
+    });
+    mockApi.sampleProcesses.mockResolvedValue(SAMPLE_PROCESS_SNAPSHOT);
+    mockApi.controlProcess.mockResolvedValue(undefined);
+    mockApi.unfreezeAllProcesses.mockResolvedValue([]);
+    mockApi.revealPath.mockResolvedValue(undefined);
+    mockApi.getDaemonStatus.mockResolvedValue(DEFAULT_DAEMON_STATUS);
+    mockApi.setDaemonMode.mockImplementation(async (mode) => ({
+      ...DEFAULT_DAEMON_STATUS,
+      mode,
+      running: mode !== "Off",
+      service_installed: mode === "SystemService",
+    }));
+    mockApi.uninstallDaemonService.mockResolvedValue(DEFAULT_DAEMON_STATUS);
+    mockApi.getGuardSettings.mockResolvedValue(DEFAULT_GUARD_SETTINGS);
+    mockApi.saveGuardSettings.mockImplementation(async (s) => s);
+    mockApi.setSmartProfile.mockImplementation(async (profile) => ({
+      ...DEFAULT_DAEMON_STATUS,
+      profile,
+    }));
+    mockApi.getPerformanceTimeline.mockResolvedValue(SAMPLE_TIMELINE_REPORT);
+    mockApi.listIdleTrapFindings.mockResolvedValue([SAMPLE_IDLE_TRAP_FINDING]);
+    mockApi.auditSystemTampering.mockResolvedValue(SAMPLE_TAMPER_FINDINGS);
+    mockApi.repairTamperingFinding.mockResolvedValue({
+      finding_id: "hosts-hijack-1",
+      repaired: true,
+      detail: { key: "tamper.repaired_hosts_line" },
+    });
+    mockApi.previewAtomicRemediation.mockResolvedValue(SAMPLE_ATOMIC_PLAN);
+    mockApi.executeAtomicRemediation.mockResolvedValue(SAMPLE_ATOMIC_REPORT);
+  });
+
+  it("test_background_guard_defaults_off_and_profile_switcher_updates_mode", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Header pill defaults to 0% background and Standard profile
+    const header = screen.getByRole("banner");
+    await waitFor(() => {
+      expect(within(header).getByText("0% background")).toBeInTheDocument();
+    });
+    const standardBtn = within(header).getByRole("button", {
+      name: "Standard",
+    });
+    expect(standardBtn).toHaveAttribute("aria-pressed", "true");
+
+    // Switch smart profile to AFK Guard
+    const afkBtn = within(header).getByRole("button", { name: "AFK Guard" });
+    await user.click(afkBtn);
+    await waitFor(() => {
+      expect(mockApi.setSmartProfile).toHaveBeenCalledWith("AfkGuard");
+      expect(afkBtn).toHaveAttribute("aria-pressed", "true");
+    });
+
+    // Clicking the status pill navigates to Settings -> Background Guard card
+    await user.click(
+      within(header).getByRole("button", { name: "0% background" }),
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Background Guard (kraitd)")).toBeInTheDocument();
+    });
+
+    // Background Guard defaults strictly to Off (0% background)
+    const offRadio = screen.getByRole("radio", { name: /Off \(0% background\)/i });
+    expect(offRadio).toBeChecked();
+
+    // Stop & Uninstall Service Cleanly button requires confirmation then invokes IPC
+    await user.click(
+      screen.getByRole("button", { name: "Stop & Uninstall Service Cleanly" }),
+    );
+    const dialog = screen.getByRole("dialog");
+    await user.click(
+      within(dialog).getByRole("button", {
+        name: "Stop & Uninstall Service Cleanly",
+      }),
+    );
+    await waitFor(() => {
+      expect(mockApi.uninstallDaemonService).toHaveBeenCalledTimes(1);
+      expect(
+        screen.getByText(
+          "Background Guard stopped and removed cleanly with zero leftovers.",
+        ),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("test_timeline_tab_shows_24h_spikes_gpu_and_idle_trap_finding", async () => {
+    const user = userEvent.setup();
+    render(<ProcessesPage />);
+
+    const timelineTab = await screen.findByRole("tab", {
+      name: "24h Timeline & Idle-Trap",
+    });
+    await user.click(timelineTab);
+
+    await waitFor(() => {
+      expect(mockApi.getPerformanceTimeline).toHaveBeenCalledWith(86400);
+      expect(mockApi.listIdleTrapFindings).toHaveBeenCalled();
+      expect(screen.getByText("NVIDIA RTX 4070")).toBeInTheDocument();
+    });
+
+    // GPU telemetry metrics
+    expect(screen.getByText("Utilization: 64%")).toBeInTheDocument();
+    expect(screen.getByText("Temp: 62 °C")).toBeInTheDocument();
+
+    // 24h load spike card
+    expect(
+      screen.getByText(
+        "stealth-miner.exe ran CPU at 88.5% while your PC was idle (3m 20s).",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Occurred while PC was idle")).toBeInTheDocument();
+
+    // Idle-Trap finding with collapsible details and 1-click 5-Step Atomic Cleanup
+    expect(screen.getByText("Idle-Trap Stealth Miner Findings")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Idle 240s · Peak 84% → 0.4% (dropped 83.6% in 2s)",
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "5-Step Atomic Cleanup" }),
+    );
+    await waitFor(() => {
+      expect(mockApi.previewAtomicRemediation).toHaveBeenCalledWith(7070);
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+    });
+  });
+
+  it("test_tamper_audit_tab_lists_findings_and_repairs_hosts_hijack", async () => {
+    mockApi.repairTamperingFinding
+      .mockRejectedValueOnce({
+        code: "elevation_required",
+        message: { key: "error.elevation_required" },
+      })
+      .mockResolvedValueOnce({
+        finding_id: "hosts-hijack-1",
+        repaired: true,
+        detail: { key: "tamper.repaired_hosts_line" },
+      });
+
+    const user = userEvent.setup();
+    render(<SecurityPage />);
+
+    const tamperTab = await screen.findByRole("tab", {
+      name: "System Tamper Audit",
+    });
+    await user.click(tamperTab);
+
+    await waitFor(() => {
+      expect(mockApi.auditSystemTampering).toHaveBeenCalled();
+      expect(
+        screen.getByText(
+          'Hosts file redirects security or update domain "virustotal.com" to 127.0.0.1.',
+        ),
+      ).toBeInTheDocument();
+    });
+
+    // Non-repairable SIP finding shows manual recovery guidance instead of a repair button
+    expect(
+      screen.getByText("macOS System Integrity Protection (SIP) is disabled."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Manual OS recovery required")).toBeInTheDocument();
+
+    // Clicking Repair Safely triggers unprivileged attempt, then elevation retry
+    await user.click(screen.getByRole("button", { name: "Repair Safely" }));
+    await waitFor(() => {
+      expect(mockApi.repairTamperingFinding).toHaveBeenNthCalledWith(
+        1,
+        "HostsHijack",
+        "127.0.0.1 virustotal.com",
+        false,
+      );
+      expect(
+        screen.getByRole("button", { name: "Retry with administrator approval" }),
+      ).toBeInTheDocument();
+    });
+
+    mockApi.auditSystemTampering.mockResolvedValueOnce([
+      SAMPLE_TAMPER_FINDINGS[1]!,
+    ]);
+    await user.click(
+      screen.getByRole("button", { name: "Retry with administrator approval" }),
+    );
+    await waitFor(() => {
+      expect(mockApi.repairTamperingFinding).toHaveBeenNthCalledWith(
+        2,
+        "HostsHijack",
+        "127.0.0.1 virustotal.com",
+        true,
+      );
+      expect(
+        screen.getByText("Repaired safely: 127.0.0.1 virustotal.com"),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("test_atomic_remediation_modal_shows_five_steps_and_executes", async () => {
+    mockApi.executeAtomicRemediation
+      .mockRejectedValueOnce({
+        code: "elevation_required",
+        message: { key: "error.elevation_required" },
+      })
+      .mockResolvedValueOnce(SAMPLE_ATOMIC_REPORT);
+
+    const onCompleted = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <AtomicRemediationModal
+        open={true}
+        rootPid={7070}
+        targetName="stealth-miner.exe"
+        onClose={vi.fn()}
+        onCompleted={onCompleted}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockApi.previewAtomicRemediation).toHaveBeenCalledWith(7070);
+      expect(
+        screen.getByText("1. Freeze process & watchdog tree"),
+      ).toBeInTheDocument();
+    });
+
+    // All 5 strict steps rendered
+    expect(
+      screen.getByText("2. Disable matching startup persistence"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("3. Encrypt & quarantine binaries"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("4. Terminate frozen process tree"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("5. Audit OS tampering")).toBeInTheDocument();
+
+    // Preview counts & items rendered
+    expect(
+      screen.getByText("Processes to freeze & stop (2)"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Startup entries to disable (1)"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Binaries to quarantine (1)"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/stealth-watchdog\.exe/)).toBeInTheDocument();
+
+    // First click hits elevation_required -> retries cleanly with allowElevation=true
+    await user.click(
+      screen.getByRole("button", { name: "Run Atomic Remediation" }),
+    );
+    await waitFor(() => {
+      expect(mockApi.executeAtomicRemediation).toHaveBeenNthCalledWith(
+        1,
+        7070,
+        false,
+      );
+      expect(
+        screen.getByRole("button", { name: "Retry with administrator approval" }),
+      ).toBeInTheDocument();
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: "Retry with administrator approval" }),
+    );
+    await waitFor(() => {
+      expect(mockApi.executeAtomicRemediation).toHaveBeenNthCalledWith(
+        2,
+        7070,
+        true,
+      );
+      expect(
+        screen.getByText(
+          "Atomic remediation completed: 2 stopped, 1 startup disabled, 1 quarantined.",
+        ),
+      ).toBeInTheDocument();
+    });
+    expect(onCompleted).toHaveBeenCalledWith(SAMPLE_ATOMIC_REPORT);
+  });
+});

@@ -7,15 +7,21 @@ import type {
   AllowlistKind,
   AppDataInfo,
   AppSettings,
+  AtomicRemediationPlan,
+  AtomicRemediationReport,
   CachePreview,
   CleanupActionMode,
   CleanupHistoryEntry,
   CleanupSummary,
   CloudHashReport,
+  DaemonMode,
+  DaemonStatus,
   DiskScanReport,
   DuplicateGroup,
   FrozenExitPayload,
+  GuardSettings,
   HardwareHealthReport,
+  IdleTrapFinding,
   OverviewSummary,
   ProcessControlAction,
   ProcessDeepScanReport,
@@ -27,8 +33,13 @@ import type {
   SecurityScanProgressPayload,
   SecurityScanReport,
   SecuritySettings,
+  SmartProfile,
   StartupEntry,
+  TamperFinding,
+  TamperKind,
+  TamperRepairResult,
   ThreatVerdict,
+  TimelineReport,
 } from "../types/krait";
 
 export const kraitApi = {
@@ -283,5 +294,57 @@ export const kraitApi = {
   ): Promise<UnlistenFn> =>
     listen<FrozenExitPayload>("krait://confirm-exit-frozen", (event) => {
       handler(event.payload);
+    }),
+
+  getDaemonStatus: (): Promise<DaemonStatus> =>
+    invoke<DaemonStatus>("get_daemon_status"),
+
+  setDaemonMode: (mode: DaemonMode): Promise<DaemonStatus> =>
+    invoke<DaemonStatus>("set_daemon_mode", { mode }),
+
+  uninstallDaemonService: (): Promise<DaemonStatus> =>
+    invoke<DaemonStatus>("uninstall_daemon_service"),
+
+  getGuardSettings: (): Promise<GuardSettings> =>
+    invoke<GuardSettings>("get_guard_settings"),
+
+  saveGuardSettings: (settings: GuardSettings): Promise<GuardSettings> =>
+    invoke<GuardSettings>("save_guard_settings", { settings }),
+
+  setSmartProfile: (profile: SmartProfile): Promise<DaemonStatus> =>
+    invoke<DaemonStatus>("set_smart_profile", { profile }),
+
+  getPerformanceTimeline: (windowSecs: number): Promise<TimelineReport> =>
+    invoke<TimelineReport>("get_performance_timeline", { windowSecs }),
+
+  listIdleTrapFindings: (): Promise<IdleTrapFinding[]> =>
+    invoke<IdleTrapFinding[]>("list_idle_trap_findings"),
+
+  auditSystemTampering: (): Promise<TamperFinding[]> =>
+    invoke<TamperFinding[]>("audit_system_tampering"),
+
+  repairTamperingFinding: (
+    kind: TamperKind,
+    target: string,
+    allowElevation: boolean,
+  ): Promise<TamperRepairResult> =>
+    invoke<TamperRepairResult>("repair_tampering_finding", {
+      kind,
+      target,
+      allowElevation,
+    }),
+
+  previewAtomicRemediation: (
+    rootPid: number,
+  ): Promise<AtomicRemediationPlan> =>
+    invoke<AtomicRemediationPlan>("preview_atomic_remediation", { rootPid }),
+
+  executeAtomicRemediation: (
+    rootPid: number,
+    allowElevation: boolean,
+  ): Promise<AtomicRemediationReport> =>
+    invoke<AtomicRemediationReport>("execute_atomic_remediation", {
+      rootPid,
+      allowElevation,
     }),
 };

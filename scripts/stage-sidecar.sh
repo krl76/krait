@@ -38,12 +38,17 @@ if [[ -z "$TARGET" ]]; then
   exit 1
 fi
 
-BUILD_ARGS=(build --manifest-path "$CARGO_TOML" -p krait-elevate --target "$TARGET")
+SIDECARS=("krait-elevate" "kraitd")
+
+BUILD_ARGS=(build --manifest-path "$CARGO_TOML" --target "$TARGET")
+for pkg in "${SIDECARS[@]}"; do
+  BUILD_ARGS+=(-p "$pkg")
+done
 if [[ "$PROFILE" == "release" ]]; then
   BUILD_ARGS+=(--release)
 fi
 
-echo "Building krait-elevate ($PROFILE, target=$TARGET)..."
+echo "Building sidecars (${SIDECARS[*]}) ($PROFILE, target=$TARGET)..."
 cargo "${BUILD_ARGS[@]}"
 
 EXT=""
@@ -51,18 +56,19 @@ if [[ "$TARGET" == *windows* ]]; then
   EXT=".exe"
 fi
 
-SRC="$REPO_ROOT/target/$TARGET/$PROFILE/krait-elevate$EXT"
-if [[ ! -f "$SRC" ]]; then
-  echo "Built sidecar binary not found at: $SRC" >&2
-  exit 1
-fi
-
 DEST_DIR="$REPO_ROOT/app/src-tauri/binaries"
 mkdir -p "$DEST_DIR"
-DEST="$DEST_DIR/krait-elevate-$TARGET$EXT"
-cp "$SRC" "$DEST"
-if [[ -z "$EXT" ]]; then
-  chmod 0755 "$DEST"
-fi
 
-echo "Staged sidecar: $DEST"
+for bin_name in "${SIDECARS[@]}"; do
+  SRC="$REPO_ROOT/target/$TARGET/$PROFILE/${bin_name}${EXT}"
+  if [[ ! -f "$SRC" ]]; then
+    echo "Built sidecar binary not found at: $SRC" >&2
+    exit 1
+  fi
+  DEST="$DEST_DIR/${bin_name}-${TARGET}${EXT}"
+  cp "$SRC" "$DEST"
+  if [[ -z "$EXT" ]]; then
+    chmod 0755 "$DEST"
+  fi
+  echo "Staged sidecar: $DEST"
+done

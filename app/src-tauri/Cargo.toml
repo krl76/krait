@@ -21,6 +21,7 @@ tauri-build = { version = "2", features = [] }
 hex = "0.4"
 krait-common = { path = "../../crates/krait-common" }
 krait-engine = { path = "../../crates/krait-engine" }
+krait-ipc = { path = "../../crates/krait-ipc" }
 krait-platform = { path = "../../crates/krait-platform" }
 krait-remediation = { path = "../../crates/krait-remediation" }
 krait-telemetry = { path = "../../crates/krait-telemetry" }

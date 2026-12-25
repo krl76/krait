@@ -109,9 +109,9 @@ See the full technical design in **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
 ---
 
-## CLI Usage (Wave 1–2 Active + Planned Wave 3)
+## CLI Usage (Wave 1–3A Active)
 
-> Krait is in active development (see [Roadmap](#roadmap)). Wave 1–2 commands below are active now; Wave 3 adds Chameleon Rescue, timeline, and deep system audit commands:
+> Krait is in active development (see [Roadmap](#roadmap)). Wave 1, Wave 2, and Wave 3A commands below are active now:
 
 ```bash
 # Wave 1: Preview reclaimable safe caches (dry-run by default)
@@ -132,10 +132,12 @@ krait processes --deep
 krait quarantine list
 krait rules status
 
-# Planned (Wave 3): Chameleon Rescue, 24h timeline & system audit
+# Wave 3A: Opt-in background guard, Chameleon Rescue, 24h timeline, OS tamper audit & 5-step atomic remediation
+krait daemon status
 krait rescue --chameleon
 krait timeline --idle-anomalies
 krait audit --system
+krait remediate --pid 1234 --preview
 ```
 
 ---
@@ -146,7 +148,8 @@ krait audit --system
 - [x] Multi-language documentation, open-source repository & `.grace/` governance (`en`, `ru`, `es`, `zh-CN`)
 - [x] **Wave 1 — Everyday PC Care App & CLI (0% Background):** Cargo workspace, `krait-common`, `krait-platform` (Windows 10/11, macOS 13+ with IOKit/TCC UX, Linux), `krait-elevate` one-shot helper, safe cache / stale / duplicate cleaner + disk map, live process Freeze/Eco-Throttle, reversible startup auditor (origin + unverified metadata), S.M.A.R.T./battery/sleep blockers, Tauri 2 + React UI, `krait-cli`, and split `ci.yml`/`release.yml` (unsigned/ad-hoc preview installers, bundle ID `io.github.krl76.krait`)
 - [x] **Wave 2 — Antivirus & Threat Protection:** `krait-engine` 6-layer scanner (`redb` + Bloom + `goblin` + `yara-x`), real OS cryptographic signature verification, Ed25519-signed DB updater, ChaCha20-Poly1305 quarantine, on-demand RAM YARA-X scan, Download & USB Guard, opt-in hash-only cloud lookup
-- [ ] **Wave 3 — Optional Background Guard (`kraitd`), Anti-Miner & Advanced Tools:** Opt-in `kraitd` + `krait-ipc`, Chameleon Rescue CLI, 24h performance timeline, Idle-Trap correlator, GPU monitoring, atomic watchdog remediation, NetWatch & proxy/DNS/DoH/root CA audit, Privacy/Clipper Guard, Clean Uninstaller, and Smart Profiles (`AFK Guard`, `Focus/Game`)
+- [x] **Wave 3A — Optional Background Guard (`kraitd`), Anti-Miner & Atomic Remediation:** Opt-in `kraitd` (`DaemonMode::Off` by default) + ACL-protected `krait-ipc`, Chameleon Rescue CLI, 24h performance timeline & GPU telemetry, Idle-Trap stealth miner correlator, strict 5-step atomic watchdog remediation, OS tampering audit & safe repair (`hosts`, Defender exclusions, Gatekeeper/SIP, `ld.so.preload`), and Smart Profiles (`Standard`, `AFK Guard`, `Focus / Game Mode`)
+- [ ] **Wave 3B — Network, Privacy & Clean Uninstaller:** Optional NetWatch & proxy/DNS/DoH/root CA audit, Privacy/Clipper Guard (camera/mic/clipboard), and leftover-aware Clean Uninstaller
 
 ---
 

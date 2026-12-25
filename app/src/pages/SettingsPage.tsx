@@ -1,6 +1,7 @@
 import {
   FolderPlus,
   Info,
+  Shield,
   ShieldCheck,
   Trash2,
 } from "lucide-react";
@@ -8,10 +9,14 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { kraitApi } from "../api/tauri";
+import { ConfirmModal } from "../components/ConfirmModal";
 import { SUPPORTED_LOCALES, i18n } from "../i18n";
 import type {
   AppDataInfo,
   AppSettings,
+  DaemonMode,
+  DaemonStatus,
+  GuardSettings,
   LocaleCode,
   ThemeMode,
 } from "../types/krait";
@@ -22,7 +27,18 @@ interface SettingsPageProps {
   macosFdaStatus: boolean | null;
   onSettingsChange: (next: AppSettings) => Promise<void> | void;
   onOpenMacosFdaSettings: () => Promise<void> | void;
+  onDaemonStatusChange?: (status: DaemonStatus) => void;
 }
+
+const DEFAULT_GUARD_SETTINGS: GuardSettings = {
+  daemon_mode: "Off",
+  active_profile: "Standard",
+  idle_trap_enabled: true,
+  idle_threshold_secs: 120,
+  idle_cpu_threshold: 60,
+  idle_gpu_threshold: 50,
+  focus_throttle_hogs: false,
+};
 
 const MAX_STALE_DAYS = 36_500;
 const MAX_FILE_MIN_MB = 1_000_000;
@@ -44,6 +60,7 @@ export function SettingsPage({
   macosFdaStatus,
   onSettingsChange,
   onOpenMacosFdaSettings,
+  onDaemonStatusChange,
 }: SettingsPageProps) {
   const { t } = useTranslation();
   const [staleDaysInput, setStaleDaysInput] = useState(
@@ -66,6 +83,25 @@ export function SettingsPage({
 
   const [appDataInfo, setAppDataInfo] = useState<AppDataInfo | null>(null);
   const [appInfoError, setAppInfoError] = useState<string | null>(null);
+
+  // Wave 3A: Background Guard (`kraitd`) settings & lifecycle state
+  const [guardSettings, setGuardSettings] = useState<GuardSettings>(
+    DEFAULT_GUARD_SETTINGS,
+  );
+  const [daemonStatus, setDaemonStatus] = useState<DaemonStatus | null>(null);
+  const [idleSecsInput, setIdleSecsInput] = useState(
+    String(DEFAULT_GUARD_SETTINGS.idle_threshold_secs),
+  );
+  const [idleCpuInput, setIdleCpuInput] = useState(
+    String(DEFAULT_GUARD_SETTINGS.idle_cpu_threshold),
+  );
+  const [idleGpuInput, setIdleGpuInput] = useState(
+    String(DEFAULT_GUARD_SETTINGS.idle_gpu_threshold),
+  );
+  const [guardBusy, setGuardBusy] = useState(false);
+  const [guardError, setGuardError] = useState<string | null>(null);
+  const [guardNotice, setGuardNotice] = useState<string | null>(null);
+  const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false);
 
   useEffect(() => {
     setStaleDaysInput(String(settings.stale_days_threshold));
@@ -113,6 +149,27 @@ export function SettingsPage({
           );
         }
       });
+
+    void kraitApi
+      .getGuardSettings?.()
+      .then((loaded) => {
+        if (active) {
+          setGuardSettings(loaded);
+          setIdleSecsInput(String(loaded.idle_threshold_secs));
+          setIdleCpuInput(String(loaded.idle_cpu_threshold));
+          setIdleGpuInput(String(loaded.idle_gpu_threshold));
+        }
+      })
+      .catch(() => {});
+
+    void kraitApi
+      .getDaemonStatus?.()
+      .then((status) => {
+        if (active) {
+          setDaemonStatus(status);
+        }
+      })
+      .catch(() => {});
 
     return () => {
       active = false;
@@ -224,6 +281,99 @@ export function SettingsPage({
     }
   };
 
+  const handleSelectDaemonMode = async (mode: DaemonMode) => {
+    setGuardBusy(true);
+    setGuardError(null);
+    setGuardNotice(null);
+    try {
+      const status = await kraitApi.setDaemonMode(mode);
+      setDaemonStatus(status);
+      setGuardSettings((prev) => ({ ...prev, daemon_mode: status.mode }));
+      onDaemonStatusChange?.(status);
+      setAppDataInfo((prev) =>
+        prev
+          ? { ...prev, background_service_installed: status.service_installed }
+          : prev,
+      );
+    } catch (err) {
+      setGuardError(
+        t("guard.action_failed", {
+          detail: formatErrorDetail(err, t("error.unknown")),
+        }),
+      );
+    } finally {
+      setGuardBusy(false);
+    }
+  };
+
+  const handleSaveGuardSettings = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setGuardError(null);
+    setGuardNotice(null);
+    const idleSecs = Number.parseInt(idleSecsInput.trim(), 10);
+    const cpuThr = Number.parseFloat(idleCpuInput.trim());
+    const gpuThr = Number.parseFloat(idleGpuInput.trim());
+    if (
+      !Number.isSafeInteger(idleSecs) ||
+      idleSecs < 10 ||
+      idleSecs > 86_400 ||
+      !Number.isFinite(cpuThr) ||
+      cpuThr < 1 ||
+      cpuThr > 100 ||
+      !Number.isFinite(gpuThr) ||
+      gpuThr < 1 ||
+      gpuThr > 100
+    ) {
+      setGuardError(t("guard.validation_error"));
+      return;
+    }
+
+    setGuardBusy(true);
+    try {
+      const saved = await kraitApi.saveGuardSettings({
+        ...guardSettings,
+        idle_threshold_secs: idleSecs,
+        idle_cpu_threshold: cpuThr,
+        idle_gpu_threshold: gpuThr,
+      });
+      setGuardSettings(saved);
+      setGuardNotice(t("guard.saved_notice"));
+    } catch (err) {
+      setGuardError(
+        t("guard.action_failed", {
+          detail: formatErrorDetail(err, t("error.unknown")),
+        }),
+      );
+    } finally {
+      setGuardBusy(false);
+    }
+  };
+
+  const handleConfirmUninstallService = async () => {
+    setConfirmUninstallOpen(false);
+    setGuardBusy(true);
+    setGuardError(null);
+    setGuardNotice(null);
+    try {
+      const status = await kraitApi.uninstallDaemonService();
+      setDaemonStatus(status);
+      setGuardSettings((prev) => ({ ...prev, daemon_mode: "Off" }));
+      onDaemonStatusChange?.(status);
+      setAppDataInfo((prev) =>
+        prev ? { ...prev, background_service_installed: false } : prev,
+      );
+      setGuardNotice(t("guard.uninstalled_notice"));
+    } catch (err) {
+      setGuardError(
+        t("guard.action_failed", {
+          detail: formatErrorDetail(err, t("error.unknown")),
+        }),
+      );
+    } finally {
+      setGuardBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {settingsError ? (
@@ -304,6 +454,214 @@ export function SettingsPage({
             </select>
           </div>
         </div>
+      </section>
+
+      {/* Background Guard (kraitd) — strictly OFF by default */}
+      <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Shield
+              className="mt-0.5 h-5 w-5 shrink-0 text-brand-600 dark:text-brand-400"
+              aria-hidden="true"
+            />
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                {t("guard.status_title")}
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                {t("guard.status_desc")}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span
+              className={`rounded-full px-2.5 py-0.5 font-medium ${
+                daemonStatus?.running
+                  ? "bg-emerald-100 text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-200"
+                  : "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+              }`}
+            >
+              {daemonStatus?.running && daemonStatus.pid !== null
+                ? t("guard.running_pid", { pid: String(daemonStatus.pid) })
+                : t("guard.stopped")}
+            </span>
+            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+              {daemonStatus?.service_installed
+                ? t("guard.service_installed")
+                : t("guard.service_not_installed")}
+            </span>
+          </div>
+        </div>
+
+        <fieldset disabled={guardBusy} className="grid gap-3 sm:grid-cols-3">
+          {(
+            [
+              ["Off", "guard.mode_off", "guard.mode_off_desc"],
+              ["Session", "guard.mode_session", "guard.mode_session_desc"],
+              [
+                "SystemService",
+                "guard.mode_service",
+                "guard.mode_service_desc",
+              ],
+            ] as const
+          ).map(([mode, titleKey, descKey]) => {
+            const selected = guardSettings.daemon_mode === mode;
+            return (
+              <label
+                key={mode}
+                className={`flex cursor-pointer flex-col gap-1 rounded-xl border p-3.5 text-xs transition-colors ${
+                  selected
+                    ? "border-brand-500 bg-brand-50/50 dark:border-brand-600 dark:bg-brand-900/20"
+                    : "border-slate-200 bg-slate-50/60 hover:bg-slate-100/70 dark:border-slate-800 dark:bg-slate-800/40 dark:hover:bg-slate-800"
+                }`}
+              >
+                <span className="flex items-center gap-2 font-semibold text-slate-900 dark:text-white">
+                  <input
+                    type="radio"
+                    name="krait-daemon-mode"
+                    value={mode}
+                    checked={selected}
+                    onChange={() => void handleSelectDaemonMode(mode)}
+                    className="h-3.5 w-3.5 text-brand-700 focus:ring-brand-500"
+                  />
+                  {t(titleKey)}
+                </span>
+                <span className="text-slate-600 dark:text-slate-300">
+                  {t(descKey)}
+                </span>
+              </label>
+            );
+          })}
+        </fieldset>
+
+        <form
+          noValidate
+          onSubmit={(event) => void handleSaveGuardSettings(event)}
+          className="space-y-4 border-t border-slate-100 pt-4 dark:border-slate-800"
+        >
+          <div className="space-y-2">
+            <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-100">
+              <input
+                type="checkbox"
+                checked={guardSettings.idle_trap_enabled}
+                onChange={(event) =>
+                  setGuardSettings((prev) => ({
+                    ...prev,
+                    idle_trap_enabled: event.target.checked,
+                  }))
+                }
+                className="h-4 w-4 rounded border-slate-300 text-brand-700 focus:ring-brand-500"
+              />
+              {t("guard.idle_trap_toggle")}
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-100">
+              <input
+                type="checkbox"
+                checked={guardSettings.focus_throttle_hogs}
+                onChange={(event) =>
+                  setGuardSettings((prev) => ({
+                    ...prev,
+                    focus_throttle_hogs: event.target.checked,
+                  }))
+                }
+                className="h-4 w-4 rounded border-slate-300 text-brand-700 focus:ring-brand-500"
+              />
+              {t("guard.focus_throttle_hogs")}
+            </label>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div>
+              <label
+                htmlFor="krait-idle-threshold"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-200"
+              >
+                {t("guard.idle_threshold_label")}
+              </label>
+              <input
+                id="krait-idle-threshold"
+                type="number"
+                min={10}
+                max={86400}
+                value={idleSecsInput}
+                onChange={(event) => setIdleSecsInput(event.target.value)}
+                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="krait-idle-cpu"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-200"
+              >
+                {t("guard.idle_cpu_threshold_label")}
+              </label>
+              <input
+                id="krait-idle-cpu"
+                type="number"
+                min={1}
+                max={100}
+                value={idleCpuInput}
+                onChange={(event) => setIdleCpuInput(event.target.value)}
+                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="krait-idle-gpu"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-200"
+              >
+                {t("guard.idle_gpu_threshold_label")}
+              </label>
+              <input
+                id="krait-idle-gpu"
+                type="number"
+                min={1}
+                max={100}
+                value={idleGpuInput}
+                onChange={(event) => setIdleGpuInput(event.target.value)}
+                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              />
+            </div>
+          </div>
+
+          {guardError ? (
+            <p
+              role="alert"
+              className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-100"
+            >
+              {guardError}
+            </p>
+          ) : null}
+
+          {guardNotice ? (
+            <p
+              role="status"
+              className="text-xs font-medium text-emerald-700 dark:text-emerald-300"
+            >
+              {guardNotice}
+            </p>
+          ) : null}
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="submit"
+              disabled={guardBusy}
+              className="rounded-lg bg-brand-700 px-4 py-2 text-sm font-medium text-white hover:bg-brand-800 disabled:opacity-50"
+            >
+              {t("guard.save_settings")}
+            </button>
+
+            <button
+              type="button"
+              disabled={guardBusy}
+              onClick={() => setConfirmUninstallOpen(true)}
+              className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-medium text-rose-800 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-900/70 dark:bg-rose-950/40 dark:text-rose-200"
+            >
+              {t("guard.uninstall_service")}
+            </button>
+          </div>
+        </form>
       </section>
 
       {/* Scan Defaults */}
@@ -594,6 +952,17 @@ export function SettingsPage({
           </div>
         ) : null}
       </section>
+
+      <ConfirmModal
+        open={confirmUninstallOpen}
+        title={t("guard.uninstall_confirm_title")}
+        body={t("guard.uninstall_confirm_body")}
+        confirmLabel={t("guard.uninstall_service")}
+        cancelLabel={t("common.cancel")}
+        tone="danger"
+        onConfirm={() => void handleConfirmUninstallService()}
+        onCancel={() => setConfirmUninstallOpen(false)}
+      />
     </div>
   );
 }

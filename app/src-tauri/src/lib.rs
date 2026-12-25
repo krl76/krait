@@ -109,6 +109,18 @@ pub fn run() {
             commands::set_download_usb_guard,
             commands::unfreeze_all_and_quit,
             commands::force_quit_app,
+            commands::get_daemon_status,
+            commands::set_daemon_mode,
+            commands::uninstall_daemon_service,
+            commands::get_guard_settings,
+            commands::save_guard_settings,
+            commands::set_smart_profile,
+            commands::get_performance_timeline,
+            commands::list_idle_trap_findings,
+            commands::audit_system_tampering,
+            commands::repair_tampering_finding,
+            commands::preview_atomic_remediation,
+            commands::execute_atomic_remediation,
         ]);
 
     let app = match builder.build(tauri::generate_context!()) {

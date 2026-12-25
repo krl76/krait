@@ -90,9 +90,9 @@ Consulta la especificación completa en **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
 ---
 
-## Uso de CLI (Wave 1–2 Activas + Wave 3 Planificadas)
+## Uso de CLI (Wave 1–3A Activas)
 
-> Krait está en desarrollo activo (ver [Hoja de Ruta](#hoja-de-ruta-3-olas-verticales)). Los comandos de Wave 1–2 ya están disponibles; Wave 3 añadirá Chameleon Rescue, línea temporal y auditoría del sistema:
+> Krait está en desarrollo activo (ver [Hoja de Ruta](#hoja-de-ruta-3-olas-verticales)). Los comandos de Wave 1, Wave 2 y Wave 3A ya están disponibles:
 
 ```bash
 # Wave 1: Vista previa de cachés seguras (dry-run por defecto)
@@ -113,10 +113,12 @@ krait processes --deep
 krait quarantine list
 krait rules status
 
-# Planificado (Wave 3): Chameleon Rescue, línea temporal de 24h y auditoría del sistema
+# Wave 3A: Guardia opcional en segundo plano, Chameleon Rescue, línea temporal de 24h, auditoría del SO y remediación atómica
+krait daemon status
 krait rescue --chameleon
 krait timeline --idle-anomalies
 krait audit --system
+krait remediate --pid 1234 --preview
 ```
 
 ---
@@ -127,7 +129,8 @@ krait audit --system
 - [x] Documentación multilingüe, repositorio y gobernanza `.grace/` (`en`, `ru`, `es`, `zh-CN`)
 - [x] **Wave 1 — App de Escritorio de Higiene y CLI (0% en segundo plano):** Workspace Rust, `krait-common`, `krait-platform` (Windows 10/11, macOS 13+ con IOKit/TCC, Linux), asistente puntual `krait-elevate`, limpiador de cachés / archivos antiguos / duplicados + mapa de disco, Freeze/Eco-Throttle, inicio reversible (origen + metadatos sin verificar), S.M.A.R.T./batería/bloqueos de suspensión, UI Tauri 2 + React, `krait-cli` y workflows divididos `ci.yml`/`release.yml` (instaladores sin firmar / ad-hoc, ID `io.github.krl76.krait`)
 - [x] **Wave 2 — Antivirus y Protección contra Amenazas:** Motor de 6 capas `krait-engine` (`redb` + Bloom + `goblin` + `yara-x`), verificación criptográfica de firmas del SO, actualizador firmado con Ed25519, cuarentena ChaCha20-Poly1305, escaneo RAM con YARA-X, Download & USB Guard y consulta opcional solo por hash
-- [ ] **Wave 3 — Protección en Segundo Plano Opcional (`kraitd`), Anti-Mineros y Herramientas Avanzadas:** `kraitd` + `krait-ipc` opcionales, modo Chameleon Rescue CLI, línea temporal de 24h, Idle-Trap, monitor GPU, remediación atómica de watchdogs, NetWatch y auditoría proxy/DNS/DoH/CA, Privacy/Clipper Guard, desinstalador limpio y perfiles (`AFK Guard`, `Focus/Game`)
+- [x] **Wave 3A — Guardia en Segundo Plano Opcional (`kraitd`), Anti-Mineros y Remediación Atómica:** `kraitd` opcional (`DaemonMode::Off` por defecto) + `krait-ipc` con ACL local, Chameleon Rescue CLI, línea temporal de 24h y telemetría GPU, correlacionador Idle-Trap, remediación atómica estricta en 5 pasos para watchdogs, auditoría y reparación segura de alteraciones del SO (`hosts`, Defender, Gatekeeper/SIP, `ld.so.preload`) y perfiles inteligentes (`Standard`, `AFK Guard`, `Focus / Game Mode`)
+- [ ] **Wave 3B — Red, Privacidad y Desinstalador Limpio:** NetWatch opcional y auditoría proxy/DNS/DoH/CA raíz, Privacy/Clipper Guard y desinstalador limpio con detección de restos
 
 ---
 

@@ -2,9 +2,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
 use krait_common::error::{KraitError, KraitResult};
 use krait_common::store::LocalStore;
 use krait_engine::guard::DownloadUsbGuard;
@@ -12,6 +15,10 @@ use krait_engine::hash_db::HashIocDb;
 use krait_engine::quarantine::QuarantineVault;
 use krait_engine::scanner::{ScanOptions, SecurityScanner};
 use krait_engine::yara_engine::{BUNDLED_STARTER_VERSION, YaraEngine};
+use krait_ipc::client::{DaemonElevationLauncher, IpcClient};
+use krait_ipc::protocol::IpcRequest;
+use krait_ipc::transport::default_ipc_endpoint;
+use krait_platform::traits::ElevationLauncher;
 use krait_platform::{PlatformBundle, native_platform};
 use krait_remediation::processes::ProcessController;
 use krait_telemetry::processes::ProcessMonitor;
@@ -21,11 +28,60 @@ pub const HASH_DB_FILE_NAME: &str = "hash_ioc.redb";
 pub const RULES_DIR_NAME: &str = "rules";
 pub const QUARANTINE_DIR_NAME: &str = "quarantine";
 
+struct TrackingFallbackLauncher {
+    inner: Arc<dyn ElevationLauncher>,
+    invoked: Arc<AtomicBool>,
+}
+
+impl ElevationLauncher for TrackingFallbackLauncher {
+    fn run_elevated(&self, req: &ElevatedRequest) -> KraitResult<ElevatedResponse> {
+        self.invoked.store(true, Ordering::SeqCst);
+        self.inner.run_elevated(req)
+    }
+}
+
+/// Elevation launcher that routes privileged requests to `kraitd` over local IPC when
+/// active, falling back to `krait-elevate` at most once when `kraitd` is offline OR
+/// when an unprivileged Session-mode `kraitd` reports `elevation_required`.
+pub struct SmartElevationLauncher {
+    pub ipc_endpoint: String,
+    pub fallback: Arc<dyn ElevationLauncher>,
+}
+
+impl ElevationLauncher for SmartElevationLauncher {
+    fn run_elevated(&self, req: &ElevatedRequest) -> KraitResult<ElevatedResponse> {
+        let fallback_invoked = Arc::new(AtomicBool::new(false));
+        let daemon_launcher = DaemonElevationLauncher {
+            ipc_endpoint: self.ipc_endpoint.clone(),
+            fallback: Arc::new(TrackingFallbackLauncher {
+                inner: Arc::clone(&self.fallback),
+                invoked: Arc::clone(&fallback_invoked),
+            }),
+        };
+
+        match daemon_launcher.run_elevated(req) {
+            Ok(ElevatedResponse::Error { ref code, .. })
+                if code == "elevation_required" && !fallback_invoked.load(Ordering::Acquire) =>
+            {
+                self.fallback.run_elevated(req)
+            }
+            Err(KraitError::ElevationRequired { .. })
+                if !fallback_invoked.load(Ordering::Acquire) =>
+            {
+                self.fallback.run_elevated(req)
+            }
+            other => other,
+        }
+    }
+}
+
 /// Thread-safe application state managed by Tauri.
 pub struct AppState {
     pub platform: PlatformBundle,
     pub store: Mutex<LocalStore>,
     pub store_path: PathBuf,
+    pub ipc_endpoint: String,
+    pub session_daemon: Mutex<Option<Child>>,
     pub process_monitor: Mutex<ProcessMonitor>,
     pub process_controller: Mutex<ProcessController>,
     pub sys_metrics: Mutex<Option<System>>,
@@ -51,13 +107,19 @@ impl AppState {
     ///
     /// Returns [`KraitError`] if opening or migrating the local SQLite store, IOC database,
     /// YARA-X ruleset, or encrypted quarantine vault fails.
-    pub fn new_with_platform(platform: PlatformBundle, store_path: &Path) -> KraitResult<Self> {
+    pub fn new_with_platform(mut platform: PlatformBundle, store_path: &Path) -> KraitResult<Self> {
         let store = LocalStore::open(store_path)?;
         let app_data_dir = store_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
+
+        let ipc_endpoint = default_ipc_endpoint(&app_data_dir);
+        platform.elevation = Arc::new(SmartElevationLauncher {
+            ipc_endpoint: ipc_endpoint.clone(),
+            fallback: Arc::clone(&platform.elevation),
+        });
 
         let hash_db = HashIocDb::open(&app_data_dir.join(HASH_DB_FILE_NAME))?;
         let rules_dir = app_data_dir.join(RULES_DIR_NAME);
@@ -72,6 +134,8 @@ impl AppState {
             platform,
             store: Mutex::new(store),
             store_path: store_path.to_path_buf(),
+            ipc_endpoint,
+            session_daemon: Mutex::new(None),
             process_monitor: Mutex::new(ProcessMonitor::new()),
             process_controller: Mutex::new(ProcessController::new()),
             sys_metrics: Mutex::new(System::new().ok()),
@@ -199,6 +263,28 @@ impl AppState {
         };
         if let Some(guard) = active {
             guard.stop();
+        }
+    }
+
+    /// Gracefully stops and reaps any Session-mode `kraitd` child process tracked by this app.
+    pub fn stop_session_daemon(&self) {
+        let client =
+            IpcClient::new(self.ipc_endpoint.clone()).with_timeout(Duration::from_millis(800));
+        let _ = client.call(&IpcRequest::Shutdown);
+
+        let mut child = match self.session_daemon.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(ref mut proc_child) = child {
+            for _ in 0..10 {
+                if proc_child.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = proc_child.kill();
+            let _ = proc_child.wait();
         }
     }
 }

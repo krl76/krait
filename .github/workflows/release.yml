@@ -61,12 +61,12 @@ jobs:
       - name: Build frontend
         run: npm --prefix app run build
 
-      - name: Stage release krait-elevate sidecar (Unix)
+      - name: Stage release krait-elevate & kraitd sidecars (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: bash scripts/stage-sidecar.sh --profile release
 
-      - name: Stage release krait-elevate sidecar (Windows)
+      - name: Stage release krait-elevate & kraitd sidecars (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts/stage-sidecar.ps1 -Profile release

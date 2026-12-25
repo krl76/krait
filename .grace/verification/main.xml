@@ -20,15 +20,27 @@
       </TestFiles>
       <TraceAssertion>All platform parsers and trust mappers handle valid, locked (CRYPT_E_FILE_ERROR to Unknown), unsigned, tampered, localized denied, and malformed inputs without panicking, and startup validators reject injection payloads.</TraceAssertion>
     </V-M-KRAIT-PLATFORM>
+    <V-M-KRAIT-IPC>
+      <Module>M-KRAIT-IPC</Module>
+      <MustPassCommand>cargo test -p krait-ipc</MustPassCommand>
+      <Command>cargo test -p krait-ipc --test ipc_tests</Command>
+      <Scenario>Framed IPC roundtrip, oversized/unknown-field/duplicate-key rejection, symlink/ACL transport checks, and transparent DaemonElevationLauncher routing and fallback.</Scenario>
+      <TestFiles>
+        <File>crates/krait-ipc/tests/ipc_tests.rs</File>
+      </TestFiles>
+      <TraceAssertion>Local IPC enforces strict framing, owner/SYSTEM ACLs, and falls back to krait-elevate only when kraitd is offline.</TraceAssertion>
+    </V-M-KRAIT-IPC>
     <V-M-KRAIT-TELEMETRY>
       <Module>M-KRAIT-TELEMETRY</Module>
       <MustPassCommand>cargo test -p krait-telemetry</MustPassCommand>
       <Command>cargo test -p krait-telemetry --test telemetry_tests</Command>
-      <Scenario>Process grouping, sustained CPU streak detection, heavy disk-writer sorting, desktop missing-battery honesty, and opt-in S.M.A.R.T. elevation gating.</Scenario>
+      <Command>cargo test -p krait-telemetry --test timeline_and_idle_trap_tests</Command>
+      <Scenario>Process grouping, sustained CPU streak detection, heavy disk-writer sorting, desktop missing-battery honesty, opt-in S.M.A.R.T. elevation gating, 24h timeline spike clustering, and Idle-Trap stealth miner evasion correlation with FocusGame suppression.</Scenario>
       <TestFiles>
         <File>crates/krait-telemetry/tests/telemetry_tests.rs</File>
+        <File>crates/krait-telemetry/tests/timeline_and_idle_trap_tests.rs</File>
       </TestFiles>
-      <TraceAssertion>ProcessMonitor tracks sustained streaks across samples, prunes exited PIDs, and collect_hardware_health never fabricates missing hardware data or elevates S.M.A.R.T. when include_smart is false.</TraceAssertion>
+      <TraceAssertion>ProcessMonitor, timeline spike clustering, and IdleTrapCorrelator deterministically detect sustained idle-evasion spikes without false positives on normal desktop workloads.</TraceAssertion>
     </V-M-KRAIT-TELEMETRY>
     <V-M-KRAIT-REMEDIATION>
       <Module>M-KRAIT-REMEDIATION</Module>
@@ -36,13 +48,15 @@
       <Command>cargo test -p krait-remediation --test caches_tests</Command>
       <Command>cargo test -p krait-remediation --test disk_and_duplicates_tests</Command>
       <Command>cargo test -p krait-remediation --test processes_and_startup_tests</Command>
-      <Scenario>Allowlisted cache preview/apply, symlink/credential/browser-state guards, opt-in Docker prune, mtime stale/build-dir discovery, 3-stage BLAKE3 duplicate detection with hardlink dedup, Trash/permanent delete guards, safe process control, and reversible startup toggles.</Scenario>
+      <Command>cargo test -p krait-remediation --test atomic_and_tamper_tests</Command>
+      <Scenario>Allowlisted cache preview/apply, symlink/credential/browser-state guards, opt-in Docker prune, mtime stale/build-dir discovery, 3-stage BLAKE3 duplicate detection with hardlink dedup, Trash/permanent delete guards, safe process control, reversible startup toggles, strict 5-step atomic watchdog remediation, and OS tampering audit &amp; safe repair.</Scenario>
       <TestFiles>
         <File>crates/krait-remediation/tests/caches_tests.rs</File>
         <File>crates/krait-remediation/tests/disk_and_duplicates_tests.rs</File>
         <File>crates/krait-remediation/tests/processes_and_startup_tests.rs</File>
+        <File>crates/krait-remediation/tests/atomic_and_tamper_tests.rs</File>
       </TestFiles>
-      <TraceAssertion>Cache cleanup, disk scanning, duplicate grouping, safe deletion, process control, and startup auditing enforce every safety guard and preserve unverified Wave 1 metadata honesty.</TraceAssertion>
+      <TraceAssertion>All remediation pipelines enforce safety guards, preserve strict 5-step atomic watchdog ordering (FreezeTree -> RemovePersistence -> QuarantineBinaries -> TerminateTree -> AuditTampering), and protect localhost and critical OS processes.</TraceAssertion>
     </V-M-KRAIT-REMEDIATION>
     <V-M-KRAIT-ENGINE>
       <Module>M-KRAIT-ENGINE</Module>
@@ -78,11 +92,21 @@
       </TestFiles>
       <TraceAssertion>krait-elevate rejects malformed, oversized, symlinked, or disallowed requests before invoking privileged platform backends.</TraceAssertion>
     </V-M-KRAIT-ELEVATE>
+    <V-M-KRAITD>
+      <Module>M-KRAITD</Module>
+      <MustPassCommand>cargo test -p kraitd</MustPassCommand>
+      <Command>cargo test -p kraitd --test daemon_tests</Command>
+      <Scenario>Opt-in kraitd startup, IPC status/profile/timeline/idle-trap/tamper/shutdown handling, single-instance lockfile safety, and clean shutdown without orphan threads.</Scenario>
+      <TestFiles>
+        <File>crates/kraitd/tests/daemon_tests.rs</File>
+      </TestFiles>
+      <TraceAssertion>kraitd stays strictly opt-in, serves local IPC deterministically, persists 24h timeline samples, and shuts down cleanly.</TraceAssertion>
+    </V-M-KRAITD>
     <V-M-KRAIT-CLI>
       <Module>M-KRAIT-CLI</Module>
       <MustPassCommand>cargo test -p krait-cli</MustPassCommand>
       <Command>cargo test -p krait-cli --test cli_tests</Command>
-      <Scenario>Dry-run clean preview, explicit clean apply on temp root, disk stale/duplicates JSON output, processes (--deep/--ram), startup list, health inspection, scan, quarantine, rules status/verify, and multilingual output.</Scenario>
+      <Scenario>Dry-run clean preview, explicit clean apply on temp root, disk stale/duplicates JSON output, processes (--deep/--ram), startup list, health inspection, scan, quarantine, rules status/verify, daemon status/profile, timeline, audit, remediate, Chameleon rescue, and multilingual output.</Scenario>
       <TestFiles>
         <File>crates/krait-cli/tests/cli_tests.rs</File>
       </TestFiles>
@@ -92,22 +116,23 @@
       <Module>M-KRAIT-APP-TAURI</Module>
       <MustPassCommand>cargo test --manifest-path app/src-tauri/Cargo.toml</MustPassCommand>
       <Command>cargo test --manifest-path app/src-tauri/Cargo.toml --test tauri_contract_tests</Command>
-      <Scenario>Hardened tauri.conf.json CSP and capability permissions, externalBin sidecar declaration, critical PID blocking, frozen-PID tracking, verified startup signature metadata, Wave 2 security scan/quarantine/allowlist/rule DB/VT secret/opt-in cloud lookup/guard lifecycle contracts, settings/exclusions persistence, app_data_dir protection, and cleanup history logging.</Scenario>
+      <Scenario>Hardened tauri.conf.json CSP and capability permissions, externalBin declaration for both krait-elevate and kraitd, Wave 1 hygiene, Wave 2 security contracts, and Wave 3A guard/profile/timeline/Idle-Trap/tamper/5-step atomic remediation/at-most-once elevation fallback contracts via MockPlatform.</Scenario>
       <TestFiles>
         <File>app/src-tauri/tests/tauri_contract_tests.rs</File>
       </TestFiles>
-      <TraceAssertion>Tauri shell configuration forbids shell/fs wildcards and unsafe-eval, and IPC core handlers enforce Wave 1 and Wave 2 safety, honesty, privacy, and persistence contracts via MockPlatform.</TraceAssertion>
+      <TraceAssertion>Tauri shell configuration forbids shell/fs wildcards and unsafe-eval, bundles both krait-elevate and kraitd, and IPC core handlers enforce Wave 1, Wave 2, and Wave 3A safety, zero-background-by-default, and persistence contracts via MockPlatform.</TraceAssertion>
     </V-M-KRAIT-APP-TAURI>
     <V-M-KRAIT-APP-UI>
       <Module>M-KRAIT-APP-UI</Module>
       <MustPassCommand>npm --prefix app test -- --run</MustPassCommand>
       <Command>npm --prefix app run build</Command>
-      <Scenario>App shell navigation, 4-language switching, theme switching, frozen-exit confirmation modal, Overview, Security &amp; Threats (scan, deep process scan, quarantine, allowlist, rule DB, opt-in cloud lookup, Download &amp; USB Guard), Safe Caches, Disk Map, Stale/Large Files, Duplicates keep-one guard, Processes, Startup (verified signature badges), Hardware/Power, and Settings workflows.</Scenario>
+      <Scenario>App shell navigation, ProfileSwitcher header, 4-language switching, theme switching, frozen-exit confirmation modal, Overview, Security &amp; Threats (including System Tamper Audit &amp; 5-Step Atomic Remediation modal), Storage &amp; Cleanup, Processes &amp; Speed (including 24h Timeline, GPU Telemetry &amp; Idle-Trap), Startup, Hardware/Power, and Settings (including Background Guard default-off &amp; clean service uninstall).</Scenario>
       <TestFiles>
         <File>app/src/__tests__/app_shell.test.tsx</File>
         <File>app/src/__tests__/storage_and_overview.test.tsx</File>
         <File>app/src/__tests__/processes_startup_hardware.test.tsx</File>
         <File>app/src/__tests__/security_and_signatures.test.tsx</File>
+        <File>app/src/__tests__/guard_timeline_remediation.test.tsx</File>
       </TestFiles>
       <TraceAssertion>Frontend Vitest suites and TypeScript/Vite production build pass with zero errors and keep all 4 locale bundles wired through react-i18next.</TraceAssertion>
     </V-M-KRAIT-APP-UI>

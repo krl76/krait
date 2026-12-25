@@ -18,29 +18,36 @@ if ([string]::IsNullOrWhiteSpace($Target)) {
     $Target = ($HostLine -replace "^host:\s*", "").Trim()
 }
 
-$BuildArgs = @("build", "--manifest-path", $CargoToml, "-p", "krait-elevate", "--target", $Target)
+$Sidecars = @("krait-elevate", "kraitd")
+
+$BuildArgs = @("build", "--manifest-path", $CargoToml, "--target", $Target)
+foreach ($Pkg in $Sidecars) {
+    $BuildArgs += @("-p", $Pkg)
+}
 if ($Profile -eq "release") {
     $BuildArgs += "--release"
 }
 
-Write-Host "Building krait-elevate ($Profile, target=$Target)..."
+Write-Host "Building sidecars ($($Sidecars -join ', ')) ($Profile, target=$Target)..."
 & cargo @BuildArgs
 if ($LASTEXITCODE -ne 0) {
-    throw "cargo build for krait-elevate failed with exit code $LASTEXITCODE."
+    throw "cargo build for sidecars failed with exit code $LASTEXITCODE."
 }
 
 $IsWindowsTarget = $Target -like "*windows*"
 $Ext = if ($IsWindowsTarget) { ".exe" } else { "" }
-$SourcePath = Join-Path $RepoRoot "target\$Target\$Profile\krait-elevate$Ext"
-if (-not (Test-Path -LiteralPath $SourcePath)) {
-    throw "Built sidecar binary not found at: $SourcePath"
-}
 
 $DestDir = Join-Path $RepoRoot "app\src-tauri\binaries"
 if (-not (Test-Path -LiteralPath $DestDir)) {
     New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
 }
 
-$DestPath = Join-Path $DestDir "krait-elevate-$Target$Ext"
-Copy-Item -LiteralPath $SourcePath -Destination $DestPath -Force
-Write-Host "Staged sidecar: $DestPath"
+foreach ($BinName in $Sidecars) {
+    $SourcePath = Join-Path $RepoRoot "target\$Target\$Profile\$BinName$Ext"
+    if (-not (Test-Path -LiteralPath $SourcePath)) {
+        throw "Built sidecar binary not found at: $SourcePath"
+    }
+    $DestPath = Join-Path $DestDir "$BinName-$Target$Ext"
+    Copy-Item -LiteralPath $SourcePath -Destination $DestPath -Force
+    Write-Host "Staged sidecar: $DestPath"
+}

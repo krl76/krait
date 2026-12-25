@@ -1,11 +1,20 @@
 //! Typed Tauri IPC commands and pure testable core handlers.
 
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use krait_common::elevation::{ElevatedRequest, ElevatedResponse, map_elevated_error};
 use krait_common::error::KraitError;
+use krait_common::guard::{
+    AtomicRemediationPlan, AtomicRemediationReport, DaemonMode, DaemonStatus, GpuMetrics,
+    GuardSettings, IdleTrapFinding, ServiceAction, SmartProfile, TamperFinding, TamperKind,
+    TamperRepairResult, TimelineSample, TimelineSpike,
+};
 use krait_common::i18n::LocalizedText;
 use krait_common::models::{
     AppProcessGroup, AppSettings, BatteryInfo, CachePreview, CleanupActionMode,
@@ -22,6 +31,12 @@ use krait_engine::guard::DownloadUsbGuard;
 use krait_engine::scanner::ProcessDeepScanReport;
 use krait_engine::updater::SignedDbUpdater;
 use krait_engine::yara_engine::{BUNDLED_STARTER_VERSION, YaraEngine};
+use krait_ipc::client::IpcClient;
+use krait_ipc::protocol::{IpcRequest, IpcResponse};
+use krait_platform::parsers::validate_daemon_binary_path;
+use krait_remediation::atomic::{
+    build_atomic_remediation_plan, execute_atomic_remediation as remediate_execute_atomic,
+};
 use krait_remediation::caches::{
     CacheTargetConfig, apply_safe_caches as remediate_apply_safe_caches,
     preview_safe_caches as remediate_preview_safe_caches,
@@ -30,8 +45,10 @@ use krait_remediation::delete::execute_user_file_cleanup as remediate_execute_us
 use krait_remediation::disk::{DiskScanOptions, DiskScanReport, scan_disk_and_stale};
 use krait_remediation::duplicates::{DuplicateOptions, find_exact_duplicates};
 use krait_remediation::startup::StartupAuditor;
+use krait_remediation::tamper::TamperAuditor;
 use krait_telemetry::hardware::collect_hardware_health;
 use krait_telemetry::processes::ProcessSnapshot;
+use krait_telemetry::timeline::detect_timeline_spikes;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use zeroize::Zeroizing;
@@ -177,6 +194,14 @@ pub struct AppDataInfo {
     pub data_dir: PathBuf,
     pub version: String,
     pub background_service_installed: bool,
+}
+
+/// 24-hour performance timeline payload combining samples, high-load spikes, and live GPU telemetry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineReport {
+    pub samples: Vec<TimelineSample>,
+    pub spikes: Vec<TimelineSpike>,
+    pub gpus: Vec<GpuMetrics>,
 }
 
 /// Progress event payload emitted during disk and duplicate scans.
@@ -613,10 +638,16 @@ pub fn list_cleanup_history_core(
 }
 
 pub fn get_app_data_info_core(state: &AppState) -> AppDataInfo {
+    let background_service_installed = state
+        .platform
+        .service
+        .service_status()
+        .map(|(installed, _)| installed)
+        .unwrap_or(false);
     AppDataInfo {
         data_dir: state.app_data_dir.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        background_service_installed: false,
+        background_service_installed,
     }
 }
 
@@ -1078,6 +1109,441 @@ where
 }
 
 // -----------------------------------------------------------------------------
+// Wave 3A: Background Guard (`kraitd`), 24h Timeline, Tamper Audit & Atomic Remediation
+// -----------------------------------------------------------------------------
+
+const IPC_UI_TIMEOUT: Duration = Duration::from_secs(2);
+const SESSION_SPAWN_WAIT: Duration = Duration::from_secs(2);
+const TIMELINE_MIN_WINDOW_SECS: u64 = 60;
+const TIMELINE_MAX_WINDOW_SECS: u64 = 86_400;
+const IDLE_TRAP_DEFAULT_LIMIT: usize = 100;
+
+fn ipc_client(state: &AppState) -> IpcClient {
+    IpcClient::new(state.ipc_endpoint.clone()).with_timeout(IPC_UI_TIMEOUT)
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn validate_guard_settings(settings: &GuardSettings) -> Result<(), ApiError> {
+    if settings.idle_threshold_secs < 10 || settings.idle_threshold_secs > TIMELINE_MAX_WINDOW_SECS
+    {
+        return Err(ApiError::invalid_input(
+            "idle_threshold_secs must be between 10 and 86400",
+        ));
+    }
+    if !settings.idle_cpu_threshold.is_finite()
+        || !(1.0..=100.0).contains(&settings.idle_cpu_threshold)
+    {
+        return Err(ApiError::invalid_input(
+            "idle_cpu_threshold must be a finite percentage between 1 and 100",
+        ));
+    }
+    if !settings.idle_gpu_threshold.is_finite()
+        || !(1.0..=100.0).contains(&settings.idle_gpu_threshold)
+    {
+        return Err(ApiError::invalid_input(
+            "idle_gpu_threshold must be a finite percentage between 1 and 100",
+        ));
+    }
+    Ok(())
+}
+
+fn find_daemon_binary_in_dir(dir: &Path) -> Option<PathBuf> {
+    let exact_name = if cfg!(windows) {
+        "kraitd.exe"
+    } else {
+        "kraitd"
+    };
+    let exact = dir.join(exact_name);
+    if fs::symlink_metadata(&exact).is_ok() {
+        return validate_daemon_binary_path(&exact).ok();
+    }
+
+    let entries = fs::read_dir(dir).ok()?;
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let stem = if cfg!(windows) {
+            name.strip_prefix("kraitd-")
+                .and_then(|rest| rest.strip_suffix(".exe"))
+        } else {
+            name.strip_prefix("kraitd-")
+        };
+        let is_sidecar = stem.is_some_and(|triple| {
+            triple.split('-').count() >= 3
+                && triple
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+        if is_sidecar && validate_daemon_binary_path(&path).is_ok() {
+            candidates.push(path);
+        }
+    }
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+fn resolve_bundled_daemon_binary() -> Result<PathBuf, KraitError> {
+    let exe = std::env::current_exe()?;
+    let exe_dir = exe
+        .parent()
+        .ok_or_else(|| KraitError::NotFound("current executable has no parent directory".into()))?;
+
+    let mut search_dirs = vec![exe_dir.to_path_buf(), exe_dir.join("binaries")];
+    if let Some(parent) = exe_dir.parent() {
+        search_dirs.push(parent.join("binaries"));
+        if let Some(grandparent) = parent.parent() {
+            search_dirs.push(grandparent.join("binaries"));
+        }
+    }
+
+    for dir in search_dirs {
+        if let Some(found) = find_daemon_binary_in_dir(&dir) {
+            return Ok(found);
+        }
+    }
+
+    Err(KraitError::NotFound(format!(
+        "bundled kraitd binary not found near {}",
+        exe_dir.display()
+    )))
+}
+
+fn run_elevated_service_action(
+    state: &AppState,
+    action: ServiceAction,
+) -> Result<(bool, bool), ApiError> {
+    match state
+        .platform
+        .elevation
+        .run_elevated(&ElevatedRequest::ManageDaemonService { action })?
+    {
+        ElevatedResponse::ServiceManaged { installed, running } => Ok((installed, running)),
+        ElevatedResponse::Error { code, message } => Err(map_elevated_error(&code, message).into()),
+        other => Err(ApiError::invalid_input(format!(
+            "unexpected response to ManageDaemonService: {other:?}"
+        ))),
+    }
+}
+
+pub fn get_daemon_status_core(state: &AppState) -> Result<DaemonStatus, ApiError> {
+    let settings = {
+        let store = lock_mutex(&state.store, "store")?;
+        store.load_guard_settings()?
+    };
+    let (service_installed, service_running) = state
+        .platform
+        .service
+        .service_status()
+        .unwrap_or((false, false));
+
+    if let Ok(IpcResponse::Status { mut status }) = ipc_client(state).call(&IpcRequest::GetStatus) {
+        status.service_installed = service_installed;
+        return Ok(status);
+    }
+
+    if let Ok(mut slot) = state.session_daemon.lock()
+        && let Some(child) = slot.as_mut()
+        && child.try_wait().ok().flatten().is_some()
+    {
+        *slot = None;
+    }
+
+    Ok(DaemonStatus {
+        mode: settings.daemon_mode,
+        running: service_running,
+        service_installed,
+        pid: None,
+        profile: settings.active_profile,
+        ipc_endpoint: state.ipc_endpoint.clone(),
+        uptime_secs: 0,
+    })
+}
+
+pub fn set_daemon_mode_core(state: &AppState, mode: DaemonMode) -> Result<DaemonStatus, ApiError> {
+    let mut settings = {
+        let store = lock_mutex(&state.store, "store")?;
+        store.load_guard_settings()?
+    };
+
+    let mut service_override: Option<(bool, bool)> = None;
+
+    match mode {
+        DaemonMode::Off => {
+            state.stop_session_daemon();
+            let (service_installed, service_running) = state
+                .platform
+                .service
+                .service_status()
+                .unwrap_or((false, false));
+            if service_installed || service_running {
+                service_override = Some(run_elevated_service_action(
+                    state,
+                    ServiceAction::StopAndUninstall,
+                )?);
+            }
+            settings.daemon_mode = DaemonMode::Off;
+            let store = lock_mutex(&state.store, "store")?;
+            store.save_guard_settings(&settings)?;
+        }
+        DaemonMode::Session => {
+            let client = ipc_client(state);
+            let already_running = matches!(
+                client.call(&IpcRequest::Ping),
+                Ok(IpcResponse::Pong { status }) if status.running
+            );
+            if !already_running {
+                let daemon_bin = resolve_bundled_daemon_binary()?;
+                let mut cmd = Command::new(&daemon_bin);
+                cmd.arg("--foreground")
+                    .arg("--data-dir")
+                    .arg(&state.app_data_dir)
+                    .arg("--endpoint")
+                    .arg(&state.ipc_endpoint)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+
+                let mut child = cmd.spawn().map_err(KraitError::Io)?;
+                let deadline = Instant::now() + SESSION_SPAWN_WAIT;
+                let mut ready = false;
+                while Instant::now() < deadline {
+                    if let Ok(Some(exit_status)) = child.try_wait() {
+                        return Err(ApiError::internal(format!(
+                            "kraitd session process exited early ({exit_status})"
+                        )));
+                    }
+                    if matches!(client.call(&IpcRequest::Ping), Ok(IpcResponse::Pong { .. })) {
+                        ready = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if !ready {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ApiError::internal(
+                        "timed out waiting for kraitd session IPC readiness",
+                    ));
+                }
+
+                let mut slot = lock_mutex(&state.session_daemon, "session_daemon")?;
+                *slot = Some(child);
+            }
+
+            settings.daemon_mode = DaemonMode::Session;
+            {
+                let store = lock_mutex(&state.store, "store")?;
+                store.save_guard_settings(&settings)?;
+            }
+            let _ = client.call(&IpcRequest::SetProfile {
+                profile: settings.active_profile,
+            });
+        }
+        DaemonMode::SystemService => {
+            state.stop_session_daemon();
+            service_override = Some(run_elevated_service_action(
+                state,
+                ServiceAction::InstallAndStart,
+            )?);
+            settings.daemon_mode = DaemonMode::SystemService;
+            {
+                let store = lock_mutex(&state.store, "store")?;
+                store.save_guard_settings(&settings)?;
+            }
+            let _ = ipc_client(state).call(&IpcRequest::SetProfile {
+                profile: settings.active_profile,
+            });
+        }
+    }
+
+    let mut status = get_daemon_status_core(state)?;
+    if let Some((installed, running)) = service_override {
+        status.service_installed = installed;
+        if status.pid.is_none() {
+            status.running = running;
+        }
+    }
+    Ok(status)
+}
+
+pub fn uninstall_daemon_service_core(state: &AppState) -> Result<DaemonStatus, ApiError> {
+    state.stop_session_daemon();
+    let (service_installed, service_running) = state
+        .platform
+        .service
+        .service_status()
+        .unwrap_or((false, false));
+    let mut service_override = None;
+    if service_installed || service_running {
+        service_override = Some(run_elevated_service_action(
+            state,
+            ServiceAction::StopAndUninstall,
+        )?);
+    }
+
+    {
+        let store = lock_mutex(&state.store, "store")?;
+        let mut settings = store.load_guard_settings()?;
+        settings.daemon_mode = DaemonMode::Off;
+        store.save_guard_settings(&settings)?;
+    }
+
+    let mut status = get_daemon_status_core(state)?;
+    if let Some((installed, running)) = service_override {
+        status.service_installed = installed;
+        if status.pid.is_none() {
+            status.running = running;
+        }
+    }
+    Ok(status)
+}
+
+pub fn get_guard_settings_core(state: &AppState) -> Result<GuardSettings, ApiError> {
+    let store = lock_mutex(&state.store, "store")?;
+    Ok(store.load_guard_settings()?)
+}
+
+pub fn save_guard_settings_core(
+    state: &AppState,
+    settings: GuardSettings,
+) -> Result<GuardSettings, ApiError> {
+    validate_guard_settings(&settings)?;
+    {
+        let store = lock_mutex(&state.store, "store")?;
+        store.save_guard_settings(&settings)?;
+    }
+    let _ = ipc_client(state).call(&IpcRequest::SetProfile {
+        profile: settings.active_profile,
+    });
+    Ok(settings)
+}
+
+pub fn set_smart_profile_core(
+    state: &AppState,
+    profile: SmartProfile,
+) -> Result<DaemonStatus, ApiError> {
+    {
+        let store = lock_mutex(&state.store, "store")?;
+        let mut settings = store.load_guard_settings()?;
+        settings.active_profile = profile;
+        store.save_guard_settings(&settings)?;
+    }
+    let _ = ipc_client(state).call(&IpcRequest::SetProfile { profile });
+    get_daemon_status_core(state)
+}
+
+pub fn get_performance_timeline_core(
+    state: &AppState,
+    window_secs: u64,
+) -> Result<TimelineReport, ApiError> {
+    let clamped = window_secs.clamp(TIMELINE_MIN_WINDOW_SECS, TIMELINE_MAX_WINDOW_SECS);
+    let gpus = state.platform.gpu.query_gpus().unwrap_or_default();
+
+    if let Ok(IpcResponse::Timeline { samples, spikes }) =
+        ipc_client(state).call(&IpcRequest::GetTimeline {
+            window_secs: clamped,
+        })
+    {
+        return Ok(TimelineReport {
+            samples,
+            spikes,
+            gpus,
+        });
+    }
+
+    let since = unix_now_secs().saturating_sub(i64::try_from(clamped).unwrap_or(86_400));
+    let samples = {
+        let store = lock_mutex(&state.store, "store")?;
+        store.list_timeline_samples(since)?
+    };
+    let spikes = detect_timeline_spikes(&samples);
+    Ok(TimelineReport {
+        samples,
+        spikes,
+        gpus,
+    })
+}
+
+pub fn list_idle_trap_findings_core(state: &AppState) -> Result<Vec<IdleTrapFinding>, ApiError> {
+    if let Ok(IpcResponse::IdleTrapFindings { findings }) =
+        ipc_client(state).call(&IpcRequest::ListIdleTrapFindings {
+            limit: IDLE_TRAP_DEFAULT_LIMIT,
+        })
+    {
+        return Ok(findings);
+    }
+
+    let store = lock_mutex(&state.store, "store")?;
+    Ok(store.list_idle_trap_findings(IDLE_TRAP_DEFAULT_LIMIT)?)
+}
+
+pub fn audit_system_tampering_core(state: &AppState) -> Result<Vec<TamperFinding>, ApiError> {
+    if let Ok(IpcResponse::TamperFindings { findings }) =
+        ipc_client(state).call(&IpcRequest::AuditTampering)
+    {
+        return Ok(findings);
+    }
+    Ok(TamperAuditor::audit(&state.platform)?)
+}
+
+pub fn repair_tampering_finding_core(
+    state: &AppState,
+    kind: TamperKind,
+    target: String,
+    allow_elevation: bool,
+) -> Result<TamperRepairResult, ApiError> {
+    let elev = allow_elevation.then_some(state.platform.elevation.as_ref());
+    Ok(TamperAuditor::repair(&state.platform, elev, kind, &target)?)
+}
+
+pub fn preview_atomic_remediation_core(
+    state: &AppState,
+    root_pid: u32,
+) -> Result<AtomicRemediationPlan, ApiError> {
+    let processes = state.platform.processes.list_processes()?;
+    let startup_entries = state.platform.startup.list_startup_entries()?;
+    Ok(build_atomic_remediation_plan(
+        root_pid,
+        &processes,
+        &startup_entries,
+    )?)
+}
+
+pub fn execute_atomic_remediation_core(
+    state: &AppState,
+    root_pid: u32,
+    allow_elevation: bool,
+) -> Result<AtomicRemediationReport, ApiError> {
+    let plan = preview_atomic_remediation_core(state, root_pid)?;
+    let elev = allow_elevation.then_some(state.platform.elevation.as_ref());
+    let store = lock_mutex(&state.store, "store")?;
+    let report = remediate_execute_atomic(
+        &plan,
+        &state.platform,
+        elev,
+        &state.quarantine_vault,
+        &store,
+    )?;
+    Ok(report)
+}
+
+// -----------------------------------------------------------------------------
 // Tauri IPC command wrappers
 // -----------------------------------------------------------------------------
 
@@ -1533,4 +1999,109 @@ pub async fn force_quit_app(
     state.allow_close.store(true, Ordering::Release);
     app.exit(0);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_daemon_status(state: State<'_, Arc<AppState>>) -> Result<DaemonStatus, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || get_daemon_status_core(&shared)).await
+}
+
+#[tauri::command]
+pub async fn set_daemon_mode(
+    state: State<'_, Arc<AppState>>,
+    mode: DaemonMode,
+) -> Result<DaemonStatus, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || set_daemon_mode_core(&shared, mode)).await
+}
+
+#[tauri::command]
+pub async fn uninstall_daemon_service(
+    state: State<'_, Arc<AppState>>,
+) -> Result<DaemonStatus, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || uninstall_daemon_service_core(&shared)).await
+}
+
+#[tauri::command]
+pub async fn get_guard_settings(
+    state: State<'_, Arc<AppState>>,
+) -> Result<GuardSettings, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || get_guard_settings_core(&shared)).await
+}
+
+#[tauri::command]
+pub async fn save_guard_settings(
+    state: State<'_, Arc<AppState>>,
+    settings: GuardSettings,
+) -> Result<GuardSettings, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || save_guard_settings_core(&shared, settings)).await
+}
+
+#[tauri::command]
+pub async fn set_smart_profile(
+    state: State<'_, Arc<AppState>>,
+    profile: SmartProfile,
+) -> Result<DaemonStatus, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || set_smart_profile_core(&shared, profile)).await
+}
+
+#[tauri::command]
+pub async fn get_performance_timeline(
+    state: State<'_, Arc<AppState>>,
+    window_secs: u64,
+) -> Result<TimelineReport, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || get_performance_timeline_core(&shared, window_secs)).await
+}
+
+#[tauri::command]
+pub async fn list_idle_trap_findings(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<IdleTrapFinding>, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || list_idle_trap_findings_core(&shared)).await
+}
+
+#[tauri::command]
+pub async fn audit_system_tampering(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<TamperFinding>, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || audit_system_tampering_core(&shared)).await
+}
+
+#[tauri::command]
+pub async fn repair_tampering_finding(
+    state: State<'_, Arc<AppState>>,
+    kind: TamperKind,
+    target: String,
+    allow_elevation: bool,
+) -> Result<TamperRepairResult, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || repair_tampering_finding_core(&shared, kind, target, allow_elevation))
+        .await
+}
+
+#[tauri::command]
+pub async fn preview_atomic_remediation(
+    state: State<'_, Arc<AppState>>,
+    root_pid: u32,
+) -> Result<AtomicRemediationPlan, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || preview_atomic_remediation_core(&shared, root_pid)).await
+}
+
+#[tauri::command]
+pub async fn execute_atomic_remediation(
+    state: State<'_, Arc<AppState>>,
+    root_pid: u32,
+    allow_elevation: bool,
+) -> Result<AtomicRemediationReport, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || execute_atomic_remediation_core(&shared, root_pid, allow_elevation)).await
 }
