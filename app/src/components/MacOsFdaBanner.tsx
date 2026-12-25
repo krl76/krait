@@ -40,7 +40,7 @@ export function MacOsFdaBanner({ status, onOpenSettings }: MacOsFdaBannerProps) 
       <button
         type="button"
         onClick={() => setDismissed(true)}
-        aria-label="Dismiss"
+        aria-label={t("common.dismiss")}
         className="rounded-md p-1 text-slate-400 hover:bg-brand-100 hover:text-slate-700 dark:hover:bg-brand-900/50 dark:hover:text-slate-200"
       >
         <X className="h-4 w-4" aria-hidden="true" />

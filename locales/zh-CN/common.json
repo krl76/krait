@@ -73,6 +73,9 @@
   "processes.hog_disk_write": "磁盘写入频繁",
   "processes.quit_frozen_warning": "仍有应用处于冻结状态。建议在退出前全部解冻，以免影响正常使用。",
   "processes.unfreeze_and_quit": "全部解冻并退出",
+  "processes.unfreeze_and_quit_elevated": "使用管理员授权重试",
+  "processes.unfreeze_quit_failed": "无法解冻所有应用：{{detail}}",
+  "processes.quit_anyway": "仍然退出",
   "startup.origin_standard": "标准程序目录",
   "startup.origin_system": "系统位置",
   "startup.origin_user": "用户目录",
@@ -121,5 +124,7 @@
   "error.invalid_input": "无效输入：{{detail}}。",
   "error.io": "输入/输出错误：{{detail}}。",
   "error.store": "本地存储错误：{{detail}}。",
-  "error.unknown": "发生未知错误。"
+  "error.unknown": "发生未知错误。",
+  "common.cancel": "取消",
+  "common.dismiss": "关闭"
 }

@@ -764,39 +764,48 @@ pub fn open_macos_fda_settings(state: State<'_, Arc<AppState>>) -> Result<(), Ap
 }
 
 #[tauri::command]
-pub fn get_settings(state: State<'_, Arc<AppState>>) -> Result<AppSettings, ApiError> {
-    get_settings_core(state.inner())
+pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<AppSettings, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || get_settings_core(&shared)).await
 }
 
 #[tauri::command]
-pub fn save_settings(
+pub async fn save_settings(
     state: State<'_, Arc<AppState>>,
     settings: AppSettings,
 ) -> Result<(), ApiError> {
-    save_settings_core(state.inner(), settings)
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || save_settings_core(&shared, settings)).await
 }
 
 #[tauri::command]
-pub fn list_exclusions(state: State<'_, Arc<AppState>>) -> Result<Vec<PathBuf>, ApiError> {
-    list_exclusions_core(state.inner())
+pub async fn list_exclusions(state: State<'_, Arc<AppState>>) -> Result<Vec<PathBuf>, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || list_exclusions_core(&shared)).await
 }
 
 #[tauri::command]
-pub fn add_exclusion(state: State<'_, Arc<AppState>>, path: PathBuf) -> Result<(), ApiError> {
-    add_exclusion_core(state.inner(), path)
+pub async fn add_exclusion(state: State<'_, Arc<AppState>>, path: PathBuf) -> Result<(), ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || add_exclusion_core(&shared, path)).await
 }
 
 #[tauri::command]
-pub fn remove_exclusion(state: State<'_, Arc<AppState>>, path: PathBuf) -> Result<(), ApiError> {
-    remove_exclusion_core(state.inner(), path)
+pub async fn remove_exclusion(
+    state: State<'_, Arc<AppState>>,
+    path: PathBuf,
+) -> Result<(), ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || remove_exclusion_core(&shared, path)).await
 }
 
 #[tauri::command]
-pub fn list_cleanup_history(
+pub async fn list_cleanup_history(
     state: State<'_, Arc<AppState>>,
     limit: Option<usize>,
 ) -> Result<Vec<CleanupHistoryEntry>, ApiError> {
-    list_cleanup_history_core(state.inner(), limit)
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || list_cleanup_history_core(&shared, limit)).await
 }
 
 #[tauri::command]

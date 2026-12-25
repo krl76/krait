@@ -7,6 +7,7 @@ interface ConfirmModalProps {
   confirmLabel: string;
   cancelLabel: string;
   secondaryLabel?: string;
+  errorMessage?: string | null;
   tone?: "primary" | "danger";
   onConfirm: () => void;
   onCancel: () => void;
@@ -20,6 +21,7 @@ export function ConfirmModal({
   confirmLabel,
   cancelLabel,
   secondaryLabel,
+  errorMessage,
   tone = "primary",
   onConfirm,
   onCancel,
@@ -64,6 +66,14 @@ export function ConfirmModal({
         <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
           {body}
         </p>
+        {errorMessage ? (
+          <p
+            role="alert"
+            className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-100"
+          >
+            {errorMessage}
+          </p>
+        ) : null}
         <div className="mt-6 flex flex-wrap items-center justify-end gap-2.5">
           <button
             type="button"

@@ -73,6 +73,9 @@
   "processes.hog_disk_write": "Escritura intensa en disco",
   "processes.quit_frozen_warning": "Algunas apps siguen congeladas. Descongélalas antes de salir para que sigan funcionando normalmente.",
   "processes.unfreeze_and_quit": "Descongelar todo y salir",
+  "processes.unfreeze_and_quit_elevated": "Reintentar con permiso de administrador",
+  "processes.unfreeze_quit_failed": "No se pudieron descongelar todas las apps: {{detail}}",
+  "processes.quit_anyway": "Salir de todos modos",
   "startup.origin_standard": "Carpeta estándar de programas",
   "startup.origin_system": "Ubicación del sistema",
   "startup.origin_user": "Perfil de usuario",
@@ -121,5 +124,7 @@
   "error.invalid_input": "Entrada no válida: {{detail}}.",
   "error.io": "Error de E/S: {{detail}}.",
   "error.store": "Error del almacén local: {{detail}}.",
-  "error.unknown": "Ocurrió un error inesperado."
+  "error.unknown": "Ocurrió un error inesperado.",
+  "common.cancel": "Cancelar",
+  "common.dismiss": "Cerrar"
 }

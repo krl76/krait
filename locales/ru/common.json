@@ -73,6 +73,9 @@
   "processes.hog_disk_write": "Активная запись на диск",
   "processes.quit_frozen_warning": "Некоторые программы всё ещё заморожены. Разморозьте их перед выходом, чтобы они работали нормально.",
   "processes.unfreeze_and_quit": "Разморозить все и выйти",
+  "processes.unfreeze_and_quit_elevated": "Повторить с правами администратора",
+  "processes.unfreeze_quit_failed": "Не удалось разморозить все программы: {{detail}}",
+  "processes.quit_anyway": "Всё равно выйти",
   "startup.origin_standard": "Стандартная папка программ",
   "startup.origin_system": "Системное расположение",
   "startup.origin_user": "Профиль пользователя",
@@ -121,5 +124,7 @@
   "error.invalid_input": "Некорректный ввод: {{detail}}.",
   "error.io": "Ошибка ввода-вывода: {{detail}}.",
   "error.store": "Ошибка локального хранилища: {{detail}}.",
-  "error.unknown": "Произошла непредвиденная ошибка."
+  "error.unknown": "Произошла непредвиденная ошибка.",
+  "common.cancel": "Отмена",
+  "common.dismiss": "Закрыть"
 }

@@ -73,6 +73,9 @@
   "processes.hog_disk_write": "Heavy Disk Write",
   "processes.quit_frozen_warning": "Some apps are still frozen. Unfreeze them before quitting so they keep working normally.",
   "processes.unfreeze_and_quit": "Unfreeze all & quit",
+  "processes.unfreeze_and_quit_elevated": "Retry with administrator approval",
+  "processes.unfreeze_quit_failed": "Could not unfreeze all apps: {{detail}}",
+  "processes.quit_anyway": "Quit anyway",
   "startup.origin_standard": "Standard Program Folder",
   "startup.origin_system": "System Location",
   "startup.origin_user": "User Profile",
@@ -121,5 +124,7 @@
   "error.invalid_input": "Invalid input: {{detail}}.",
   "error.io": "I/O error: {{detail}}.",
   "error.store": "Local store error: {{detail}}.",
-  "error.unknown": "An unexpected error occurred."
+  "error.unknown": "An unexpected error occurred.",
+  "common.cancel": "Cancel",
+  "common.dismiss": "Dismiss"
 }

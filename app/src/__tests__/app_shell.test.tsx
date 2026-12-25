@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const mockApi = vi.hoisted(() => ({
@@ -87,6 +87,7 @@ describe("App shell", () => {
     await waitFor(() => {
       expect(screen.getByText("Optional: Full Disk Access on macOS")).toBeInTheDocument();
     });
+    expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
     unmount();
 
     mockApi.getMacosFdaStatus.mockResolvedValueOnce(null);
@@ -103,5 +104,56 @@ describe("App shell", () => {
       expect(mockApi.getMacosFdaStatus).toHaveBeenCalledTimes(3);
     });
     expect(screen.queryByText("Optional: Full Disk Access on macOS")).not.toBeInTheDocument();
+  });
+
+  it("surfaces localized error and retries with elevation in frozen-exit modal", async () => {
+    let exitHandler: ((payload: { pids: number[] }) => void) | undefined;
+    mockApi.onConfirmExitFrozen.mockImplementation(
+      async (handler: (payload: { pids: number[] }) => void) => {
+        exitHandler = handler;
+        return () => {};
+      },
+    );
+    mockApi.unfreezeAllAndQuit
+      .mockRejectedValueOnce({
+        code: "elevation_required",
+        message: { key: "error.elevation_required" },
+      })
+      .mockResolvedValueOnce([4242]);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(mockApi.onConfirmExitFrozen).toHaveBeenCalledTimes(1);
+    });
+
+    await act(async () => {
+      exitHandler?.({ pids: [4242] });
+    });
+
+    expect(
+      screen.getByText(
+        "Some apps are still frozen. Unfreeze them before quitting so they keep working normally.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Quit anyway" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Unfreeze all & quit" }));
+
+    await waitFor(() => {
+      expect(mockApi.unfreezeAllAndQuit).toHaveBeenNthCalledWith(1, false);
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Could not unfreeze all apps: Administrator approval is required for this action.",
+      );
+    });
+
+    const retryBtn = screen.getByRole("button", {
+      name: "Retry with administrator approval",
+    });
+    await user.click(retryBtn);
+    await waitFor(() => {
+      expect(mockApi.unfreezeAllAndQuit).toHaveBeenNthCalledWith(2, true);
+    });
   });
 });

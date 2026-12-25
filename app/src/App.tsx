@@ -5,13 +5,28 @@ import { kraitApi } from "./api/tauri";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { MacOsFdaBanner } from "./components/MacOsFdaBanner";
 import { Sidebar } from "./components/Sidebar";
-import { SUPPORTED_LOCALES, i18n } from "./i18n";
+import { SUPPORTED_LOCALES, formatLocalizedText, i18n } from "./i18n";
 import type {
+  ApiError,
   AppSettings,
   LocaleCode,
   NavSection,
   ThemeMode,
 } from "./types/krait";
+
+function isApiError(value: unknown): value is ApiError {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "code" in value &&
+    typeof (value as ApiError).code === "string" &&
+    "message" in value &&
+    typeof (value as ApiError).message === "object" &&
+    (value as ApiError).message !== null &&
+    "key" in (value as ApiError).message &&
+    typeof (value as ApiError).message.key === "string"
+  );
+}
 
 const DEFAULT_SETTINGS: AppSettings = {
   locale: "en",
@@ -46,6 +61,9 @@ export function App() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [fdaStatus, setFdaStatus] = useState<boolean | null>(null);
   const [frozenExitPids, setFrozenExitPids] = useState<number[] | null>(null);
+  const [frozenExitError, setFrozenExitError] = useState<string | null>(null);
+  const [frozenExitNeedsElevation, setFrozenExitNeedsElevation] =
+    useState(false);
 
   useEffect(() => {
     let active = true;
@@ -81,6 +99,8 @@ export function App() {
     void kraitApi
       .onConfirmExitFrozen((payload) => {
         if (active && payload.pids.length > 0) {
+          setFrozenExitError(null);
+          setFrozenExitNeedsElevation(false);
           setFrozenExitPids(payload.pids);
         }
       })
@@ -124,12 +144,25 @@ export function App() {
     }
   };
 
-  const handleUnfreezeAndQuit = async () => {
+  const handleUnfreezeAndQuit = async (allowElevation: boolean) => {
+    setFrozenExitError(null);
     try {
-      await kraitApi.unfreezeAllAndQuit(false);
-    } catch {
-      // Keep modal open so the user can retry with elevation or quit directly.
+      await kraitApi.unfreezeAllAndQuit(allowElevation);
+    } catch (err) {
+      const detail = isApiError(err)
+        ? formatLocalizedText(err.message)
+        : err instanceof Error && err.message
+          ? err.message
+          : t("error.unknown");
+      setFrozenExitError(t("processes.unfreeze_quit_failed", { detail }));
+      setFrozenExitNeedsElevation(true);
     }
+  };
+
+  const closeFrozenExitModal = () => {
+    setFrozenExitPids(null);
+    setFrozenExitError(null);
+    setFrozenExitNeedsElevation(false);
   };
 
   return (
@@ -229,12 +262,17 @@ export function App() {
         open={frozenExitPids !== null}
         title={t("app.name")}
         body={t("processes.quit_frozen_warning")}
-        confirmLabel={t("processes.unfreeze_and_quit")}
-        secondaryLabel="Quit anyway"
-        cancelLabel="Cancel"
-        onConfirm={() => void handleUnfreezeAndQuit()}
+        errorMessage={frozenExitError}
+        confirmLabel={
+          frozenExitNeedsElevation
+            ? t("processes.unfreeze_and_quit_elevated")
+            : t("processes.unfreeze_and_quit")
+        }
+        secondaryLabel={t("processes.quit_anyway")}
+        cancelLabel={t("common.cancel")}
+        onConfirm={() => void handleUnfreezeAndQuit(frozenExitNeedsElevation)}
         onSecondary={() => void kraitApi.forceQuitApp()}
-        onCancel={() => setFrozenExitPids(null)}
+        onCancel={closeFrozenExitModal}
       />
     </div>
   );
