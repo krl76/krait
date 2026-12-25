@@ -1,8 +1,10 @@
 //! Strict request parsing, safety re-validation, and dispatch for `krait-elevate`.
 
+use std::collections::HashSet;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse, extract_startup_folder_new_path};
@@ -10,7 +12,8 @@ use krait_common::error::KraitError;
 use krait_common::i18n::LocalizedText;
 use krait_common::models::{StartupEntry, StartupScope};
 use krait_common::safety::validate_controllable_process;
-use krait_common::security::SignatureStatus;
+use krait_common::security::{RamRuleMatch, SignatureStatus};
+use krait_engine::yara_engine::YaraEngine;
 use krait_platform::PlatformBundle;
 use krait_platform::parsers::{
     validate_scheduled_task_uri, validate_startup_label, validate_systemd_unit_name,
@@ -22,6 +25,10 @@ pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_FIELD_BYTES: usize = 4096;
 const MAX_COMMAND_BYTES: usize = 8192;
 const MAX_PUBLISHER_BYTES: usize = 1024;
+const MAX_PROCESS_NAME_CHARS: usize = 260;
+const MAX_RAM_REGION_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RAM_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const RAM_SCAN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -94,10 +101,96 @@ pub fn handle_request(req: ElevatedRequest, platform: &PlatformBundle) -> Elevat
                 Err(err) => error_from_krait(err),
             }
         }
-        ElevatedRequest::ScanProcessMemory { .. } => ElevatedResponse::Error {
-            code: "invalid_input".to_string(),
-            message: LocalizedText::new("error.not_implemented"),
-        },
+        ElevatedRequest::ScanProcessMemory {
+            pid,
+            name,
+            max_region_bytes,
+            max_total_bytes,
+        } => handle_scan_process_memory(pid, &name, max_region_bytes, max_total_bytes, platform),
+    }
+}
+
+fn handle_scan_process_memory(
+    pid: u32,
+    name: &str,
+    max_region_bytes: usize,
+    max_total_bytes: usize,
+    platform: &PlatformBundle,
+) -> ElevatedResponse {
+    if pid == 0 {
+        return invalid_input_response("process id must be greater than 0");
+    }
+    if name.trim().is_empty()
+        || name.chars().count() > MAX_PROCESS_NAME_CHARS
+        || has_control_char(name)
+    {
+        return invalid_input_response("invalid process name");
+    }
+    if max_region_bytes == 0 || max_region_bytes > MAX_RAM_REGION_BYTES {
+        return invalid_input_response(format!(
+            "max_region_bytes must be between 1 and {MAX_RAM_REGION_BYTES}"
+        ));
+    }
+    if max_total_bytes == 0 || max_total_bytes > MAX_RAM_TOTAL_BYTES {
+        return invalid_input_response(format!(
+            "max_total_bytes must be between 1 and {MAX_RAM_TOTAL_BYTES}"
+        ));
+    }
+
+    let chunks =
+        match platform
+            .memory
+            .read_process_memory_regions(pid, max_region_bytes, max_total_bytes)
+        {
+            Ok(chunks) => chunks,
+            Err(err) => return error_from_krait(err),
+        };
+
+    let yara = match YaraEngine::compile_bundled_starter() {
+        Ok(engine) => engine,
+        Err(err) => return error_from_krait(err),
+    };
+
+    let mut remaining = max_total_bytes;
+    let mut scanned_bytes: u64 = 0;
+    let mut regions_scanned: u32 = 0;
+    let mut matches: Vec<RamRuleMatch> = Vec::new();
+    let mut seen: HashSet<(String, u64)> = HashSet::new();
+
+    for chunk in &chunks {
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.bytes.len().min(max_region_bytes).min(remaining);
+        if take == 0 {
+            continue;
+        }
+        let Some(slice) = chunk.bytes.get(..take) else {
+            continue;
+        };
+        remaining = remaining.saturating_sub(take);
+        let region_size = u64::try_from(take).unwrap_or(u64::MAX);
+        scanned_bytes = scanned_bytes.saturating_add(region_size);
+        regions_scanned = regions_scanned.saturating_add(1);
+
+        if let Ok(hits) = yara.scan_bytes(slice, RAM_SCAN_TIMEOUT) {
+            for hit in hits {
+                if seen.insert((hit.rule_name.clone(), chunk.base_address)) {
+                    matches.push(RamRuleMatch {
+                        rule_name: hit.rule_name,
+                        severity_weight: hit.severity_weight,
+                        region_address: chunk.base_address,
+                        region_size,
+                    });
+                }
+            }
+        }
+    }
+
+    ElevatedResponse::ProcessMemoryMatches {
+        matches,
+        scanned_bytes,
+        regions_scanned,
     }
 }
 

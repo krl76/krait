@@ -10,6 +10,7 @@ description = "Scoped one-shot elevation sidecar helper for Krait."
 anyhow.workspace = true
 clap.workspace = true
 krait-common = { path = "../krait-common" }
+krait-engine = { path = "../krait-engine" }
 krait-platform = { path = "../krait-platform" }
 same-file.workspace = true
 serde_json.workspace = true

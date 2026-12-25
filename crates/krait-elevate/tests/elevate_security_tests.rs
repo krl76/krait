@@ -1,4 +1,5 @@
 use std::fs;
+use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use krait_elevate::dispatch::{
     MAX_REQUEST_BYTES, handle_request, parse_request_bytes, run_file_exchange,
 };
 use krait_platform::mock::MockPlatform;
-use krait_platform::traits::StartupBackend;
+use krait_platform::traits::{MemoryChunk, StartupBackend};
 use tempfile::TempDir;
 
 fn test_tempdir() -> TempDir {
@@ -587,4 +588,169 @@ fn test_elevate_updates_startup_folder_source_location_from_undo_payload() {
     };
     assert!(reenabled_entry.enabled);
     assert_eq!(reenabled_entry.source_location, orig);
+}
+
+fn assemble_eicar_test_bytes() -> Vec<u8> {
+    let chunks: [&[u8]; 7] = [
+        b"X5O!P%@AP",
+        b"[4\\PZX54(P^)",
+        b"7CC)7}$EICAR",
+        b"-STANDARD-",
+        b"ANTIVIRUS-",
+        b"TEST-FILE!",
+        b"$H+H*",
+    ];
+    let mut out = Vec::with_capacity(68);
+    for chunk in chunks {
+        out.extend_from_slice(black_box(chunk));
+    }
+    out
+}
+
+#[test]
+fn test_elevate_scan_process_memory_bounds_and_yara_match() {
+    const MAX_REGION: usize = 8 * 1024 * 1024;
+    const MAX_TOTAL: usize = 64 * 1024 * 1024;
+
+    let mock = MockPlatform::new();
+    let eicar = assemble_eicar_test_bytes();
+    let benign = b"ordinary heap allocation without any malicious indicators".to_vec();
+    let total_len = (eicar.len() + benign.len()) as u64;
+
+    mock.configure(|state| {
+        state.is_elevated = true;
+        state.memory_chunks.insert(
+            4242,
+            vec![
+                MemoryChunk {
+                    base_address: 0x1000_0000,
+                    bytes: eicar.clone(),
+                },
+                MemoryChunk {
+                    base_address: 0x2000_0000,
+                    bytes: benign,
+                },
+            ],
+        );
+    });
+    let bundle = mock.clone().into_bundle();
+
+    // Invalid bounds and process names must be rejected before invoking platform memory backend.
+    let overlong_name = "a".repeat(261);
+    let invalid_requests = [
+        ElevatedRequest::ScanProcessMemory {
+            pid: 0,
+            name: "worker.exe".to_string(),
+            max_region_bytes: 4096,
+            max_total_bytes: 8192,
+        },
+        ElevatedRequest::ScanProcessMemory {
+            pid: 4242,
+            name: "worker.exe".to_string(),
+            max_region_bytes: 0,
+            max_total_bytes: 8192,
+        },
+        ElevatedRequest::ScanProcessMemory {
+            pid: 4242,
+            name: "worker.exe".to_string(),
+            max_region_bytes: MAX_REGION + 1,
+            max_total_bytes: MAX_TOTAL,
+        },
+        ElevatedRequest::ScanProcessMemory {
+            pid: 4242,
+            name: "worker.exe".to_string(),
+            max_region_bytes: 4096,
+            max_total_bytes: 0,
+        },
+        ElevatedRequest::ScanProcessMemory {
+            pid: 4242,
+            name: "worker.exe".to_string(),
+            max_region_bytes: 4096,
+            max_total_bytes: MAX_TOTAL + 1,
+        },
+        ElevatedRequest::ScanProcessMemory {
+            pid: 4242,
+            name: "   ".to_string(),
+            max_region_bytes: 4096,
+            max_total_bytes: 8192,
+        },
+        ElevatedRequest::ScanProcessMemory {
+            pid: 4242,
+            name: "bad\nname".to_string(),
+            max_region_bytes: 4096,
+            max_total_bytes: 8192,
+        },
+        ElevatedRequest::ScanProcessMemory {
+            pid: 4242,
+            name: overlong_name,
+            max_region_bytes: 4096,
+            max_total_bytes: 8192,
+        },
+    ];
+
+    for req in invalid_requests {
+        let resp = handle_request(req.clone(), &bundle);
+        match resp {
+            ElevatedResponse::Error { code, .. } => {
+                assert_eq!(code, "invalid_input", "request: {req:?}");
+            }
+            other => panic!("expected invalid_input for {req:?}, got {other:?}"),
+        }
+    }
+    assert!(mock.snapshot().read_memory_pids.is_empty());
+
+    // Valid in-process RAM scan matches Krait_Test_EICAR without returning raw memory bytes.
+    let valid_req = ElevatedRequest::ScanProcessMemory {
+        pid: 4242,
+        name: "worker.exe".to_string(),
+        max_region_bytes: MAX_REGION,
+        max_total_bytes: MAX_TOTAL,
+    };
+    let resp = handle_request(valid_req.clone(), &bundle);
+    match &resp {
+        ElevatedResponse::ProcessMemoryMatches {
+            matches,
+            scanned_bytes,
+            regions_scanned,
+        } => {
+            assert_eq!(*regions_scanned, 2);
+            assert_eq!(*scanned_bytes, total_len);
+            let eicar_hit = matches
+                .iter()
+                .find(|m| m.rule_name == "Krait_Test_EICAR")
+                .expect("expected Krait_Test_EICAR match");
+            assert_eq!(eicar_hit.severity_weight, 100);
+            assert_eq!(eicar_hit.region_address, 0x1000_0000);
+            assert_eq!(eicar_hit.region_size, eicar.len() as u64);
+        }
+        other => panic!("expected ProcessMemoryMatches, got {other:?}"),
+    }
+
+    let serialized = serde_json::to_vec(&resp).expect("serialize response");
+    assert!(
+        !serialized
+            .windows(eicar.len())
+            .any(|window| window == eicar.as_slice()),
+        "serialized ProcessMemoryMatches response must never contain raw memory bytes"
+    );
+
+    // Ensure file exchange also round-trips ScanProcessMemory without leaking raw bytes.
+    let dir = test_tempdir();
+    let req_path = dir.path().join("ram_req.json");
+    let resp_path = dir.path().join("ram_resp.json");
+    write_secure_file(
+        &req_path,
+        &serde_json::to_vec(&valid_req).expect("serialize valid request"),
+    );
+    write_secure_file(&resp_path, &[]);
+    run_file_exchange(&req_path, &resp_path, &bundle).expect("ram file exchange");
+    let disk_resp = fs::read(&resp_path).expect("read ram response");
+    assert!(
+        !disk_resp
+            .windows(eicar.len())
+            .any(|window| window == eicar.as_slice()),
+        "written response file must never contain raw memory bytes"
+    );
+    let parsed: ElevatedResponse = serde_json::from_slice(&disk_resp).expect("parse ram response");
+    assert_eq!(parsed, resp);
 }

@@ -1854,12 +1854,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ed25519-dalek",
+ "hex",
  "krait-common",
+ "krait-engine",
  "krait-platform",
  "krait-remediation",
  "krait-telemetry",
+ "rand 0.9.5",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
 ]
 
@@ -1881,6 +1886,7 @@ dependencies = [
  "anyhow",
  "clap",
  "krait-common",
+ "krait-engine",
  "krait-platform",
  "libc",
  "same-file",

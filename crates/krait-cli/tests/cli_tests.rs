@@ -2,7 +2,12 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use ed25519_dalek::{Signer, SigningKey};
+use krait_engine::updater::{SignedManifest, canonical_manifest_bytes};
+use rand::TryRngCore;
+use rand::rngs::OsRng;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 fn test_tempdir() -> TempDir {
@@ -233,5 +238,302 @@ fn test_cli_clean_apply_and_processes_json() {
             .get("groups")
             .and_then(Value::as_array)
             .is_some_and(|rows| !rows.is_empty())
+    );
+}
+
+#[test]
+fn test_cli_scan_quarantine_and_rules_status_json_and_4_locales() {
+    let scan_dir = test_tempdir();
+    let data_dir = test_tempdir();
+    let fixture = scan_dir.path().join("synthetic-miner-config.json");
+    let content = r#"{
+        "autosave": true,
+        "randomx": { "mode": "auto" },
+        "pools": [
+            {
+                "url": "stratum+tcp://pool.example.invalid:3333",
+                "user": "44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A",
+                "pass": "x",
+                "keepalive": true
+            }
+        ],
+        "donate-level": 1
+    }"#;
+    fs::write(&fixture, content).expect("write harmless synthetic XMRig fixture");
+
+    let bin = env!("CARGO_BIN_EXE_krait");
+
+    // `krait scan <tmp> --data-dir <data> --json`
+    let scan_out = Command::new(bin)
+        .arg("scan")
+        .arg(scan_dir.path())
+        .args(["--data-dir"])
+        .arg(data_dir.path())
+        .arg("--json")
+        .output()
+        .expect("run krait scan --json");
+    assert!(
+        scan_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&scan_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&scan_out.stdout).expect("scan report JSON");
+    assert_eq!(report.get("mode").and_then(Value::as_str), Some("Custom"));
+    let findings = report
+        .get("findings")
+        .and_then(Value::as_array)
+        .expect("findings array");
+    assert!(
+        !findings.is_empty(),
+        "expected synthetic fixture finding, got {report}"
+    );
+    assert_eq!(
+        findings[0].get("verdict").and_then(Value::as_str),
+        Some("Malicious")
+    );
+
+    // Localized human-readable scan output across all 4 locales.
+    let locale_markers = [
+        ("en", "Threat detected"),
+        ("ru", "Обнаружена угроза"),
+        ("es", "Amenaza detectada"),
+        ("zh-CN", "检测到威胁"),
+    ];
+    for (lang, marker) in locale_markers {
+        let out = Command::new(bin)
+            .args(["--lang", lang, "scan"])
+            .arg(scan_dir.path())
+            .args(["--data-dir"])
+            .arg(data_dir.path())
+            .output()
+            .expect("run localized krait scan");
+        assert!(
+            out.status.success(),
+            "lang={lang} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(marker),
+            "expected '{marker}' for lang={lang}, got: {stdout}"
+        );
+        assert!(
+            !stdout.contains("security.scan_summary")
+                && !stdout.contains("security.verdict_malicious")
+                && !stdout.contains("evidence.yara_match"),
+            "raw localization key leaked for lang={lang}: {stdout}"
+        );
+    }
+
+    // `krait rules status --data-dir <data> --json`
+    let rules_out = Command::new(bin)
+        .args(["rules", "status", "--data-dir"])
+        .arg(data_dir.path())
+        .arg("--json")
+        .output()
+        .expect("run krait rules status --json");
+    assert!(
+        rules_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rules_out.stderr)
+    );
+    let rules_json: Value = serde_json::from_slice(&rules_out.stdout).expect("rules status JSON");
+    assert_eq!(
+        rules_json
+            .get("using_bundled_starter")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(
+        rules_json
+            .get("rule_count")
+            .and_then(Value::as_u64)
+            .is_some_and(|count| count >= 8),
+        "expected >= 8 bundled starter rules, got {rules_json}"
+    );
+
+    // `krait quarantine list --data-dir <data> --json`
+    let q_out = Command::new(bin)
+        .args(["quarantine", "list", "--data-dir"])
+        .arg(data_dir.path())
+        .arg("--json")
+        .output()
+        .expect("run krait quarantine list --json");
+    assert!(
+        q_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&q_out.stderr)
+    );
+    let q_json: Value = serde_json::from_slice(&q_out.stdout).expect("quarantine list JSON");
+    assert!(
+        q_json.is_array(),
+        "expected JSON array from quarantine list, got {q_json}"
+    );
+}
+
+#[test]
+fn test_cli_rules_verify_dry_run_apply_and_processes_deep_json() {
+    let bundle_dir = test_tempdir();
+    let fresh_data_parent = test_tempdir();
+    let fresh_data_dir = fresh_data_parent.path().join("isolated-data");
+
+    let mut seed = [0_u8; 32];
+    OsRng.try_fill_bytes(&mut seed).expect("os rng");
+    let signing_key = SigningKey::from_bytes(&seed);
+    let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+
+    let extra_rule = br#"rule Krait_CLI_Test_Rule {
+    meta:
+        description = "CLI verify test rule"
+        severity = 55
+        critical = false
+    strings:
+        $marker = "KRAIT_CLI_SIGNED_RULE_MARKER" ascii
+    condition:
+        $marker
+}"#;
+    let hash_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let hashes_txt = format!("{hash_hex} TestFamily\n");
+
+    let manifest = SignedManifest {
+        version: "1.0.0".to_string(),
+        key_id: "cli-test-key".to_string(),
+        created_unix_secs: 1_766_668_800,
+        rules_file: Some("cli_extra.yar".to_string()),
+        rules_sha256: Some(hex::encode(Sha256::digest(extra_rule))),
+        hashes_file: Some("hashes.txt".to_string()),
+        hashes_sha256: Some(hex::encode(Sha256::digest(hashes_txt.as_bytes()))),
+    };
+    fs::write(bundle_dir.path().join("cli_extra.yar"), extra_rule).expect("write extra rule");
+    fs::write(bundle_dir.path().join("hashes.txt"), hashes_txt.as_bytes()).expect("write hashes");
+    fs::write(
+        bundle_dir.path().join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+    let canonical = canonical_manifest_bytes(&manifest).expect("canonical bytes");
+    let sig = signing_key.sign(&canonical);
+    fs::write(
+        bundle_dir.path().join("manifest.sig"),
+        hex::encode(sig.to_bytes()),
+    )
+    .expect("write sig");
+
+    let bin = env!("CARGO_BIN_EXE_krait");
+
+    // Verify without --apply must NOT create or mutate data_dir.
+    let verify_out = Command::new(bin)
+        .args(["rules", "verify"])
+        .arg(bundle_dir.path())
+        .args(["--pubkey", &pubkey_hex, "--data-dir"])
+        .arg(&fresh_data_dir)
+        .arg("--json")
+        .output()
+        .expect("run krait rules verify --json");
+    assert!(
+        verify_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    assert!(
+        !fresh_data_dir.exists(),
+        "rules verify without --apply must not create or mutate data_dir"
+    );
+    let verify_json: Value = serde_json::from_slice(&verify_out.stdout).expect("verify JSON");
+    assert_eq!(
+        verify_json.get("applied").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        verify_json
+            .get("status")
+            .and_then(|s| s.get("version"))
+            .and_then(Value::as_str),
+        Some("1.0.0")
+    );
+
+    // Wrong pubkey must fail cleanly.
+    let wrong_pubkey = "ff".repeat(32);
+    let bad_out = Command::new(bin)
+        .args(["rules", "verify"])
+        .arg(bundle_dir.path())
+        .args(["--pubkey", &wrong_pubkey, "--data-dir"])
+        .arg(&fresh_data_dir)
+        .output()
+        .expect("run krait rules verify with wrong pubkey");
+    assert!(!bad_out.status.success());
+    assert!(!fresh_data_dir.exists());
+
+    // Verify with --apply updates data_dir and rules status.
+    let apply_out = Command::new(bin)
+        .args(["rules", "verify"])
+        .arg(bundle_dir.path())
+        .args(["--pubkey", &pubkey_hex, "--apply", "--data-dir"])
+        .arg(&fresh_data_dir)
+        .arg("--json")
+        .output()
+        .expect("run krait rules verify --apply --json");
+    assert!(
+        apply_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let apply_json: Value = serde_json::from_slice(&apply_out.stdout).expect("verify apply JSON");
+    assert_eq!(
+        apply_json.get("applied").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let status_out = Command::new(bin)
+        .args(["rules", "status", "--data-dir"])
+        .arg(&fresh_data_dir)
+        .arg("--json")
+        .output()
+        .expect("run krait rules status after apply");
+    assert!(
+        status_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).expect("status JSON");
+    assert_eq!(
+        status_json
+            .get("using_bundled_starter")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        status_json.get("version").and_then(Value::as_str),
+        Some("1.0.0")
+    );
+    assert_eq!(
+        status_json.get("hash_count").and_then(Value::as_u64),
+        Some(1)
+    );
+    assert!(
+        status_json
+            .get("rule_count")
+            .and_then(Value::as_u64)
+            .is_some_and(|count| count >= 9)
+    );
+
+    // `krait processes --deep --json` returns raw, groups, and security_findings array.
+    let proc_out = Command::new(bin)
+        .args(["processes", "--deep", "--data-dir"])
+        .arg(&fresh_data_dir)
+        .arg("--json")
+        .output()
+        .expect("run krait processes --deep --json");
+    assert!(
+        proc_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&proc_out.stderr)
+    );
+    let proc_json: Value = serde_json::from_slice(&proc_out.stdout).expect("processes deep JSON");
+    assert!(
+        proc_json
+            .get("security_findings")
+            .and_then(Value::as_array)
+            .is_some()
     );
 }
