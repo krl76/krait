@@ -328,28 +328,89 @@ pub fn resolve_elevate_binary() -> KraitResult<PathBuf> {
     Ok(candidate)
 }
 
+/// Reads a file while enforcing an explicit upper byte limit (`max_bytes`),
+/// guarding against both upfront oversized files and TOCTOU file growth.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux")),
+    allow(dead_code)
+)]
+pub fn read_bounded_file_with_limit(path: &Path, max_bytes: u64) -> KraitResult<Vec<u8>> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(KraitError::InvalidInput(format!(
+            "expected regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(KraitError::InvalidInput(
+            "file exceeds maximum allowed size".into(),
+        ));
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(KraitError::InvalidInput(
+            "file exceeds maximum allowed size".into(),
+        ));
+    }
+    Ok(buf)
+}
+
 /// Reads a JSON file while enforcing [`MAX_ELEVATE_RESPONSE_BYTES`].
 #[cfg_attr(
     not(any(target_os = "windows", target_os = "macos", target_os = "linux")),
     allow(dead_code)
 )]
 pub fn read_bounded_file(path: &Path) -> KraitResult<Vec<u8>> {
-    let file = File::open(path)?;
-    let meta = file.metadata()?;
-    if meta.len() > MAX_ELEVATE_RESPONSE_BYTES {
-        return Err(KraitError::InvalidInput(
-            "elevated response exceeds maximum allowed size".into(),
-        ));
+    read_bounded_file_with_limit(path, MAX_ELEVATE_RESPONSE_BYTES).map_err(|err| match err {
+        KraitError::InvalidInput(_) => {
+            KraitError::InvalidInput("elevated response exceeds maximum allowed size".into())
+        }
+        other => other,
+    })
+}
+
+/// Spawns a Unix helper command with piped stdout and reads at most `max_bytes` bytes,
+/// closing the pipe and reaping the child so huge outputs (such as large clipboards)
+/// cannot spike memory or leave zombie processes.
+#[cfg(unix)]
+pub fn read_command_stdout_bounded(
+    program: &str,
+    args: &[&str],
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    if let Some(stdout) = child.stdout.take() {
+        let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_ELEVATE_RESPONSE_BYTES + 1)
-        .read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_ELEVATE_RESPONSE_BYTES {
-        return Err(KraitError::InvalidInput(
-            "elevated response exceeds maximum allowed size".into(),
-        ));
+
+    if buf.len() < max_bytes {
+        let status = child.wait().ok()?;
+        if !status.success() {
+            return None;
+        }
+    } else {
+        // Pipe closed after hitting cap; terminate if still writing excess output and reap.
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
-    Ok(buf)
+
+    Some(buf)
 }
 
 /// Single-quotes a fixed path argument for POSIX shell execution.

@@ -37,7 +37,8 @@ use crate::parsers::{
 };
 use crate::shared::{
     GuardedTrash, OwnerOnlySecretBackend, SysinfoProcessState, clamp_memory_limits,
-    create_secure_unix_temp_pair, list_drives_sysinfo, read_bounded_file, resolve_elevate_binary,
+    create_secure_unix_temp_pair, list_drives_sysinfo, read_bounded_file,
+    read_bounded_file_with_limit, read_command_stdout_bounded, resolve_elevate_binary,
     validate_signature_target_path,
 };
 use crate::traits::{
@@ -1194,12 +1195,8 @@ struct LinuxPrivacyBackend;
 
 impl LinuxPrivacyBackend {
     fn run_clip_cmd(program: &str, args: &[&str]) -> Option<String> {
-        let out = Command::new(program).args(args).output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let cap = out.stdout.len().min(MAX_CLIPBOARD_TRANSIENT_BYTES + 4);
-        let raw = String::from_utf8_lossy(out.stdout.get(..cap).unwrap_or(&[]));
+        let bytes = read_command_stdout_bounded(program, args, MAX_CLIPBOARD_TRANSIENT_BYTES + 4)?;
+        let raw = String::from_utf8_lossy(&bytes);
         truncate_clipboard_transient(&raw)
     }
 }
@@ -1282,15 +1279,19 @@ struct LinuxAppInventoryBackend;
 
 impl LinuxAppInventoryBackend {
     fn scan_desktop_dir(dir: &Path, by_id: &mut BTreeMap<String, InstalledAppInfo>) {
+        const MAX_DESKTOP_FILE_BYTES: u64 = 256 * 1024;
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         for item in entries.flatten() {
             let path = item.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") || !path.is_file() {
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
             }
-            let Ok(contents) = fs::read_to_string(&path) else {
+            let Ok(bytes) = read_bounded_file_with_limit(&path, MAX_DESKTOP_FILE_BYTES) else {
+                continue;
+            };
+            let Ok(contents) = String::from_utf8(bytes) else {
                 continue;
             };
             if let Some(app) = parse_linux_desktop_app(&contents, &path) {

@@ -61,7 +61,7 @@ use windows::Win32::Security::Cryptography::{
     BCRYPT_SHA256_ALGORITHM, CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO,
     CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_OPEN_STORE_FLAGS, CERT_QUERY_CONTENT_FLAG_ALL,
     CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
-    CERT_QUERY_OBJECT_FILE, CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_SYSTEM_W,
+    CERT_QUERY_OBJECT_FILE, CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_SYSTEM_REGISTRY_W,
     CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_CURRENT_USER, CMSG_SIGNER_INFO,
     CMSG_SIGNER_INFO_PARAM, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CertCloseStore,
     CertEnumCertificatesInStore, CertFindCertificateInStore, CertFreeCertificateContext,
@@ -3397,19 +3397,25 @@ impl WindowsNetworkBackend {
     fn read_windows_dns_servers() -> Vec<String> {
         let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
         let mut size = 16_384u32;
-        let mut buf: Option<Vec<u8>> = None;
+        let mut buf: Option<Vec<u64>> = None;
 
         for _ in 0..MAX_IP_HELPER_RETRIES {
-            let mut candidate = vec![0u8; size as usize];
-            // SAFETY: `candidate` has exact byte capacity `size`; GetAdaptersAddresses writes
-            // linked adapter records into `candidate` or sets `size` on ERROR_BUFFER_OVERFLOW.
+            let words = (size as usize).div_ceil(size_of::<u64>());
+            let byte_cap = words.saturating_mul(size_of::<u64>());
+            let Ok(mut cap_u32) = u32::try_from(byte_cap) else {
+                return Vec::new();
+            };
+            let mut candidate = vec![0u64; words];
+            // SAFETY: `candidate` is 8-byte aligned (satisfying `IP_ADAPTER_ADDRESSES_LH`
+            // alignment) with exact byte capacity `cap_u32`; GetAdaptersAddresses writes linked
+            // adapter records into `candidate` or sets `cap_u32` on ERROR_BUFFER_OVERFLOW.
             let rc = unsafe {
                 GetAdaptersAddresses(
                     u32::from(AF_UNSPEC.0),
                     flags,
                     None,
                     Some(candidate.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
-                    &mut size,
+                    &mut cap_u32,
                 )
             };
             if rc == 0 {
@@ -3417,9 +3423,10 @@ impl WindowsNetworkBackend {
                 break;
             }
             if rc == ERROR_BUFFER_OVERFLOW.0 {
-                if size == 0 || size as usize > MAX_IP_HELPER_BUFFER_BYTES {
+                if cap_u32 == 0 || cap_u32 as usize > MAX_IP_HELPER_BUFFER_BYTES {
                     return Vec::new();
                 }
+                size = cap_u32;
                 continue;
             }
             return Vec::new();
@@ -3428,7 +3435,8 @@ impl WindowsNetworkBackend {
         let Some(buf) = buf else {
             return Vec::new();
         };
-        if buf.len() < size_of::<IP_ADAPTER_ADDRESSES_LH>() {
+        let buf_bytes = buf.len().saturating_mul(size_of::<u64>());
+        if buf_bytes < size_of::<IP_ADAPTER_ADDRESSES_LH>() {
             return Vec::new();
         }
 
@@ -3450,10 +3458,15 @@ impl WindowsNetworkBackend {
                     // SAFETY: `dns_ptr` points to a valid DNS entry inside live `buf`.
                     let dns_entry = unsafe { ptr::read_unaligned(dns_ptr) };
                     let sa_ptr = dns_entry.Address.lpSockaddr;
-                    let sa_len = dns_entry.Address.iSockaddrLength as usize;
+                    let Ok(sa_len) = usize::try_from(dns_entry.Address.iSockaddrLength) else {
+                        dns_ptr = dns_entry.Next;
+                        continue;
+                    };
                     if !sa_ptr.is_null() && sa_len >= size_of::<u16>() {
-                        // SAFETY: `sa_ptr` is non-null with at least 2 bytes for `sa_family`.
-                        let family = unsafe { (*sa_ptr).sa_family };
+                        // SAFETY: `sa_ptr` is non-null with at least 2 bytes for `sa_family`;
+                        // `read_unaligned` avoids assuming pointer alignment.
+                        let family =
+                            unsafe { ptr::read_unaligned(ptr::addr_of!((*sa_ptr).sa_family)) };
                         if family == AF_INET && sa_len >= size_of::<SOCKADDR_IN>() {
                             // SAFETY: Verified `sa_len >= size_of::<SOCKADDR_IN>()` and family == AF_INET.
                             let sa_in =
@@ -3491,10 +3504,12 @@ impl WindowsNetworkBackend {
         let flags = CERT_OPEN_STORE_FLAGS(CERT_SYSTEM_STORE_CURRENT_USER)
             | CERT_STORE_OPEN_EXISTING_FLAG
             | CERT_STORE_READONLY_FLAG;
-        // SAFETY: Opening CurrentUser ROOT store read-only; handle is closed by `CertStoreGuard`.
+        // SAFETY: `CERT_STORE_PROV_SYSTEM_REGISTRY_W` opens ONLY the physical HKCU
+        // `Software\Microsoft\SystemCertificates\Root` registry store (without merging
+        // `HKLM\Root` or Windows `AuthRoot`); handle is closed by `CertStoreGuard`.
         let Ok(store) = (unsafe {
             CertOpenStore(
-                CERT_STORE_PROV_SYSTEM_W,
+                CERT_STORE_PROV_SYSTEM_REGISTRY_W,
                 X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
                 None,
                 flags,

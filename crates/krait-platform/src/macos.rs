@@ -35,7 +35,8 @@ use crate::parsers::{
 };
 use crate::shared::{
     GuardedTrash, OwnerOnlySecretBackend, SysinfoProcessState, clamp_memory_limits,
-    create_secure_unix_temp_pair, list_drives_sysinfo, read_bounded_file, resolve_elevate_binary,
+    create_secure_unix_temp_pair, list_drives_sysinfo, read_bounded_file,
+    read_bounded_file_with_limit, read_command_stdout_bounded, resolve_elevate_binary,
     shell_single_quote, validate_signature_target_path,
 };
 use crate::traits::{
@@ -979,12 +980,12 @@ impl PrivacyBackend for MacosPrivacyBackend {
     }
 
     fn read_clipboard_text_transient(&self) -> KraitResult<Option<String>> {
-        let output = match Command::new("pbpaste").output() {
-            Ok(out) if out.status.success() => out,
-            _ => return Ok(None),
+        let Some(bytes) =
+            read_command_stdout_bounded("pbpaste", &[], MAX_CLIPBOARD_TRANSIENT_BYTES + 4)
+        else {
+            return Ok(None);
         };
-        let cap = output.stdout.len().min(MAX_CLIPBOARD_TRANSIENT_BYTES + 4);
-        let raw = String::from_utf8_lossy(output.stdout.get(..cap).unwrap_or(&[]));
+        let raw = String::from_utf8_lossy(&bytes);
         Ok(truncate_clipboard_transient(&raw))
     }
 }
@@ -1003,13 +1004,7 @@ impl MacosAppInventoryBackend {
                 continue;
             }
             let plist_path = path.join("Contents").join("Info.plist");
-            let Ok(meta) = fs::metadata(&plist_path) else {
-                continue;
-            };
-            if !meta.is_file() || meta.len() > MAX_PLIST_BYTES {
-                continue;
-            }
-            let Ok(bytes) = fs::read(&plist_path) else {
+            let Ok(bytes) = read_bounded_file_with_limit(&plist_path, MAX_PLIST_BYTES) else {
                 continue;
             };
             if let Some(app) = parse_macos_app_plist_bytes(&bytes, &path)

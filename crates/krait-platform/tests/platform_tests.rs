@@ -2091,10 +2091,21 @@ fn test_mock_platform_wave3b_backends_roundtrip() {
         .network
         .list_connections()
         .expect("native list_connections should succeed");
-    let _net_audit = native
+    let net_audit = native
         .network
         .audit_network_config()
         .expect("native audit_network_config should succeed");
+    let user_ca_count = net_audit
+        .iter()
+        .filter(|f| f.kind == NetworkAuditKind::UserRootCa)
+        .count();
+    // Physical HKCU Root store (CERT_STORE_PROV_SYSTEM_REGISTRY_W) must NOT merge
+    // the ~70+ built-in HKLM\Root / AuthRoot certificates on Windows.
+    assert!(
+        user_ca_count < 30,
+        "expected physical user root CA store without merged OS roots, got {user_ca_count} findings"
+    );
+
     let _media = native
         .privacy
         .list_media_usage()
@@ -2110,4 +2121,11 @@ fn test_mock_platform_wave3b_backends_roundtrip() {
         .apps
         .list_installed_apps()
         .expect("native list_installed_apps should succeed");
+
+    // Multi-byte UTF-8 boundary truncation must never split a codepoint or exceed 4096 bytes.
+    use krait_platform::parsers::truncate_clipboard_transient;
+    let multibyte = format!("{}🔒{}", "a".repeat(MAX_CLIPBOARD_TRANSIENT_BYTES - 2), "z");
+    let truncated = truncate_clipboard_transient(&multibyte).expect("truncated utf8");
+    assert_eq!(truncated.len(), MAX_CLIPBOARD_TRANSIENT_BYTES - 2);
+    assert!(truncate_clipboard_transient("").is_none());
 }
