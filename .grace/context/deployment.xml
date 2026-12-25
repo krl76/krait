@@ -1,0 +1,5 @@
+<GraceDeployment graceVersion="4.0">
+  <Applicability>applicable</Applicability>
+  <Target>GitHub Actions public-repo CI (ubuntu-latest, windows-latest, macos-latest) and tag-triggered unsigned/ad-hoc signed Tauri 2 preview installers (bundle ID: io.github.krl76.krait).</Target>
+  <Notes>CI checks repo hygiene, .grace lint, 4-locale key parity, cargo fmt, clippy, cargo test, and frontend builds on every push/PR. Release installers (.msi/.exe, .dmg, .AppImage/.deb) build on v* tags or manual workflow_dispatch. Wave 1 installers are unsigned (Windows/Linux) and ad-hoc signed (macOS).</Notes>
+</GraceDeployment>

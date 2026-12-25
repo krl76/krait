@@ -50,10 +50,11 @@ El malware moderno —especialmente los **criptomineros sigilosos**, infostealer
 ### Higiene y Optimización Honesta del SO
 * **Cazador de Procesos "Vampiro":** Separa claramente las **amenazas** de los **consumidores legítimos de recursos** (fugas de RAM, apps Electron colgadas, procesos de desarrollo olvidados, escrituras constantes en SSD).
 * **Congelar y Modo Eco:** Suspende apps pesadas en segundo plano sin cerrar tus pestañas o reduce su prioridad de CPU/disco (`EcoQoS`, `taskpolicy`, `nice`/`cgroups`).
-* **Auditor de Inicio y Persistencia:** Vista unificada de todo lo que arranca con el SO con doble puntuación: **Riesgo de Seguridad** e **Impacto en Recursos**.
-* **Limpiador Seguro de Almacenamiento y Cachés Dev:** Limpieza transparente con vista previa de temporales, volcados, cachés de navegadores y cachés de desarrollo (`cargo`, `npm`, `pip`, `brew`, `Xcode DerivedData`, `Gradle`, cachés huérfanas de Docker). *Cero trucos peligrosos del registro.*
-* **NetWatch y Salud del Sistema:** Conexiones de red por proceso en vivo frente a listas de amenazas abiertas, más auditoría de `hosts`, exclusiones AV, Firewall/Gatekeeper, puertos abiertos y extensiones sospechosas del navegador.
-* **Perfiles Inteligentes:** `Standard`, `AFK Guard`, `Focus / Game Mode` y `Portable Rescue CLI`.
+* **Auditor de Inicio y Persistencia:** Vista unificada y reversible de todo lo que arranca con el SO. Wave 1 muestra **origen de ruta**, **metadatos explícitamente no verificados** e impacto estimado; Wave 2 añade verificación criptográfica de firmas y puntuación de **riesgo de seguridad**.
+* **Limpiador Seguro de Cachés, Archivos Antiguos y Duplicados:** Vista previa de temporales, volcados, cachés de navegadores (nunca contraseñas, cookies ni historial) y cachés dev autodetectadas (`cargo`, `npm`, `pip`, `brew`, `Xcode DerivedData`, `Gradle`, Docker con casilla explícita), más buscador de archivos antiguos/grandes basado en `mtime` con mapa de disco y detector exacto de duplicados en 3 fases (papelera por defecto, eliminación permanente secundaria con confirmación y resumen de limpieza). *Cero trucos peligrosos del registro.*
+* **Salud de Hardware y Energía:** Resumen de unidades, inspección **S.M.A.R.T.** bajo demanda (`krait-elevate` cuando hace falta), escritores intensivos en disco, salud/ciclos de batería y bloqueos de suspensión.
+* **Cero Segundo Plano por Defecto + Elevación Puntual:** Al cerrar la ventana, Krait se cierra por completo (`0%` CPU/RAM). Las acciones de administrador de Wave 1 usan el asistente puntual `krait-elevate`. El servicio continuo (`kraitd`) será estrictamente opcional en Wave 3.
+* **NetWatch, Privacidad y Desinstalador Limpio (Wave 2–3):** Download & USB Guard (Wave 2), y en Wave 3: NetWatch opcional, auditoría de proxy/DNS/DoH/CA raíz, línea temporal de 24h, alertas de cámara/micrófono y portapapeles, desinstalador limpio de restos y perfiles (`Standard`, `AFK Guard`, `Focus / Game Mode`).
 
 ### Privacidad y Soporte Multilingüe
 * **100% Local-First y Cero Telemetría:** Ningún dato sale de tu equipo salvo consultas opcionales *solo por hash* (MalwareBazaar / VirusTotal API).
@@ -89,14 +90,13 @@ Consulta la especificación completa en **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
 ---
 
-## Hoja de Ruta
+## Hoja de Ruta (3 Olas Verticales)
 
-- [x] Especificación de arquitectura y puntuación de amenazas ([ARCHITECTURE.md](ARCHITECTURE.md))
-- [x] Documentación multilingüe y configuración del repositorio (`en`, `ru`, `es`, `zh-CN`)
-- [ ] **Fase 1 — Motor Core y CLI:** Workspace en Rust, escáner de 4 capas (`redb` + Bloom + `goblin` + `yara-x`), caché de archivos limpios, actualizador firmado con Ed25519, cuarentena cifrada y CLI con i18n
-- [ ] **Fase 2 — Cazador de Procesos y Remediación:** Escaneo RAM con YARA-X, detección de suplantación y pools, auditoría de persistencia/sabotaje (`hosts`, exclusiones, extensiones), modo Chameleon Rescue
-- [ ] **Fase 3 — Demonio Silencioso, Idle-Trap y Optimizador:** Servicio `kraitd`, Idle-Trap de 24h, monitor GPU, congelación/limitación de procesos pesados, limpiador seguro de cachés, IPC local
-- [ ] **Fase 4 — Interfaz de Escritorio (Tauri 2 + React):** Panel principal, línea temporal AFK, NetWatch, inspector explicable, gestor de inicio, perfiles (`AFK Guard`, `Focus/Game`), instaladores
+- [x] Especificación de arquitectura y diseño para usuarios cotidianos ([ARCHITECTURE.md](ARCHITECTURE.md))
+- [x] Documentación multilingüe, repositorio y gobernanza `.grace/` (`en`, `ru`, `es`, `zh-CN`)
+- [ ] **Wave 1 — App de Escritorio de Higiene y CLI (0% en segundo plano):** Workspace Rust, `krait-common`, `krait-platform` (Windows 10/11, macOS 13+ con IOKit/TCC, Linux), asistente puntual `krait-elevate`, limpiador de cachés / archivos antiguos / duplicados + mapa de disco, Freeze/Eco-Throttle, inicio reversible (origen + metadatos sin verificar), S.M.A.R.T./batería/bloqueos de suspensión, UI Tauri 2 + React, `krait-cli` y workflows divididos `ci.yml`/`release.yml` (instaladores sin firmar / ad-hoc, ID `io.github.krl76.krait`)
+- [ ] **Wave 2 — Antivirus y Protección contra Amenazas:** Motor de 6 capas `krait-engine` (`redb` + Bloom + `goblin` + `yara-x`), verificación criptográfica de firmas del SO, actualizador firmado con Ed25519, cuarentena ChaCha20-Poly1305, escaneo RAM con YARA-X, Download & USB Guard y modo Chameleon Rescue
+- [ ] **Wave 3 — Protección en Segundo Plano Opcional (`kraitd`), Anti-Mineros y Herramientas Avanzadas:** `kraitd` + `krait-ipc` opcionales, línea temporal de 24h, Idle-Trap, monitor GPU, remediación atómica de watchdogs, NetWatch y auditoría proxy/DNS/DoH/CA, Privacy/Clipper Guard, desinstalador limpio y perfiles (`AFK Guard`, `Focus/Game`)
 
 ---
 

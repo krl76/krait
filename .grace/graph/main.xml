@@ -1,0 +1,21 @@
+<GraceGraphDocument graceVersion="4.0">
+  <GD-MAIN>
+    <M-KRAIT-COMMON>
+      <Role>foundation</Role>
+      <Layer>core</Layer>
+      <Summary>Shared DTOs, typed errors, 4-language localization keys, lexical path and process safety validation, strict krait-elevate protocol schema, and local SQLite (WAL) persistence store.</Summary>
+      <Path>crates/krait-common</Path>
+      <Exports>
+        <Export>KraitError</Export>
+        <Export>KraitResult</Export>
+        <Export>LocaleCode</Export>
+        <Export>LocalizedText</Export>
+        <Export>validate_cleanable_path</Export>
+        <Export>validate_controllable_process</Export>
+        <Export>ElevatedRequest</Export>
+        <Export>ElevatedResponse</Export>
+        <Export>LocalStore</Export>
+      </Exports>
+    </M-KRAIT-COMMON>
+  </GD-MAIN>
+</GraceGraphDocument>

@@ -1,0 +1,7 @@
+<GracePrinciples graceVersion="4.0">
+  <Principle>Contract-first changes: clarify scope, safety invariants, and verification before implementation.</Principle>
+  <Principle>Keep semantic anchors stable and grep-friendly across crates and verification entries.</Principle>
+  <Principle>Use assertions, scopes, and tests as fresh completion evidence.</Principle>
+  <Principle>Honest OS hygiene: never fake metrics, never claim unverified cryptographic signatures, and never auto-delete user-owned files.</Principle>
+  <Principle>Zero background by default: closing Krait exits cleanly with 0% CPU/RAM footprint.</Principle>
+</GracePrinciples>

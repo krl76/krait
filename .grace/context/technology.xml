@@ -1,0 +1,12 @@
+<GraceTechnology graceVersion="4.0">
+  <Language>Rust (Edition 2024) and TypeScript</Language>
+  <Runtime>Native OS (Windows 10/11, macOS 13+, Linux x86_64/ARM64) with Tauri 2 WebView</Runtime>
+  <Framework>Cargo Workspace (krait-common, krait-platform, krait-remediation, krait-telemetry, krait-elevate, krait-cli) + Tauri 2 + React + Vite + Tailwind CSS + TanStack Table/Virtual + react-i18next</Framework>
+  <TestingStack>cargo test, cargo clippy (-D warnings), cargo fmt (--check), grace lint, Vitest/TypeScript checks in app/</TestingStack>
+  <Observability>Structured localized errors (thiserror) and tracing facade in crates; local SQLite (WAL) cleanup history with zero remote telemetry.</Observability>
+  <OperationalConstraints>
+    <Constraint>Exclude app/src-tauri from root Cargo.toml workspace members so core Rust tests stay decoupled from WebKit.</Constraint>
+    <Constraint>Use rusqlite with bundled SQLite in WAL mode for portable zero-dependency persistence.</Constraint>
+    <Constraint>Never commit live malware binaries; tests use synthetic benign fixtures and temporary directories.</Constraint>
+  </OperationalConstraints>
+</GraceTechnology>

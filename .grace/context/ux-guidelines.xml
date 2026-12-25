@@ -1,0 +1,8 @@
+<GraceUXGuidelines graceVersion="4.0">
+  <Applicability>applicable</Applicability>
+  <Audience>Everyday Windows 10/11, macOS 13+, and Linux desktop users (non-technical first, expandable technical details).</Audience>
+  <Guideline>Use calm, plain-language status wording with zero scareware, zero fake counts, and zero locked Pro features.</Guideline>
+  <Guideline>All user-facing copy must stay synchronized across en, ru, es, and zh-CN locale bundles.</Guideline>
+  <Guideline>Safe caches preview first and default to direct permanent removal; user-owned stale/large/duplicate files are never pre-selected in Stale/Large, default to Move to Trash, offer Delete Permanently behind an irreversible confirmation dialog, and display post-cleanup statistics.</Guideline>
+  <Guideline>Support System, Light, and Dark themes with accessible contrast and calm macOS Full Disk Access guidance.</Guideline>
+</GraceUXGuidelines>

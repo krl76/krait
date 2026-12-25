@@ -8,10 +8,10 @@
 
 1. **Local-First & Zero Telemetry:** No file contents, paths, or host telemetry ever leave the machine by default. Optional cloud hash lookups (MalwareBazaar / VirusTotal) are strictly opt-in and hash-only.
 2. **Explainable Security (No Black Box):** Every detection produces a structured score breakdown showing *exact* triggers (YARA-X rule, static heuristic, idle-spike correlation, network indicator, or signature mismatch).
-3. **Evasion-Resistant by Design:** Assumes modern malware and cryptominers actively detect Task Manager, Activity Monitor, and security GUIs. Detection happens passively in a headless background daemon, including during user idle periods.
-4. **Honest OS Hygiene (No Snake Oil):** Performance optimization focuses on real, measurable levers — hunting resource hogs, freezing/throttling background vampires, auditing startup persistence, and safely cleaning transparent user/dev caches. Never touches fragile OS registries blindly.
-5. **Privilege Separation:** The desktop UI runs unprivileged as the logged-in user; deep inspection runs inside a hardened, minimal privileged daemon communicating over ACL-protected local IPC.
-6. **Cross-Platform & Multilingual from Day 1:** First-class support for **Windows**, **macOS**, and **Linux**, with built-in localization in **English (`en`)**, **Russian (`ru`)**, **Spanish (`es`)**, and **Simplified Chinese (`zh-CN`)**.
+3. **Zero-Background-by-Default & Evasion-Resistant When Opted In:** Closing the desktop app exits cleanly (`0%` CPU/RAM). Admin-only Wave 1 actions run inside a minimal, one-shot `krait-elevate` sidecar that exits immediately. Continuous passive monitoring (`kraitd`, including Idle-Trap correlation) is strictly opt-in starting in Wave 3.
+4. **Honest OS Hygiene (No Snake Oil):** Performance optimization focuses on real, measurable levers — hunting resource hogs, freezing/throttling background vampires, auditing startup persistence (Path Origin + explicitly unverified metadata in Wave 1; real cryptographic checks in Wave 2), inspecting S.M.A.R.T./battery/sleep blockers, and cleaning transparent caches, stale/large files, and exact duplicates. Never touches fragile OS registries blindly.
+5. **Privilege Separation:** The desktop UI (`app/`) always runs unprivileged as the logged-in user. On-demand privileged Wave 1 actions run via the allowlisted `krait-elevate` helper; optional Wave 3 continuous inspection runs inside `kraitd` over ACL-protected local IPC (`krait-ipc`).
+6. **Cross-Platform & Multilingual from Day 1:** First-class support for **Windows 10/11**, **macOS 13+** (including IOKit & TCC/Full Disk Access UX), and **Linux**, with built-in localization in **English (`en`)**, **Russian (`ru`)**, **Spanish (`es`)**, and **Simplified Chinese (`zh-CN`)**.
 
 ---
 
@@ -62,8 +62,9 @@ flowchart TB
 ```
 
 ### Runtime Topologies
-* **Standard Mode (`kraitd` + Desktop UI / CLI):** Daemon starts with the OS, continuously records lightweight telemetry, watches idle behavior, and serves scan/remediation requests from the UI or CLI.
-* **Portable Rescue Mode (`krait --rescue --chameleon`):** Single standalone binary capable of self-launching under a randomized executable name on an already-infected system without requiring installation or pre-existing daemon setup.
+* **On-Demand Mode (Default in Wave 1 & Wave 2, always available in Wave 3):** `app/` invokes local Rust crates directly with zero persistent background processes (`0%` CPU/RAM when closed). Explicit admin-only actions spawn the minimal, allowlisted one-shot sidecar **`krait-elevate`**, which executes one typed request (raw S.M.A.R.T., Windows `powercfg /requests`, machine-wide startup toggles, or elevated non-OS process control) via native OS elevation (`runas` UAC / macOS admin prompt / `pkexec`) and exits immediately.
+* **Optional Background Guard Mode (`kraitd` + Desktop UI / CLI, Wave 3):** Explicitly opted in via Settings. Starts `kraitd` with the OS to maintain a 24h lightweight performance timeline, run Idle-Trap anti-miner monitoring, power NetWatch / Privacy & Clipper Guard, and serve privileged requests over `krait-ipc` without repeated prompts. Disabling or uninstalling removes it cleanly.
+* **Portable Rescue Mode (`krait --rescue --chameleon`, Wave 2+):** Standalone binary capable of self-launching under a randomized executable name on an already-infected system without requiring installation or pre-existing daemon setup.
 
 ---
 
@@ -71,29 +72,34 @@ flowchart TB
 
 ```text
 krait/
-├── Cargo.toml                  # Rust workspace manifest
+├── Cargo.toml                  # Rust Edition 2024 workspace (excludes app/src-tauri)
+├── .grace/                     # GRACE 4 context, module contracts, graph & verification
 ├── ARCHITECTURE.md             # This document
 ├── README.md                   # English main README (+ .ru, .es, .zh-CN)
 ├── LICENSE                     # Apache-2.0
 ├── SECURITY.md                 # Vulnerability disclosure policy
 ├── CONTRIBUTING.md             # Contribution guidelines
-├── rules/                      # Krait-maintained YARA-X & heuristic rule packs
+├── .github/workflows/          # ci.yml (push/PR checks) & release.yml (v* tag installers)
+├── rules/                      # Wave 2+: YARA-X & heuristic rule packs
 │   ├── miners/                 # XMRig, Stratum, GPU miners, silent loaders
 │   ├── scripts/                # PowerShell, Bash, AppleScript, Python droppers
 │   └── persistence/            # WMI, LaunchAgent, systemd, hosts tampering
-├── locales/                    # Shared i18n bundles (en, ru, es, zh-CN)
+├── locales/                    # Shared i18n JSON bundles (en, ru, es, zh-CN)
 ├── crates/
-│   ├── krait-common/           # Shared types, verdicts, threat scores, i18n keys
-│   ├── krait-platform/         # OS-specific adapters (windows / linux / macos)
-│   ├── krait-engine/           # 4-layer file scanner, archive handler, quarantine, updater
-│   ├── krait-telemetry/        # Process/CPU/GPU/Net monitor, Idle-Trap, RAM scanner
-│   ├── krait-remediation/      # Atomic kill-chain, startup auditor, optimizer, safe cleaner
-│   ├── krait-ipc/              # Framed JSON-RPC 2.0 + event stream over UDS / Named Pipe
-│   ├── kraitd/                 # Background daemon binary (service/launchd/systemd)
-│   └── krait-cli/              # CLI & Portable Chameleon Rescue binary
-└── app/                        # Desktop application
-    ├── src-tauri/              # Tauri 2 Rust bridge (IPC client, tray, notifications)
-    └── src/                    # React + TypeScript + Tailwind + TanStack + i18next
+│   ├── krait-common/           # Wave 1+: Shared DTOs, errors, i18n keys, safety, elevation schema, SQLite store
+│   ├── krait-platform/         # Wave 1+: OS traits + windows/macos/linux adapters (isolated unsafe FFI)
+│   ├── krait-remediation/      # Wave 1+: Safe cache cleaner, stale/large/dup analyzer, startup, freeze/throttle
+│   │                           # Wave 2–3: Atomic kill-chain, clean app-leftover uninstaller
+│   ├── krait-telemetry/        # Wave 1: Live process/CPU/RAM/disk-write, S.M.A.R.T., battery/sleep blockers
+│   │                           # Wave 3: 24h ring buffer, Idle-Trap, GPU, NetWatch, Privacy/Clipper Guard
+│   ├── krait-elevate/          # Wave 1+: Minimal one-shot allowlisted privileged sidecar
+│   ├── krait-engine/           # Wave 2: 6-layer scanner, ChaCha20-Poly1305 quarantine, Ed25519 updater, Download/USB Guard
+│   ├── krait-ipc/              # Wave 3: Framed JSON-RPC 2.0 + event stream over UDS / Named Pipe
+│   ├── kraitd/                 # Wave 3: Optional background daemon binary (service/launchd/systemd)
+│   └── krait-cli/              # Wave 1+: Thin CLI mirroring active waves (Wave 2+: Chameleon Rescue)
+└── app/                        # Wave 1+: Desktop application (bundle ID: io.github.krl76.krait)
+    ├── src-tauri/              # Tauri 2 Rust bridge (excluded from root workspace; path deps to crates/)
+    └── src/                    # Calm everyday-user React + TypeScript + Tailwind + TanStack + i18next UI
 ```
 
 ---
@@ -164,10 +170,15 @@ Krait separates **security threats** from **legitimate resource hogs** so users 
 * **Non-Destructive Process Control:**
   * **Freeze / Unfreeze:** Suspend heavy background applications without losing state/tabs.
   * **Eco Throttle:** Lower CPU/IO scheduling priority (`EcoQoS` / Priority Class on Windows, `taskpolicy` on macOS, `nice` / `ionice` / `cgroups` on Linux).
-* **Startup & Persistence Auditor:** Unified cross-platform view of everything launching at boot, dual-scored by **Security Risk** and **Resource Impact**, with safe one-click disable/revert.
-* **Safe Storage & Developer Cache Cleaner:** Transparent, preview-first cleanup of verified reclaimable targets (OS temp folders, crash dumps, browser caches, and dev caches: `cargo`, `npm`/`pnpm`/`yarn`, `pip`, `brew`, `Xcode DerivedData`, `Gradle`, dangling Docker build caches). Zero registry-hacking gimmicks.
-* **NetWatch:** Live per-process outbound connection table correlated with open threat intelligence feeds (`abuse.ch` URLhaus / Feodo / mining pool lists).
-* **System Health & Integrity Check:** Audits `hosts` tampering, Windows Defender exclusions, Firewall / Gatekeeper / SIP status, listening local ports, and high-privilege browser extensions (Chrome/Brave/Edge/Firefox).
+* **Startup & Persistence Auditor:** Unified cross-platform view of everything launching at boot. Wave 1 reports **Path Origin** and **explicitly unverified metadata** plus estimated startup impact with reversible native disable/undo; Wave 2 upgrades this with real OS cryptographic trust checks and **Security Risk** scoring.
+* **Safe Storage, Stale/Large & Duplicate Cleaner:**
+  * **Safe Caches:** Allowlisted, preview-first cleanup of OS temp folders, crash dumps, browser caches (never cookies/passwords/history/bookmarks), and auto-detected dev caches (`cargo`, `npm`/`pnpm`/`yarn`, `pip`, `brew`, `Xcode DerivedData`, `Gradle`, Docker build cache via explicit `docker builder prune --force` checkbox). Defaults to direct permanent removal for fast space recovery. Zero registry-hacking gimmicks.
+  * **Stale & Large Files + Disk Space Map:** Parallel `jwalk` traversal using `mtime` (never assuming `atime`), interactive drill-down disk map, nothing pre-selected automatically, sticky selection bar with primary **Move to Trash** and secondary **Delete Permanently** (with confirmation), and post-cleanup statistics.
+  * **Exact Duplicates:** 3-stage detector (size → partial 4 KiB hash → full hash, skipping hardlinks/same inode) with safe keep-oldest/keep-newest helpers and the same Trash-first deletion safety contract.
+* **Hardware & Power Health (Wave 1):** Unprivileged drive overview plus explicit on-demand **S.M.A.R.T.** health inspection (`krait-elevate` when needed), heavy disk-writer detection, battery health/wear/cycle counts, and active sleep/display blockers (`powercfg /requests`, `pmset -g assertions`, `systemd-inhibit --list`).
+* **Download & USB Guard (Wave 2):** On-demand / targeted inspection of newly downloaded files and removable media backed by `krait-engine`.
+* **NetWatch, Network Tampering & Privacy/Clipper Guard (Wave 3):** Live per-process outbound connections matched against open threat feeds, proxy/DNS/DoH/root CA/`0.0.0.0` port audits, `hosts`/Defender exclusion/Gatekeeper/SIP checks, camera/mic usage indicators, clipboard crypto-clipper protection, and **24h Performance Timeline** ("Why was my PC loud/slow?").
+* **Clean Uninstaller (Wave 3):** Surfaces leftover caches, configs, services, and startup entries when removing apps.
 * **Smart Profiles:**
   * **Standard:** Balanced background protection.
   * **AFK Guard:** Deep idle-trap monitoring + automatic low-I/O scans while away.
@@ -207,13 +218,14 @@ Krait separates **security threats** from **legitimate resource hogs** so users 
 
 * **Core & Daemon:** Rust (Edition 2024), `tokio`, `rayon`, `jwalk`, `yara-x`, `goblin`, `redb`, `fastbloom`, `rusqlite` (WAL), `sysinfo`, `notify`, `chacha20poly1305`, `ed25519-dalek`, `tracing`.
 * **Desktop App:** Tauri 2 + **React + TypeScript + Vite + Tailwind CSS** + `@tanstack/react-table` & `@tanstack/react-virtual` (smooth live process & connection tables) + `react-i18next` (`en`, `ru`, `es`, `zh-CN`).
-* **CI/CD:** GitHub Actions matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`) running `cargo fmt`, `cargo clippy`, unit/integration tests, and cross-platform release builds.
+* **CI/CD (Public-Repo Split):**
+  * **`.github/workflows/ci.yml` (`push` to `main` & `pull_request`):** `repo-hygiene` (docs, `.grace` lint, 4-locale key parity), 3-OS Rust matrix (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`), and frontend typecheck/test/build.
+  * **`.github/workflows/release.yml` (`v*` tags & manual dispatch):** 3-OS matrix bundling the `krait-elevate` sidecar and Tauri 2 preview installers (`.msi`/`.exe`, `.dmg`, `.AppImage`/`.deb`; bundle ID `io.github.krl76.krait`, unsigned on Windows/Linux and ad-hoc signed on macOS in Wave 1).
 
 ---
 
-## 10. Development Roadmap
+## 10. Development Roadmap (3 Vertical Waves)
 
-* **Stage 1 — Core Engine & CLI:** Cargo workspace, 4-layer file scanner (`redb` + Bloom + `goblin` + `yara-x`), clean-file cache, rule/hash DB updater, encrypted quarantine, `krait` CLI with i18n (`en`/`ru`/`es`/`zh-CN`).
-* **Stage 2 — Live Process Hunter & Remediation:** RAM YARA-X scanner, masquerading & network pool detector, startup/persistence & tampering auditor (`hosts`, Defender exclusions, browser extensions), atomic freeze→clean→kill remediation, Chameleon Rescue mode.
-* **Stage 3 — Headless Daemon, Idle-Trap & Optimizer:** `kraitd` background service, 24h ring buffer, Idle-Trap anti-miner correlator, GPU monitoring, resource-hog freeze/throttle, safe storage & dev cache cleaner, local IPC.
-* **Stage 4 — Krait Desktop UI (Tauri 2):** Dashboard, live process & NetWatch views, AFK anomaly timeline, explainable threat inspector, startup manager, storage cleaner, profiles (`AFK Guard`, `Focus/Game`), system tray, and cross-platform installers.
+* **Wave 1 — Everyday PC Care Desktop App, CLI & Hygiene:** Rust Edition 2024 workspace + `.grace/` governance, `krait-common`, `krait-platform` (Windows 10/11, macOS 13+ with IOKit & TCC/FDA UX, Linux), `krait-elevate` one-shot helper, safe cache cleaner, `mtime`-based stale/large/duplicate finder + disk map, live process Freeze/Eco-Throttle, reversible startup manager (Path Origin + unverified metadata), S.M.A.R.T./battery/sleep-blocker health, Tauri 2 + React desktop UI (`en`/`ru`/`es`/`zh-CN`), matching `krait-cli`, and split `ci.yml`/`release.yml` workflows.
+* **Wave 2 — Antivirus & Threat Protection:** `krait-engine` 6-layer scanner (`redb` + Bloom + `yara-x` + `goblin` + script analyzer), real OS cryptographic signature verification (`WinVerifyTrust`/`SecStaticCodeCheckValidity`/package DBs — upgrading Wave 1 startup badges), ChaCha20-Poly1305 encrypted quarantine, Ed25519 signed DB updater, on-demand RAM YARA-X scanning, Download & USB Guard, Chameleon Rescue CLI, and plain-language Security & Threats UI.
+* **Wave 3 — Optional Background Guard (`kraitd`), Anti-Miner & Advanced Tools:** Opt-in `kraitd` service + `krait-ipc` (ACL-protected JSON-RPC 2.0), 24h lightweight performance timeline, Idle-Trap stealth cryptominer correlator, GPU telemetry, atomic watchdog remediation, NetWatch & network tampering audit (proxy/DNS/DoH/root CAs/`0.0.0.0` ports), Privacy & Clipper Guard, Clean Uninstaller, and Smart Profiles (`Standard`, `AFK Guard`, `Focus / Game Mode`).

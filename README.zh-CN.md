@@ -50,10 +50,11 @@
 ### 透明的系统清理与性能优化
 * **资源大户猎手：** 清晰区分**恶意威胁**与**正常高耗能程序**（内存泄漏、卡死的 Electron 应用、遗忘的后台开发进程、持续写入 SSD 的进程）。
 * **一键冻结与节能限流：** 在不关闭标签页的情况下挂起后台重型应用，或降低其 CPU/磁盘调度优先级（Windows `EcoQoS`、macOS `taskpolicy`、Linux `nice`/`cgroups`）。
-* **启动项与持久化审计：** 跨平台统一视图，对每一项开机自启同时标注**安全风险**与**资源占用**。
-* **安全存储与开发缓存清理：** 先预览后清理，专注透明可回收空间：系统临时文件、崩溃转储、浏览器缓存以及开发者缓存（`cargo`、`npm`、`pip`、`brew`、`Xcode DerivedData`、`Gradle`、悬空 Docker 缓存）。*绝不盲目修改系统注册表。*
-* **NetWatch 与系统健康审计：** 实时查看进程级外连目标并匹配开源威胁情报，同时检查 `hosts` 篡改、杀软排除项、防火墙/Gatekeeper 状态、开放端口与高权限浏览器扩展。
-* **智能模式：** `Standard`（标准）、`AFK Guard`（离席守护与空闲扫描）、`Focus / Game Mode`（免打扰 + 后台大户限流）与 `Portable Rescue CLI`。
+* **启动项与持久化审计：** 跨平台统一视图且支持可逆禁用。Wave 1 展示**路径来源**、**明确未验证的元数据**与预估影响；Wave 2 升级为系统级数字签名校验与**安全风险**评分。
+* **安全缓存、旧文件与重复文件清理：** 先预览再清理系统临时文件、崩溃转储、浏览器缓存（绝不触碰密码、Cookie、历史记录）及自动检测的开发者缓存（`cargo`、`npm`、`pip`、`brew`、`Xcode DerivedData`、`Gradle`、需单独勾选的 Docker 构建缓存），并提供基于 `mtime` 的旧/大文件发现与磁盘分布图，以及三阶段精确重复文件检测（默认移至废纸篓，提供带确认的永久删除与清理统计）。*绝不盲目修改系统注册表。*
+* **硬件与电源健康：** 基础磁盘信息、按需触发的详细 **S.M.A.R.T.** 检测（必要时通过一次性 `krait-elevate`）、高频写入进程识别、电池健康与循环次数，以及阻止睡眠/熄屏项。
+* **默认零后台与按需提权：** 关闭窗口即完全退出（后台占用 `0%` CPU/内存）。Wave 1 的管理员操作仅通过极简白名单助手 `krait-elevate` 执行并立即退出。常驻守护进程（`kraitd`）在 Wave 3 作为严格可选开关提供。
+* **NetWatch、隐私护盾与纯净卸载（Wave 2–3）：** Wave 2 引入下载与 USB 防护；Wave 3 引入可选 NetWatch、代理/DNS/DoH/根证书审计、24 小时性能时间线、摄像头/麦克风与剪贴板篡改告警、残留清理卸载器与智能模式（`Standard`、`AFK Guard`、`Focus / Game Mode`）。
 
 ### 隐私保护与多语言支持
 * **100% 本地优先 & 零遥测：** 默认不向云端发送任何文件或日志；可选的云端查杀严格仅发送文件哈希（MalwareBazaar / VirusTotal API）。
@@ -89,14 +90,13 @@ flowchart LR
 
 ---
 
-## 开发路线图
+## 开发路线图（三阶段垂直交付）
 
-- [x] 系统架构与威胁评分规范（[ARCHITECTURE.md](ARCHITECTURE.md)）
-- [x] 多语言文档与开源仓库配置（`en`、`ru`、`es`、`zh-CN`）
-- [ ] **阶段 1 — 核心引擎与 CLI：** Rust Workspace、4 层文件扫描器（`redb` + Bloom + `goblin` + `yara-x`）、干净文件缓存、Ed25519 签名更新器、加密隔离区、多语言 CLI
-- [ ] **阶段 2 — 进程猎手与原子清除：** RAM YARA-X 扫描、伪装与矿池检测、持久化与篡改审计（`hosts`、杀软排除项、浏览器扩展）、Chameleon 救援模式
-- [ ] **阶段 3 — 后台守护进程、Idle-Trap 与优化器：** `kraitd` 服务、24 小时 Idle-Trap 关联器、GPU 监控、高占用进程冻结/限流、安全缓存清理、本地 IPC
-- [ ] **阶段 4 — Krait 桌面端（Tauri 2 + React）：** 实时仪表盘、AFK 异常时间线、NetWatch、可解释威胁检查器、启动项管理、智能模式与跨平台安装包
+- [x] 系统架构与面向普通用户的平台规范（[ARCHITECTURE.md](ARCHITECTURE.md)）
+- [x] 多语言文档、开源仓库与 `.grace/` 治理（`en`、`ru`、`es`、`zh-CN`）
+- [ ] **Wave 1 — 日常电脑养护桌面端与 CLI（零后台驻留）：** Rust Workspace、`krait-common`、`krait-platform`（Windows 10/11、macOS 13+ 含 IOKit/TCC、Linux）、一次性提权助手 `krait-elevate`、安全缓存 / 旧文件 / 重复文件清理与磁盘图、进程冻结/节能限流、可逆启动项管理（来源 + 未验证元数据）、S.M.A.R.T./电池/阻止睡眠项、Tauri 2 + React 界面、`krait-cli` 及分离的 `ci.yml`/`release.yml`（未签名/ad-hoc 预览安装包，ID `io.github.krl76.krait`）
+- [ ] **Wave 2 — 反恶意软件与威胁防护：** 6 层 `krait-engine` 扫描器（`redb` + Bloom + `goblin` + `yara-x`）、系统数字签名验证、Ed25519 签名更新器、ChaCha20-Poly1305 隔离区、按需 RAM YARA-X 扫描、下载与 USB 防护、Chameleon 救援模式
+- [ ] **Wave 3 — 可选后台守护（`kraitd`）、反挖矿与进阶工具：** 可选 `kraitd` + `krait-ipc`、24 小时性能时间线、Idle-Trap 关联器、GPU 监控、原子级 Watchdog 清除、NetWatch 与代理/DNS/DoH/根证书审计、隐私与剪贴板防护、纯净卸载器及智能模式（`AFK Guard`、`Focus/Game`）
 
 ---
 

@@ -1,0 +1,12 @@
+<GraceVerificationDocument graceVersion="4.0">
+  <VD-MAIN>
+    <V-M-KRAIT-COMMON>
+      <Module>M-KRAIT-COMMON</Module>
+      <MustPassCommand>cargo test -p krait-common</MustPassCommand>
+      <TestFiles>
+        <File>crates/krait-common/tests/common_tests.rs</File>
+      </TestFiles>
+      <TraceAssertion>Protected OS paths, credential directories, traversal escapes, critical PIDs/names, unknown ElevatedRequest fields, SQLite WAL roundtrip, and 4-locale key parity are verified deterministically.</TraceAssertion>
+    </V-M-KRAIT-COMMON>
+  </VD-MAIN>
+</GraceVerificationDocument>
