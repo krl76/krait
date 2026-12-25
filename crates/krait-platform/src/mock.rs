@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
 use krait_common::error::{KraitError, KraitResult};
+use krait_common::guard::{GpuMetrics, TamperFinding, TamperKind, TamperRepairResult};
+use krait_common::i18n::LocalizedText;
 use krait_common::models::{
     BatteryInfo, DriveInfo, ProcessControlAction, ProcessInfo, SleepBlocker, SmartHealth,
     StartupEntry,
@@ -16,8 +18,9 @@ use krait_common::security::SignatureStatus;
 use crate::PlatformBundle;
 use crate::shared::clamp_memory_limits;
 use crate::traits::{
-    ElevationLauncher, HardwareBackend, MemoryBackend, MemoryChunk, PermissionBackend,
-    ProcessBackend, SecretProtectionBackend, SignatureBackend, StartupBackend, TrashBackend,
+    ElevationLauncher, GpuBackend, HardwareBackend, IdleBackend, MemoryBackend, MemoryChunk,
+    PermissionBackend, ProcessBackend, SecretProtectionBackend, ServiceBackend, SignatureBackend,
+    StartupBackend, TamperBackend, TrashBackend,
 };
 
 /// Recorded invocation log exposed by [`MockPlatform`].
@@ -48,9 +51,18 @@ pub struct MockState {
     pub verified_paths: Vec<PathBuf>,
     pub read_memory_pids: Vec<u32>,
     pub fda_settings_opened: bool,
+    pub user_idle_secs: u64,
+    pub gpus: Vec<GpuMetrics>,
+    pub tamper_findings: Vec<TamperFinding>,
+    pub tamper_repair_requires_elevation: bool,
+    pub tamper_repairs: Vec<(TamperKind, String)>,
+    pub service_installed: bool,
+    pub service_running: bool,
+    pub service_requires_elevation: bool,
+    pub service_installed_binary: Option<PathBuf>,
 }
 
-/// Thread-safe configurable mock implementing all nine platform traits.
+/// Thread-safe configurable mock implementing all thirteen platform traits.
 #[derive(Clone, Default)]
 pub struct MockPlatform {
     state: Arc<Mutex<MockState>>,
@@ -95,7 +107,11 @@ impl MockPlatform {
             elevation: arc.clone(),
             signatures: arc.clone(),
             memory: arc.clone(),
-            secrets: arc,
+            secrets: arc.clone(),
+            idle: arc.clone(),
+            gpu: arc.clone(),
+            tamper: arc.clone(),
+            service: arc,
         }
     }
 }
@@ -346,5 +362,145 @@ impl SecretProtectionBackend for MockPlatform {
             Some(key) => ciphertext.iter().map(|b| b ^ key).collect(),
             None => ciphertext.to_vec(),
         })
+    }
+}
+
+impl IdleBackend for MockPlatform {
+    fn user_idle_secs(&self) -> KraitResult<u64> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        Ok(guard.user_idle_secs)
+    }
+}
+
+impl GpuBackend for MockPlatform {
+    fn query_gpus(&self) -> KraitResult<Vec<GpuMetrics>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        Ok(guard.gpus.clone())
+    }
+}
+
+impl TamperBackend for MockPlatform {
+    fn audit_tampering(&self) -> KraitResult<Vec<TamperFinding>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        Ok(guard.tamper_findings.clone())
+    }
+
+    fn repair_tampering(&self, kind: TamperKind, target: &str) -> KraitResult<TamperRepairResult> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        if guard.tamper_repair_requires_elevation && !guard.is_elevated {
+            return Err(KraitError::ElevationRequired {
+                action: "repair_tampering".to_string(),
+            });
+        }
+        guard.tamper_repairs.push((kind, target.to_string()));
+
+        let pos = guard
+            .tamper_findings
+            .iter()
+            .position(|f| f.kind == kind && f.target == target);
+
+        let Some(idx) = pos else {
+            return Ok(TamperRepairResult {
+                finding_id: target.to_string(),
+                repaired: false,
+                detail: LocalizedText::new("error.not_found").with_param("target", target),
+            });
+        };
+
+        let Some(finding) = guard.tamper_findings.get(idx).cloned() else {
+            return Ok(TamperRepairResult {
+                finding_id: target.to_string(),
+                repaired: false,
+                detail: LocalizedText::new("error.not_found").with_param("target", target),
+            });
+        };
+        if !finding.repairable {
+            let detail = match kind {
+                TamperKind::SipDisabled => LocalizedText::new("tamper.manual_sip_hint"),
+                TamperKind::GatekeeperDisabled => {
+                    LocalizedText::new("tamper.manual_gatekeeper_hint")
+                }
+                _ => LocalizedText::new("tamper.repair_manual_only"),
+            };
+            return Ok(TamperRepairResult {
+                finding_id: finding.id,
+                repaired: false,
+                detail,
+            });
+        }
+
+        guard.tamper_findings.remove(idx);
+        let detail = match kind {
+            TamperKind::HostsHijack => LocalizedText::new("tamper.repaired_hosts_line"),
+            TamperKind::DefenderExclusion => {
+                LocalizedText::new("tamper.repaired_defender_exclusion")
+                    .with_param("target", target)
+            }
+            TamperKind::LdSoPreload => {
+                LocalizedText::new("tamper.repaired_ld_so_preload").with_param("target", target)
+            }
+            TamperKind::SipDisabled => LocalizedText::new("tamper.manual_sip_hint"),
+            TamperKind::GatekeeperDisabled => LocalizedText::new("tamper.manual_gatekeeper_hint"),
+        };
+
+        Ok(TamperRepairResult {
+            finding_id: finding.id,
+            repaired: true,
+            detail,
+        })
+    }
+}
+
+impl ServiceBackend for MockPlatform {
+    fn service_status(&self) -> KraitResult<(bool, bool)> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        Ok((guard.service_installed, guard.service_running))
+    }
+
+    fn install_and_start_service(&self, daemon_binary: &Path) -> KraitResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        if guard.service_requires_elevation && !guard.is_elevated {
+            return Err(KraitError::ElevationRequired {
+                action: "install_and_start_service".to_string(),
+            });
+        }
+        guard.service_installed = true;
+        guard.service_running = true;
+        guard.service_installed_binary = Some(daemon_binary.to_path_buf());
+        Ok(())
+    }
+
+    fn stop_and_uninstall_service(&self) -> KraitResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        if guard.service_requires_elevation && !guard.is_elevated {
+            return Err(KraitError::ElevationRequired {
+                action: "stop_and_uninstall_service".to_string(),
+            });
+        }
+        guard.service_installed = false;
+        guard.service_running = false;
+        guard.service_installed_binary = None;
+        Ok(())
     }
 }

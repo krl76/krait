@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
 use krait_common::error::{KraitError, KraitResult};
+use krait_common::guard::{GpuMetrics, TamperFinding, TamperKind, TamperRepairResult};
+use krait_common::i18n::LocalizedText;
 use krait_common::models::{
     BatteryInfo, DriveInfo, ProcessControlAction, ProcessInfo, SleepBlocker, SmartHealth,
     StartupEntry, StartupOrigin, StartupScope,
@@ -17,9 +19,12 @@ use krait_common::security::SignatureStatus;
 
 use crate::PlatformBundle;
 use crate::parsers::{
-    merge_xdg_desktop_entries, parse_linux_battery_sysfs, parse_linux_pkg_verify,
-    parse_proc_maps_readable_regions, parse_smartctl_json, parse_systemd_inhibit,
-    parse_xdg_desktop_entry, update_xdg_desktop_enabled, validate_startup_file_in_roots,
+    LINUX_SYSTEMD_UNIT, merge_xdg_desktop_entries, parse_gnome_idle_ms, parse_hosts_tampering,
+    parse_ld_so_preload, parse_linux_amdgpu_sysfs, parse_linux_battery_sysfs,
+    parse_linux_pkg_verify, parse_nvidia_smi_csv, parse_proc_maps_readable_regions,
+    parse_smartctl_json, parse_systemd_inhibit, parse_xdg_desktop_entry, parse_xprintidle_ms,
+    remove_hosts_hijack_line, remove_ld_so_preload_entry, render_linux_systemd_unit,
+    update_xdg_desktop_enabled, validate_daemon_binary_path, validate_startup_file_in_roots,
     validate_systemd_unit_name,
 };
 use crate::shared::{
@@ -28,8 +33,9 @@ use crate::shared::{
     validate_signature_target_path,
 };
 use crate::traits::{
-    ElevationLauncher, HardwareBackend, MemoryBackend, MemoryChunk, PermissionBackend,
-    ProcessBackend, SignatureBackend, StartupBackend,
+    ElevationLauncher, GpuBackend, HardwareBackend, IdleBackend, MemoryBackend, MemoryChunk,
+    PermissionBackend, ProcessBackend, ServiceBackend, SignatureBackend, StartupBackend,
+    TamperBackend,
 };
 
 fn is_root() -> bool {
@@ -741,6 +747,302 @@ impl MemoryBackend for LinuxMemoryBackend {
     }
 }
 
+struct LinuxIdleBackend;
+
+impl IdleBackend for LinuxIdleBackend {
+    fn user_idle_secs(&self) -> KraitResult<u64> {
+        if let Ok(out) = Command::new("xprintidle").output()
+            && out.status.success()
+            && let Some(secs) = parse_xprintidle_ms(&String::from_utf8_lossy(&out.stdout))
+        {
+            return Ok(secs);
+        }
+
+        if let Ok(out) = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.gnome.Mutter.IdleMonitor",
+                "--object-path",
+                "/org/gnome/Mutter/IdleMonitor/Core",
+                "--method",
+                "org.gnome.Mutter.IdleMonitor.GetIdletime",
+            ])
+            .output()
+            && out.status.success()
+            && let Some(secs) = parse_gnome_idle_ms(&String::from_utf8_lossy(&out.stdout))
+        {
+            return Ok(secs);
+        }
+
+        Ok(0)
+    }
+}
+
+struct LinuxGpuBackend;
+
+impl LinuxGpuBackend {
+    fn read_hwmon_temp_millic(device_dir: &Path) -> Option<String> {
+        let hwmon_root = device_dir.join("hwmon");
+        let entries = fs::read_dir(hwmon_root).ok()?;
+        for item in entries.flatten() {
+            let temp_path = item.path().join("temp1_input");
+            if let Ok(content) = fs::read_to_string(temp_path) {
+                return Some(content);
+            }
+        }
+        None
+    }
+}
+
+impl GpuBackend for LinuxGpuBackend {
+    fn query_gpus(&self) -> KraitResult<Vec<GpuMetrics>> {
+        let mut gpus = Vec::new();
+        if let Ok(out) = Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            gpus.extend(parse_nvidia_smi_csv(&text));
+        }
+
+        if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+            for item in entries.flatten() {
+                let name = item.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("card") || name.contains('-') {
+                    continue;
+                }
+                let device_dir = item.path().join("device");
+                let vendor_hex = fs::read_to_string(device_dir.join("vendor"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if vendor_hex == "0x10de" && !gpus.is_empty() {
+                    // Already reported with richer metrics via nvidia-smi.
+                    continue;
+                }
+                let vendor = match vendor_hex.as_str() {
+                    "0x1002" => "AMD",
+                    "0x8086" => "Intel",
+                    "0x10de" => "NVIDIA",
+                    _ => "GPU",
+                };
+                let busy = fs::read_to_string(device_dir.join("gpu_busy_percent")).ok();
+                let vram_used = fs::read_to_string(device_dir.join("mem_info_vram_used")).ok();
+                let vram_total = fs::read_to_string(device_dir.join("mem_info_vram_total")).ok();
+                let temp = Self::read_hwmon_temp_millic(&device_dir);
+
+                if let Some(metrics) = parse_linux_amdgpu_sysfs(
+                    &format!("{vendor} ({name})"),
+                    vendor,
+                    busy.as_deref(),
+                    vram_used.as_deref(),
+                    vram_total.as_deref(),
+                    temp.as_deref(),
+                ) {
+                    gpus.push(metrics);
+                }
+            }
+        }
+
+        Ok(gpus)
+    }
+}
+
+struct LinuxTamperBackend;
+
+impl TamperBackend for LinuxTamperBackend {
+    fn audit_tampering(&self) -> KraitResult<Vec<TamperFinding>> {
+        let mut findings = Vec::new();
+        if let Ok(contents) = fs::read_to_string("/etc/hosts") {
+            findings.extend(parse_hosts_tampering(&contents));
+        }
+        if let Ok(preload) = fs::read_to_string("/etc/ld.so.preload") {
+            findings.extend(parse_ld_so_preload(&preload));
+        }
+        Ok(findings)
+    }
+
+    fn repair_tampering(&self, kind: TamperKind, target: &str) -> KraitResult<TamperRepairResult> {
+        if target.trim().is_empty() || target.chars().any(char::is_control) {
+            return Err(KraitError::InvalidInput(
+                "tamper repair target must be non-empty without control characters".into(),
+            ));
+        }
+        match kind {
+            TamperKind::HostsHijack => {
+                let hosts_path = Path::new("/etc/hosts");
+                let contents = fs::read_to_string(hosts_path).map_err(|err| {
+                    if err.kind() == ErrorKind::PermissionDenied {
+                        KraitError::ElevationRequired {
+                            action: "repair_tampering".to_string(),
+                        }
+                    } else {
+                        KraitError::Io(err)
+                    }
+                })?;
+                let (updated, removed) = remove_hosts_hijack_line(&contents, target);
+                if !removed {
+                    return Ok(TamperRepairResult {
+                        finding_id: format!("tamper:hosts:{target}"),
+                        repaired: false,
+                        detail: LocalizedText::new("error.not_found").with_param("target", target),
+                    });
+                }
+                fs::write(hosts_path, updated).map_err(|err| {
+                    if err.kind() == ErrorKind::PermissionDenied {
+                        KraitError::ElevationRequired {
+                            action: "repair_tampering".to_string(),
+                        }
+                    } else {
+                        KraitError::Io(err)
+                    }
+                })?;
+                Ok(TamperRepairResult {
+                    finding_id: format!("tamper:hosts:{target}"),
+                    repaired: true,
+                    detail: LocalizedText::new("tamper.repaired_hosts_line"),
+                })
+            }
+            TamperKind::LdSoPreload => {
+                let preload_path = Path::new("/etc/ld.so.preload");
+                let contents = match fs::read_to_string(preload_path) {
+                    Ok(c) => c,
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        return Ok(TamperRepairResult {
+                            finding_id: format!("tamper:ld_so_preload:{target}"),
+                            repaired: false,
+                            detail: LocalizedText::new("error.not_found")
+                                .with_param("target", target),
+                        });
+                    }
+                    Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                        return Err(KraitError::ElevationRequired {
+                            action: "repair_tampering".to_string(),
+                        });
+                    }
+                    Err(err) => return Err(KraitError::Io(err)),
+                };
+                let (updated, removed) = remove_ld_so_preload_entry(&contents, target);
+                if !removed {
+                    return Ok(TamperRepairResult {
+                        finding_id: format!("tamper:ld_so_preload:{target}"),
+                        repaired: false,
+                        detail: LocalizedText::new("error.not_found").with_param("target", target),
+                    });
+                }
+                fs::write(preload_path, updated).map_err(|err| {
+                    if err.kind() == ErrorKind::PermissionDenied {
+                        KraitError::ElevationRequired {
+                            action: "repair_tampering".to_string(),
+                        }
+                    } else {
+                        KraitError::Io(err)
+                    }
+                })?;
+                Ok(TamperRepairResult {
+                    finding_id: format!("tamper:ld_so_preload:{target}"),
+                    repaired: true,
+                    detail: LocalizedText::new("tamper.repaired_ld_so_preload")
+                        .with_param("target", target),
+                })
+            }
+            TamperKind::DefenderExclusion
+            | TamperKind::GatekeeperDisabled
+            | TamperKind::SipDisabled => Err(KraitError::InvalidInput(
+                "tamper kind is not applicable on Linux".into(),
+            )),
+        }
+    }
+}
+
+struct LinuxServiceBackend;
+
+impl LinuxServiceBackend {
+    fn unit_path() -> PathBuf {
+        PathBuf::from(format!("/etc/systemd/system/{LINUX_SYSTEMD_UNIT}"))
+    }
+}
+
+impl ServiceBackend for LinuxServiceBackend {
+    fn service_status(&self) -> KraitResult<(bool, bool)> {
+        let installed = Self::unit_path().is_file();
+        let running = Command::new("systemctl")
+            .args(["is-active", "--quiet", LINUX_SYSTEMD_UNIT])
+            .status()
+            .is_ok_and(|s| s.success());
+        Ok((installed, running))
+    }
+
+    fn install_and_start_service(&self, daemon_binary: &Path) -> KraitResult<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let validated = validate_daemon_binary_path(daemon_binary)?;
+        if !is_root() {
+            return Err(KraitError::ElevationRequired {
+                action: "install_and_start_service".to_string(),
+            });
+        }
+        let unit_path = Self::unit_path();
+        if let Ok(meta) = fs::symlink_metadata(&unit_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(KraitError::InvalidInput(
+                "systemd unit destination must not be a symlink".into(),
+            ));
+        }
+
+        let unit_content = render_linux_systemd_unit(&validated)?;
+        fs::write(&unit_path, unit_content)?;
+        fs::set_permissions(&unit_path, fs::Permissions::from_mode(0o644))?;
+
+        let reload = Command::new("systemctl").arg("daemon-reload").output()?;
+        if !reload.status.success() {
+            let stderr = String::from_utf8_lossy(&reload.stderr);
+            return Err(KraitError::Io(std::io::Error::other(stderr.into_owned())));
+        }
+
+        let enable = Command::new("systemctl")
+            .args(["enable", "--now", LINUX_SYSTEMD_UNIT])
+            .output()?;
+        if !enable.status.success() {
+            let stderr = String::from_utf8_lossy(&enable.stderr);
+            if stderr.to_ascii_lowercase().contains("access denied")
+                || stderr.to_ascii_lowercase().contains("permission denied")
+            {
+                return Err(KraitError::ElevationRequired {
+                    action: "install_and_start_service".to_string(),
+                });
+            }
+            return Err(KraitError::Io(std::io::Error::other(stderr.into_owned())));
+        }
+        Ok(())
+    }
+
+    fn stop_and_uninstall_service(&self) -> KraitResult<()> {
+        let unit_path = Self::unit_path();
+        if !unit_path.exists() {
+            return Ok(());
+        }
+        if !is_root() {
+            return Err(KraitError::ElevationRequired {
+                action: "stop_and_uninstall_service".to_string(),
+            });
+        }
+        let _ = Command::new("systemctl")
+            .args(["disable", "--now", LINUX_SYSTEMD_UNIT])
+            .output();
+        fs::remove_file(&unit_path)?;
+        let _ = Command::new("systemctl").arg("daemon-reload").output();
+        Ok(())
+    }
+}
+
 /// Builds the native Linux [`PlatformBundle`].
 #[must_use]
 pub fn native_platform() -> PlatformBundle {
@@ -754,5 +1056,9 @@ pub fn native_platform() -> PlatformBundle {
         signatures: Arc::new(LinuxSignatureBackend),
         memory: Arc::new(LinuxMemoryBackend),
         secrets: Arc::new(OwnerOnlySecretBackend),
+        idle: Arc::new(LinuxIdleBackend),
+        gpu: Arc::new(LinuxGpuBackend),
+        tamper: Arc::new(LinuxTamperBackend),
+        service: Arc::new(LinuxServiceBackend),
     }
 }

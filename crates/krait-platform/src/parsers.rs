@@ -2,15 +2,27 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
 use krait_common::error::{KraitError, KraitResult};
+use krait_common::guard::{GpuMetrics, TamperFinding, TamperKind, TamperSeverity};
+use krait_common::i18n::LocalizedText;
 use krait_common::models::{
     BatteryInfo, SleepBlocker, SmartHealth, StartupEntry, StartupImpact, StartupOrigin,
     StartupScope,
 };
 use krait_common::security::SignatureStatus;
 use serde_json::Value as JsonValue;
+
+/// Fixed Windows SCM service name for the opt-in `kraitd` daemon.
+pub const WINDOWS_SERVICE_NAME: &str = "KraitGuard";
+
+/// Fixed macOS launchd daemon label for the opt-in `kraitd` daemon.
+pub const MACOS_LAUNCHD_LABEL: &str = "io.github.krl76.kraitd";
+
+/// Fixed Linux systemd unit name for the opt-in `kraitd` daemon.
+pub const LINUX_SYSTEMD_UNIT: &str = "kraitd.service";
 
 const POWERCFG_DENIED_SUBSTRINGS: &[&str] = &[
     "requires administrator",
@@ -1687,4 +1699,938 @@ pub fn classify_wintrust_status(status: i32) -> SignatureStatus {
             reason: format!("WinVerifyTrust failed with status 0x{:08x}", other as u32),
         },
     }
+}
+
+const PROTECTED_SECURITY_DOMAINS: &[&str] = &[
+    "microsoft.com",
+    "windowsupdate.com",
+    "virustotal.com",
+    "malwarebytes.com",
+    "kaspersky.com",
+    "bitdefender.com",
+    "apple.com",
+    "github.com",
+    "avast.com",
+    "avg.com",
+    "eset.com",
+    "norton.com",
+    "mcafee.com",
+    "sophos.com",
+    "crowdstrike.com",
+    "sentinelone.com",
+    "symantec.com",
+    "trendmicro.com",
+    "drweb.com",
+    "abuse.ch",
+    "clamav.net",
+    "ubuntu.com",
+    "debian.org",
+    "archlinux.org",
+    "fedoraproject.org",
+    "mozilla.org",
+];
+
+const LOCALHOST_ALIASES: &[&str] = &[
+    "localhost",
+    "localhost.localdomain",
+    "localhost4",
+    "localhost4.localdomain4",
+    "localhost6",
+    "localhost6.localdomain6",
+    "ip6-localhost",
+    "ip6-loopback",
+    "broadcasthost",
+];
+
+fn normalize_domain(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn is_localhost_alias(host: &str) -> bool {
+    let norm = normalize_domain(host);
+    LOCALHOST_ALIASES.contains(&norm.as_str())
+}
+
+fn is_protected_security_domain(host: &str) -> bool {
+    let norm = normalize_domain(host);
+    if norm.is_empty() || is_localhost_alias(&norm) {
+        return false;
+    }
+    PROTECTED_SECURITY_DOMAINS.iter().any(|&protected| {
+        norm == protected
+            || norm
+                .strip_suffix(protected)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+/// Parses an OS `hosts` file and flags redirects of security, antivirus, or OS-update domains.
+///
+/// Comments, blank lines, and standard `localhost` mappings are ignored.
+#[must_use]
+pub fn parse_hosts_tampering(contents: &str) -> Vec<TamperFinding> {
+    let mut findings = Vec::new();
+    for raw_line in contents.lines() {
+        let code_part = raw_line
+            .split_once('#')
+            .map_or(raw_line, |(before, _)| before)
+            .trim();
+        if code_part.is_empty() {
+            continue;
+        }
+        let mut tokens = code_part.split_whitespace();
+        let Some(ip_str) = tokens.next() else {
+            continue;
+        };
+        if ip_str.parse::<IpAddr>().is_err() {
+            continue;
+        }
+        for host in tokens {
+            let domain = normalize_domain(host);
+            if !is_protected_security_domain(&domain) {
+                continue;
+            }
+            findings.push(TamperFinding {
+                id: format!("tamper:hosts:{domain}:{ip_str}"),
+                kind: TamperKind::HostsHijack,
+                severity: TamperSeverity::Critical,
+                target: format!("{ip_str} {domain}"),
+                repairable: true,
+                summary: LocalizedText::new("tamper.hosts_hijack")
+                    .with_param("domain", &domain)
+                    .with_param("ip", ip_str),
+                technical_detail: raw_line.trim().to_string(),
+            });
+        }
+    }
+    findings
+}
+
+/// Removes ONLY the matching hijacked security-domain entry from a `hosts` file while preserving
+/// comments, `localhost` lines, and unrelated user entries.
+///
+/// Never removes `localhost` lines or unrelated non-security entries.
+#[must_use]
+pub fn remove_hosts_hijack_line(contents: &str, target_entry: &str) -> (String, bool) {
+    let target_tokens: Vec<&str> = target_entry.split_whitespace().collect();
+    let (target_ip, target_host) = match target_tokens.as_slice() {
+        [ip, host] => (Some(*ip), normalize_domain(host)),
+        [host] => (None, normalize_domain(host)),
+        _ => return (contents.to_string(), false),
+    };
+
+    if target_host.is_empty()
+        || is_localhost_alias(&target_host)
+        || !is_protected_security_domain(&target_host)
+    {
+        return (contents.to_string(), false);
+    }
+
+    let line_ending = if contents.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let trailing_newline = contents.ends_with('\n');
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut removed = false;
+
+    for raw_line in contents.lines() {
+        let (code_raw, comment_part) = match raw_line.split_once('#') {
+            Some((before, after)) => (before, Some(after)),
+            None => (raw_line, None),
+        };
+        let code_trimmed = code_raw.trim();
+        if code_trimmed.is_empty() {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+
+        let mut tokens = code_trimmed.split_whitespace();
+        let Some(ip_str) = tokens.next() else {
+            out_lines.push(raw_line.to_string());
+            continue;
+        };
+        if ip_str.parse::<IpAddr>().is_err() {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+
+        let ip_matches = match target_ip {
+            Some(expected_ip) => ip_str.eq_ignore_ascii_case(expected_ip),
+            None => true,
+        };
+        let hosts: Vec<&str> = tokens.collect();
+        let has_target_host =
+            ip_matches && hosts.iter().any(|h| normalize_domain(h) == target_host);
+
+        if !has_target_host {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+
+        let remaining_hosts: Vec<&str> = hosts
+            .into_iter()
+            .filter(|h| normalize_domain(h) != target_host)
+            .collect();
+        removed = true;
+
+        if !remaining_hosts.is_empty() {
+            // Preserve legitimate co-located hosts (such as `localhost`) on the same line.
+            let mut rebuilt = format!("{ip_str} {}", remaining_hosts.join(" "));
+            if let Some(comment) = comment_part {
+                rebuilt.push_str(" #");
+                rebuilt.push_str(comment);
+            }
+            out_lines.push(rebuilt);
+        }
+    }
+
+    if !removed {
+        return (contents.to_string(), false);
+    }
+
+    let mut result = out_lines.join(line_ending);
+    if trailing_newline && !result.is_empty() {
+        result.push_str(line_ending);
+    }
+    (result, true)
+}
+
+fn is_na_token(token: &str) -> bool {
+    let lower = token.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "n/a" | "[n/a]" | "[not supported]" | "not supported" | "-" | "none"
+    )
+}
+
+fn parse_gpu_percent(token: &str) -> Option<Option<f32>> {
+    let trimmed = token.trim();
+    if is_na_token(trimmed) {
+        return Some(None);
+    }
+    let cleaned = trimmed.trim_end_matches('%').trim();
+    let val = cleaned.parse::<f32>().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    Some(Some(val.clamp(0.0, 100.0)))
+}
+
+fn parse_gpu_mem_bytes(token: &str) -> Option<Option<u64>> {
+    let trimmed = token.trim();
+    if is_na_token(trimmed) {
+        return Some(None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_str, multiplier): (&str, u64) = if let Some(s) = lower.strip_suffix("gib") {
+        (s.trim(), 1024 * 1024 * 1024)
+    } else if let Some(s) = lower.strip_suffix("gb") {
+        (s.trim(), 1024 * 1024 * 1024)
+    } else if let Some(s) = lower.strip_suffix("mib") {
+        (s.trim(), 1024 * 1024)
+    } else if let Some(s) = lower.strip_suffix("mb") {
+        (s.trim(), 1024 * 1024)
+    } else if let Some(s) = lower.strip_suffix("kib") {
+        (s.trim(), 1024)
+    } else if let Some(s) = lower.strip_suffix("kb") {
+        (s.trim(), 1024)
+    } else if let Some(s) = lower.strip_suffix('b') {
+        (s.trim(), 1)
+    } else {
+        // Default `nvidia-smi --format=csv,noheader,nounits` unit is MiB.
+        (lower.as_str(), 1024 * 1024)
+    };
+
+    let parsed = if let Ok(v) = num_str.parse::<u64>() {
+        v.saturating_mul(multiplier)
+    } else if let Ok(f) = num_str.parse::<f64>()
+        && f.is_finite()
+        && f >= 0.0
+    {
+        (f * (multiplier as f64)).round() as u64
+    } else {
+        return None;
+    };
+    Some(Some(parsed))
+}
+
+fn parse_gpu_temp(token: &str) -> Option<Option<i16>> {
+    let trimmed = token.trim();
+    if is_na_token(trimmed) {
+        return Some(None);
+    }
+    let cleaned = trimmed
+        .trim_end_matches('C')
+        .trim_end_matches('c')
+        .trim_end_matches('°')
+        .trim();
+    let val = cleaned.parse::<i16>().ok()?;
+    if !(-50..=200).contains(&val) {
+        return None;
+    }
+    Some(Some(val))
+}
+
+fn infer_gpu_vendor(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("quadro")
+        || lower.contains("tesla")
+        || lower.contains("rtx")
+        || lower.contains("gtx")
+    {
+        "NVIDIA".to_string()
+    } else if lower.contains("amd") || lower.contains("radeon") {
+        "AMD".to_string()
+    } else if lower.contains("intel") {
+        "Intel".to_string()
+    } else if lower.contains("apple") {
+        "Apple".to_string()
+    } else {
+        "NVIDIA".to_string()
+    }
+}
+
+/// Parses `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits`
+/// output into [`GpuMetrics`] rows, safely skipping headers and malformed lines.
+#[must_use]
+pub fn parse_nvidia_smi_csv(output: &str) -> Vec<GpuMetrics> {
+    let mut gpus = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let (Some(&name), Some(&util_col), Some(&used_col), Some(&total_col), Some(&temp_col)) = (
+            cols.first(),
+            cols.get(1),
+            cols.get(2),
+            cols.get(3),
+            cols.get(4),
+        ) else {
+            continue;
+        };
+        if name.is_empty() || name.eq_ignore_ascii_case("name") {
+            continue;
+        }
+
+        let (
+            Some(utilization_percent),
+            Some(memory_used_bytes),
+            Some(memory_total_bytes),
+            Some(temperature_celsius),
+        ) = (
+            parse_gpu_percent(util_col),
+            parse_gpu_mem_bytes(used_col),
+            parse_gpu_mem_bytes(total_col),
+            parse_gpu_temp(temp_col),
+        )
+        else {
+            continue;
+        };
+
+        if utilization_percent.is_none()
+            && memory_used_bytes.is_none()
+            && memory_total_bytes.is_none()
+            && temperature_celsius.is_none()
+        {
+            continue;
+        }
+
+        gpus.push(GpuMetrics {
+            name: name.to_string(),
+            vendor: infer_gpu_vendor(name),
+            utilization_percent,
+            memory_used_bytes,
+            memory_total_bytes,
+            temperature_celsius,
+        });
+    }
+    gpus
+}
+
+/// Parses Linux AMD/Intel DRM sysfs attributes into a [`GpuMetrics`] entry.
+#[must_use]
+pub fn parse_linux_amdgpu_sysfs(
+    name: &str,
+    vendor: &str,
+    busy_percent: Option<&str>,
+    vram_used: Option<&str>,
+    vram_total: Option<&str>,
+    temp_millic: Option<&str>,
+) -> Option<GpuMetrics> {
+    let utilization_percent = busy_percent
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.clamp(0.0, 100.0));
+    let memory_used_bytes = vram_used.and_then(|s| s.trim().parse::<u64>().ok());
+    let memory_total_bytes = vram_total.and_then(|s| s.trim().parse::<u64>().ok());
+    let temperature_celsius = temp_millic
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|mc| mc / 1000)
+        .and_then(|c| i16::try_from(c).ok())
+        .filter(|c| (-50..=200).contains(c));
+
+    if utilization_percent.is_none()
+        && memory_used_bytes.is_none()
+        && memory_total_bytes.is_none()
+        && temperature_celsius.is_none()
+    {
+        return None;
+    }
+
+    Some(GpuMetrics {
+        name: name.to_string(),
+        vendor: vendor.to_string(),
+        utilization_percent,
+        memory_used_bytes,
+        memory_total_bytes,
+        temperature_celsius,
+    })
+}
+
+/// Parses macOS `ioreg -r -d 1 -w 0 -c IOAccelerator -a` XML plist output into [`GpuMetrics`].
+#[must_use]
+pub fn parse_macos_gpu_plist(raw: &str) -> Vec<GpuMetrics> {
+    let Ok(value) = plist::Value::from_reader_xml(raw.as_bytes()) else {
+        return Vec::new();
+    };
+    let items: Vec<plist::Dictionary> = match value {
+        plist::Value::Array(arr) => arr
+            .into_iter()
+            .filter_map(plist::Value::into_dictionary)
+            .collect(),
+        plist::Value::Dictionary(d) => vec![d],
+        _ => return Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    for dict in items {
+        let name = dict
+            .get("model")
+            .or_else(|| dict.get("IOClass"))
+            .and_then(plist::Value::as_string)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("macOS GPU")
+            .to_string();
+
+        let stats = dict
+            .get("PerformanceStatistics")
+            .and_then(plist::Value::as_dictionary);
+
+        let utilization_percent = stats
+            .and_then(|s| {
+                s.get("Device Utilization %")
+                    .or_else(|| s.get("Renderer Utilization %"))
+            })
+            .and_then(plist::Value::as_unsigned_integer)
+            .map(|v| (v as f32).clamp(0.0, 100.0));
+
+        let memory_used_bytes = stats
+            .and_then(|s| {
+                s.get("In use system memory")
+                    .or_else(|| s.get("vramUsedBytes"))
+            })
+            .and_then(plist::Value::as_unsigned_integer);
+
+        let memory_total_bytes = stats
+            .and_then(|s| s.get("Alloc system memory"))
+            .and_then(plist::Value::as_unsigned_integer);
+
+        if utilization_percent.is_none()
+            && memory_used_bytes.is_none()
+            && memory_total_bytes.is_none()
+        {
+            continue;
+        }
+
+        let vendor = if name.to_ascii_lowercase().contains("amd")
+            || name.to_ascii_lowercase().contains("radeon")
+        {
+            "AMD"
+        } else if name.to_ascii_lowercase().contains("intel") {
+            "Intel"
+        } else {
+            "Apple"
+        };
+
+        out.push(GpuMetrics {
+            name,
+            vendor: vendor.to_string(),
+            utilization_percent,
+            memory_used_bytes,
+            memory_total_bytes,
+            temperature_celsius: None,
+        });
+    }
+    out
+}
+
+const HIGH_RISK_DEFENDER_EXTENSIONS: &[&str] = &[
+    ".exe", ".dll", ".ps1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".scr",
+    ".com", ".pif", ".msi", ".sys", ".ocx", ".*", "*",
+];
+
+const HIGH_RISK_DEFENDER_PROCESSES: &[&str] = &[
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "mshta.exe",
+    "rundll32.exe",
+    "regsvr32.exe",
+    "certutil.exe",
+    "bitsadmin.exe",
+    "msiexec.exe",
+    "svchost.exe",
+    "explorer.exe",
+    "*",
+];
+
+fn is_broad_defender_path(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let norm = trimmed.replace('/', "\\").to_ascii_lowercase();
+    let stripped = norm.trim_end_matches('\\');
+
+    if stripped == "*" || stripped == "\\" || stripped == "." {
+        return true;
+    }
+
+    // Drive roots such as `C:`, `C:\`, `D:\*`
+    let bytes = stripped.as_bytes();
+    if bytes.len() == 2
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+    {
+        return true;
+    }
+    if bytes.len() == 4
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1..4) == Some(b":\\*")
+    {
+        return true;
+    }
+
+    // Environment-variable broad roots
+    for env_token in [
+        "%temp%",
+        "%tmp%",
+        "%appdata%",
+        "%localappdata%",
+        "%programdata%",
+        "%userprofile%",
+        "%public%",
+        "%windir%",
+        "%systemroot%",
+        "%systemdrive%",
+    ] {
+        if stripped.contains(env_token) {
+            return true;
+        }
+    }
+
+    // High-risk staging directories anywhere in path
+    let segments: Vec<&str> = stripped.split('\\').filter(|s| !s.is_empty()).collect();
+    if segments.iter().any(|&seg| {
+        matches!(
+            seg,
+            "temp" | "tmp" | "appdata" | "downloads" | "programdata"
+        )
+    }) {
+        return true;
+    }
+
+    // Broad top-level OS/user directories: `C:\Users`, `C:\Users\<name>`, `C:\Windows`, `C:\Program Files`
+    let after_drive: &[&str] = match segments.first() {
+        Some(first) if first.len() == 2 && first.ends_with(':') => segments.get(1..).unwrap_or(&[]),
+        _ => segments.as_slice(),
+    };
+    matches!(
+        after_drive,
+        ["users"]
+            | ["users", _]
+            | ["windows"]
+            | ["windows", "system32"]
+            | ["windows", "syswow64"]
+            | ["program files"]
+            | ["program files (x86)"]
+    )
+}
+
+fn is_high_risk_defender_extension(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "*" || trimmed == ".*" {
+        return true;
+    }
+    let with_dot = if trimmed.starts_with('.') {
+        trimmed
+    } else {
+        format!(".{trimmed}")
+    };
+    HIGH_RISK_DEFENDER_EXTENSIONS.contains(&with_dot.as_str())
+}
+
+fn is_high_risk_defender_process(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('"').to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let base = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed.as_str());
+    HIGH_RISK_DEFENDER_PROCESSES.contains(&base)
+}
+
+/// Checks whether a single `(category, value)` Windows Defender exclusion is broad or high-risk.
+#[must_use]
+pub fn is_high_risk_defender_exclusion(category: &str, value: &str) -> bool {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "path" | "paths" | "exclusionpath" => is_broad_defender_path(value),
+        "extension" | "extensions" | "exclusionextension" => is_high_risk_defender_extension(value),
+        "process" | "processes" | "exclusionprocess" => is_high_risk_defender_process(value),
+        _ => {
+            is_broad_defender_path(value)
+                || is_high_risk_defender_extension(value)
+                || is_high_risk_defender_process(value)
+        }
+    }
+}
+
+/// Evaluates Windows Defender `(category, value)` exclusions and flags broad or high-risk entries.
+#[must_use]
+pub fn parse_defender_exclusions(entries: &[(String, String)]) -> Vec<TamperFinding> {
+    let mut findings = Vec::new();
+    for (category, raw_value) in entries {
+        let value = raw_value.trim();
+        if value.is_empty() || !is_high_risk_defender_exclusion(category, value) {
+            continue;
+        }
+        let norm_cat = category.trim().to_ascii_lowercase();
+        let value_lower = value.to_ascii_lowercase();
+        findings.push(TamperFinding {
+            id: format!("tamper:defender:{norm_cat}:{value_lower}"),
+            kind: TamperKind::DefenderExclusion,
+            severity: TamperSeverity::Critical,
+            target: value.to_string(),
+            repairable: true,
+            summary: LocalizedText::new("tamper.defender_exclusion").with_param("target", value),
+            technical_detail: format!("Windows Defender {category} exclusion: {value}"),
+        });
+    }
+    findings
+}
+
+/// Parses macOS `spctl --status` and `csrutil status` outputs into [`TamperFinding`] items.
+#[must_use]
+pub fn parse_spctl_and_csrutil(
+    spctl_out: Option<&str>,
+    csrutil_out: Option<&str>,
+) -> Vec<TamperFinding> {
+    let mut findings = Vec::new();
+
+    if let Some(spctl) = spctl_out {
+        let lower = spctl.to_ascii_lowercase();
+        if lower.contains("assessments disabled") {
+            findings.push(TamperFinding {
+                id: "tamper:macos:gatekeeper".to_string(),
+                kind: TamperKind::GatekeeperDisabled,
+                severity: TamperSeverity::Critical,
+                target: "Gatekeeper".to_string(),
+                repairable: false,
+                summary: LocalizedText::new("tamper.gatekeeper_disabled"),
+                technical_detail: spctl.trim().to_string(),
+            });
+        }
+    }
+
+    if let Some(csrutil) = csrutil_out {
+        let lower = csrutil.to_ascii_lowercase();
+        if lower.contains("system integrity protection status: disabled")
+            || lower.contains("status: disabled")
+        {
+            findings.push(TamperFinding {
+                id: "tamper:macos:sip".to_string(),
+                kind: TamperKind::SipDisabled,
+                severity: TamperSeverity::Critical,
+                target: "SIP".to_string(),
+                repairable: false,
+                summary: LocalizedText::new("tamper.sip_disabled"),
+                technical_detail: csrutil.trim().to_string(),
+            });
+        }
+    }
+
+    findings
+}
+
+/// Parses Linux `/etc/ld.so.preload` contents and flags every injected shared library entry.
+#[must_use]
+pub fn parse_ld_so_preload(contents: &str) -> Vec<TamperFinding> {
+    let mut findings = Vec::new();
+    for raw_line in contents.lines() {
+        let code_part = raw_line
+            .split_once('#')
+            .map_or(raw_line, |(before, _)| before)
+            .trim();
+        if code_part.is_empty() {
+            continue;
+        }
+        for entry in code_part.split(|c: char| c.is_whitespace() || c == ':') {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            findings.push(TamperFinding {
+                id: format!("tamper:ld_so_preload:{trimmed}"),
+                kind: TamperKind::LdSoPreload,
+                severity: TamperSeverity::Critical,
+                target: trimmed.to_string(),
+                repairable: true,
+                summary: LocalizedText::new("tamper.ld_so_preload").with_param("target", trimmed),
+                technical_detail: raw_line.trim().to_string(),
+            });
+        }
+    }
+    findings
+}
+
+/// Removes ONLY the matching library entry from `/etc/ld.so.preload` contents while preserving
+/// comments and any other lines.
+#[must_use]
+pub fn remove_ld_so_preload_entry(contents: &str, target_entry: &str) -> (String, bool) {
+    let target = target_entry.trim();
+    if target.is_empty() || target.contains(['\0', '\r', '\n']) {
+        return (contents.to_string(), false);
+    }
+
+    let trailing_newline = contents.ends_with('\n');
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut removed = false;
+
+    for raw_line in contents.lines() {
+        let (code_raw, comment_part) = match raw_line.split_once('#') {
+            Some((before, after)) => (before, Some(after)),
+            None => (raw_line, None),
+        };
+        let code_trimmed = code_raw.trim();
+        if code_trimmed.is_empty() {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+
+        let entries: Vec<&str> = code_trimmed
+            .split(|c: char| c.is_whitespace() || c == ':')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !entries.contains(&target) {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+
+        removed = true;
+        let remaining: Vec<&str> = entries.into_iter().filter(|&e| e != target).collect();
+        if !remaining.is_empty() {
+            let mut rebuilt = remaining.join(" ");
+            if let Some(comment) = comment_part {
+                rebuilt.push_str(" #");
+                rebuilt.push_str(comment);
+            }
+            out_lines.push(rebuilt);
+        }
+    }
+
+    if !removed {
+        return (contents.to_string(), false);
+    }
+
+    let mut result = out_lines.join("\n");
+    if trailing_newline && !result.is_empty() {
+        result.push('\n');
+    }
+    (result, true)
+}
+
+/// Parses macOS `ioreg -c IOHIDSystem -d 4` output for `"HIDIdleTime"` (nanoseconds) into seconds.
+#[must_use]
+pub fn parse_ioreg_hid_idle_secs(output: &str) -> Option<u64> {
+    for line in output.lines() {
+        if !line.contains("HIDIdleTime") {
+            continue;
+        }
+        let Some((_, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        if let Ok(nanos) = rhs.trim().parse::<u64>() {
+            return Some(nanos / 1_000_000_000);
+        }
+    }
+    None
+}
+
+/// Parses Linux `xprintidle` millisecond output into whole idle seconds.
+#[must_use]
+pub fn parse_xprintidle_ms(output: &str) -> Option<u64> {
+    output.trim().parse::<u64>().ok().map(|ms| ms / 1000)
+}
+
+/// Parses GNOME Mutter `GetIdletime` (`(uint64 12345,)`) millisecond output into whole idle seconds.
+#[must_use]
+pub fn parse_gnome_idle_ms(output: &str) -> Option<u64> {
+    let digits: String = output
+        .split_once("uint64")
+        .map_or(output, |(_, tail)| tail)
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u64>().ok().map(|ms| ms / 1000)
+}
+
+/// Parses Windows `sc.exe query KraitGuard` output and exit code into `(installed, running)`.
+#[must_use]
+pub fn parse_windows_sc_query(output: &str, exit_code: Option<i32>) -> (bool, bool) {
+    if exit_code == Some(1060) {
+        return (false, false);
+    }
+    let upper = output.to_ascii_uppercase();
+    if upper.contains("1060:") || upper.contains("FAILED 1060") {
+        return (false, false);
+    }
+    let has_service_name = upper.contains(WINDOWS_SERVICE_NAME.to_ascii_uppercase().as_str())
+        || upper.contains("STATE");
+    if !has_service_name {
+        return (false, false);
+    }
+    let running = upper
+        .lines()
+        .any(|line| line.contains("STATE") && (line.contains(" 4 ") || line.contains("RUNNING")));
+    (true, running)
+}
+
+/// Validates a `kraitd` binary path before rendering service manifests or registering an OS service.
+///
+/// Rejects relative paths, `..` traversal, control characters, XML/shell metacharacters,
+/// missing files, directories, symlinks, and Windows reparse points.
+pub fn validate_daemon_binary_path(daemon_binary: &Path) -> KraitResult<PathBuf> {
+    let raw = daemon_binary
+        .to_str()
+        .ok_or_else(|| KraitError::InvalidInput("daemon binary path must be valid UTF-8".into()))?;
+    if raw.trim().is_empty()
+        || raw.chars().any(char::is_control)
+        || raw.contains(['<', '>', '&', '"', '\'', '`', '$', ';', '|'])
+    {
+        return Err(KraitError::InvalidInput(
+            "daemon binary path contains forbidden characters".into(),
+        ));
+    }
+    if !daemon_binary.is_absolute() {
+        return Err(KraitError::InvalidInput(format!(
+            "daemon binary path must be absolute: {raw}"
+        )));
+    }
+    if daemon_binary
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(KraitError::InvalidInput(format!(
+            "daemon binary path must not contain traversal: {raw}"
+        )));
+    }
+    let meta = fs::symlink_metadata(daemon_binary).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            KraitError::NotFound(format!("daemon binary not found: {raw}"))
+        } else {
+            KraitError::Io(err)
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(KraitError::InvalidInput(format!(
+            "daemon binary must be a regular non-symlink file: {raw}"
+        )));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(KraitError::InvalidInput(format!(
+                "daemon binary must not be a reparse point: {raw}"
+            )));
+        }
+    }
+    Ok(daemon_binary.to_path_buf())
+}
+
+/// Renders the fixed-identity macOS LaunchDaemon XML plist for [`MACOS_LAUNCHD_LABEL`].
+pub fn render_macos_launchd_plist(daemon_binary: &Path) -> KraitResult<String> {
+    let raw = daemon_binary
+        .to_str()
+        .ok_or_else(|| KraitError::InvalidInput("daemon binary path must be valid UTF-8".into()))?;
+    if raw.trim().is_empty()
+        || raw.chars().any(char::is_control)
+        || raw.contains(['<', '>', '&', '"', '\''])
+    {
+        return Err(KraitError::InvalidInput(
+            "daemon binary path contains forbidden XML or control characters".into(),
+        ));
+    }
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{MACOS_LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{raw}</string>
+    <string>--foreground</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+"#
+    ))
+}
+
+/// Renders the fixed-identity Linux systemd unit file for [`LINUX_SYSTEMD_UNIT`].
+pub fn render_linux_systemd_unit(daemon_binary: &Path) -> KraitResult<String> {
+    let raw = daemon_binary
+        .to_str()
+        .ok_or_else(|| KraitError::InvalidInput("daemon binary path must be valid UTF-8".into()))?;
+    if raw.trim().is_empty()
+        || raw.chars().any(char::is_control)
+        || raw.contains(['<', '>', '&', '"', '\'', '`', '$', ';', '|'])
+    {
+        return Err(KraitError::InvalidInput(
+            "daemon binary path contains forbidden unit or control characters".into(),
+        ));
+    }
+    Ok(format!(
+        "[Unit]\nDescription=Krait Opt-In Background Guard ({LINUX_SYSTEMD_UNIT})\nAfter=local-fs.target\n\n[Service]\nType=simple\nExecStart=\"{raw}\" --foreground\nRestart=on-failure\nRestartSec=5\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=multi-user.target\n"
+    ))
 }

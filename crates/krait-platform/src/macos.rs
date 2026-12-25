@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
 use krait_common::error::{KraitError, KraitResult};
+use krait_common::guard::{GpuMetrics, TamperFinding, TamperKind, TamperRepairResult};
+use krait_common::i18n::LocalizedText;
 use krait_common::models::{
     BatteryInfo, DriveInfo, ProcessControlAction, ProcessInfo, SleepBlocker, SmartHealth,
     StartupEntry, StartupScope,
@@ -18,9 +20,11 @@ use krait_common::security::SignatureStatus;
 
 use crate::PlatformBundle;
 use crate::parsers::{
-    launchd_domain_for_entry, parse_btm_dump, parse_codesign_output, parse_ioreg_battery_plist,
-    parse_launchd_plist, parse_pmset_assertions, parse_smartctl_json,
-    validate_startup_file_in_roots, validate_startup_label,
+    MACOS_LAUNCHD_LABEL, launchd_domain_for_entry, parse_btm_dump, parse_codesign_output,
+    parse_hosts_tampering, parse_ioreg_battery_plist, parse_ioreg_hid_idle_secs,
+    parse_launchd_plist, parse_macos_gpu_plist, parse_pmset_assertions, parse_smartctl_json,
+    parse_spctl_and_csrutil, remove_hosts_hijack_line, render_macos_launchd_plist,
+    validate_daemon_binary_path, validate_startup_file_in_roots, validate_startup_label,
 };
 use crate::shared::{
     GuardedTrash, OwnerOnlySecretBackend, SysinfoProcessState, clamp_memory_limits,
@@ -28,8 +32,9 @@ use crate::shared::{
     shell_single_quote, validate_signature_target_path,
 };
 use crate::traits::{
-    ElevationLauncher, HardwareBackend, MemoryBackend, MemoryChunk, PermissionBackend,
-    ProcessBackend, SignatureBackend, StartupBackend,
+    ElevationLauncher, GpuBackend, HardwareBackend, IdleBackend, MemoryBackend, MemoryChunk,
+    PermissionBackend, ProcessBackend, ServiceBackend, SignatureBackend, StartupBackend,
+    TamperBackend,
 };
 
 fn is_root() -> bool {
@@ -607,6 +612,226 @@ impl MemoryBackend for MacosMemoryBackend {
     }
 }
 
+struct MacosIdleBackend;
+
+impl IdleBackend for MacosIdleBackend {
+    fn user_idle_secs(&self) -> KraitResult<u64> {
+        let output = match Command::new("ioreg")
+            .args(["-c", "IOHIDSystem", "-d", "4"])
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(KraitError::Io(err)),
+        };
+        if !output.status.success() {
+            return Ok(0);
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_ioreg_hid_idle_secs(&stdout).unwrap_or(0))
+    }
+}
+
+struct MacosGpuBackend;
+
+impl GpuBackend for MacosGpuBackend {
+    fn query_gpus(&self) -> KraitResult<Vec<GpuMetrics>> {
+        let output = match Command::new("ioreg")
+            .args(["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator", "-a"])
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(KraitError::Io(err)),
+        };
+        if !output.status.success() || output.stdout.is_empty() {
+            return Ok(Vec::new());
+        }
+        let xml = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_macos_gpu_plist(&xml))
+    }
+}
+
+struct MacosTamperBackend;
+
+impl MacosTamperBackend {
+    fn run_text_command(program: &str, args: &[&str]) -> Option<String> {
+        let out = Command::new(program).args(args).output().ok()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let combined = format!("{stdout}\n{stderr}");
+        if combined.trim().is_empty() {
+            None
+        } else {
+            Some(combined)
+        }
+    }
+}
+
+impl TamperBackend for MacosTamperBackend {
+    fn audit_tampering(&self) -> KraitResult<Vec<TamperFinding>> {
+        let mut findings = Vec::new();
+        if let Ok(contents) = fs::read_to_string("/etc/hosts") {
+            findings.extend(parse_hosts_tampering(&contents));
+        }
+        let spctl_out = Self::run_text_command("spctl", &["--status"]);
+        let csrutil_out = Self::run_text_command("csrutil", &["status"]);
+        findings.extend(parse_spctl_and_csrutil(
+            spctl_out.as_deref(),
+            csrutil_out.as_deref(),
+        ));
+        Ok(findings)
+    }
+
+    fn repair_tampering(&self, kind: TamperKind, target: &str) -> KraitResult<TamperRepairResult> {
+        if target.trim().is_empty() || target.chars().any(char::is_control) {
+            return Err(KraitError::InvalidInput(
+                "tamper repair target must be non-empty without control characters".into(),
+            ));
+        }
+        match kind {
+            TamperKind::HostsHijack => {
+                let hosts_path = Path::new("/etc/hosts");
+                let contents = fs::read_to_string(hosts_path).map_err(|err| {
+                    if err.kind() == ErrorKind::PermissionDenied {
+                        KraitError::ElevationRequired {
+                            action: "repair_tampering".to_string(),
+                        }
+                    } else {
+                        KraitError::Io(err)
+                    }
+                })?;
+                let (updated, removed) = remove_hosts_hijack_line(&contents, target);
+                if !removed {
+                    return Ok(TamperRepairResult {
+                        finding_id: format!("tamper:hosts:{target}"),
+                        repaired: false,
+                        detail: LocalizedText::new("error.not_found").with_param("target", target),
+                    });
+                }
+                fs::write(hosts_path, updated).map_err(|err| {
+                    if err.kind() == ErrorKind::PermissionDenied {
+                        KraitError::ElevationRequired {
+                            action: "repair_tampering".to_string(),
+                        }
+                    } else {
+                        KraitError::Io(err)
+                    }
+                })?;
+                Ok(TamperRepairResult {
+                    finding_id: format!("tamper:hosts:{target}"),
+                    repaired: true,
+                    detail: LocalizedText::new("tamper.repaired_hosts_line"),
+                })
+            }
+            TamperKind::SipDisabled => Ok(TamperRepairResult {
+                finding_id: "tamper:macos:sip".to_string(),
+                repaired: false,
+                detail: LocalizedText::new("tamper.manual_sip_hint"),
+            }),
+            TamperKind::GatekeeperDisabled => Ok(TamperRepairResult {
+                finding_id: "tamper:macos:gatekeeper".to_string(),
+                repaired: false,
+                detail: LocalizedText::new("tamper.manual_gatekeeper_hint"),
+            }),
+            TamperKind::DefenderExclusion | TamperKind::LdSoPreload => Err(
+                KraitError::InvalidInput("tamper kind is not applicable on macOS".into()),
+            ),
+        }
+    }
+}
+
+struct MacosServiceBackend;
+
+impl MacosServiceBackend {
+    fn plist_path() -> PathBuf {
+        PathBuf::from(format!(
+            "/Library/LaunchDaemons/{MACOS_LAUNCHD_LABEL}.plist"
+        ))
+    }
+
+    fn service_target() -> String {
+        format!("system/{MACOS_LAUNCHD_LABEL}")
+    }
+}
+
+impl ServiceBackend for MacosServiceBackend {
+    fn service_status(&self) -> KraitResult<(bool, bool)> {
+        let installed = Self::plist_path().is_file();
+        let running = match Command::new("launchctl")
+            .args(["print", &Self::service_target()])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                stdout.contains("state = running") || stdout.contains("pid = ")
+            }
+            _ => false,
+        };
+        Ok((installed, running))
+    }
+
+    fn install_and_start_service(&self, daemon_binary: &Path) -> KraitResult<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let validated = validate_daemon_binary_path(daemon_binary)?;
+        if !is_root() {
+            return Err(KraitError::ElevationRequired {
+                action: "install_and_start_service".to_string(),
+            });
+        }
+        let plist_path = Self::plist_path();
+        if let Ok(meta) = fs::symlink_metadata(&plist_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(KraitError::InvalidInput(
+                "launchd plist destination must not be a symlink".into(),
+            ));
+        }
+
+        let plist_xml = render_macos_launchd_plist(&validated)?;
+        fs::write(&plist_path, plist_xml)?;
+        fs::set_permissions(&plist_path, fs::Permissions::from_mode(0o644))?;
+
+        let target = Self::service_target();
+        let _ = Command::new("launchctl")
+            .args(["bootout", &target])
+            .output();
+
+        let bootstrap = Command::new("launchctl")
+            .args(["bootstrap", "system"])
+            .arg(&plist_path)
+            .output()?;
+        if !bootstrap.status.success() {
+            let stderr = String::from_utf8_lossy(&bootstrap.stderr);
+            return Err(KraitError::Io(std::io::Error::other(stderr.into_owned())));
+        }
+
+        let _ = Command::new("launchctl")
+            .args(["kickstart", "-k", &target])
+            .output();
+        Ok(())
+    }
+
+    fn stop_and_uninstall_service(&self) -> KraitResult<()> {
+        let plist_path = Self::plist_path();
+        if !plist_path.exists() {
+            return Ok(());
+        }
+        if !is_root() {
+            return Err(KraitError::ElevationRequired {
+                action: "stop_and_uninstall_service".to_string(),
+            });
+        }
+        let target = Self::service_target();
+        let _ = Command::new("launchctl")
+            .args(["bootout", &target])
+            .output();
+        fs::remove_file(&plist_path)?;
+        Ok(())
+    }
+}
+
 /// Builds the native macOS [`PlatformBundle`].
 #[must_use]
 pub fn native_platform() -> PlatformBundle {
@@ -620,5 +845,9 @@ pub fn native_platform() -> PlatformBundle {
         signatures: Arc::new(MacosSignatureBackend),
         memory: Arc::new(MacosMemoryBackend),
         secrets: Arc::new(OwnerOnlySecretBackend),
+        idle: Arc::new(MacosIdleBackend),
+        gpu: Arc::new(MacosGpuBackend),
+        tamper: Arc::new(MacosTamperBackend),
+        service: Arc::new(MacosServiceBackend),
     }
 }

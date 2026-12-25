@@ -16,6 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
 use krait_common::error::{KraitError, KraitResult};
+use krait_common::guard::{GpuMetrics, TamperFinding, TamperKind, TamperRepairResult};
+use krait_common::i18n::LocalizedText;
 use krait_common::models::{
     BatteryInfo, DriveInfo, ProcessControlAction, ProcessInfo, SleepBlocker, SmartHealth,
     StartupEntry, StartupImpact, StartupOrigin, StartupScope,
@@ -83,6 +85,7 @@ use windows::Win32::System::Registry::{
     REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
     RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetExitCodeProcess, NORMAL_PRIORITY_CLASS,
     OpenProcess, OpenProcessToken, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -91,24 +94,28 @@ use windows::Win32::System::Threading::{
     PROCESS_VM_READ, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
     TerminateProcess, WaitForSingleObject,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{GUID, PCWSTR, PWSTR, s, w};
 
 use crate::PlatformBundle;
 use crate::parsers::{
-    classify_startup_origin, classify_wintrust_status, decode_windows_cmd_output_strict,
-    extract_executable_path, parse_ata_smart_return_status, parse_nvme_health_log,
-    parse_powercfg_requests, parse_schtasks_xml, validate_scheduled_task_uri,
-    validate_startup_file_in_roots,
+    WINDOWS_SERVICE_NAME, classify_startup_origin, classify_wintrust_status,
+    decode_windows_cmd_output_strict, extract_executable_path, is_high_risk_defender_exclusion,
+    parse_ata_smart_return_status, parse_defender_exclusions, parse_hosts_tampering,
+    parse_nvidia_smi_csv, parse_nvme_health_log, parse_powercfg_requests, parse_schtasks_xml,
+    parse_windows_sc_query, remove_hosts_hijack_line, validate_daemon_binary_path,
+    validate_scheduled_task_uri, validate_startup_file_in_roots,
 };
 use crate::shared::{
     GuardedTrash, SysinfoProcessState, clamp_memory_limits, list_drives_sysinfo, read_bounded_file,
     resolve_elevate_binary, validate_signature_target_path,
 };
 use crate::traits::{
-    ElevationLauncher, HardwareBackend, MemoryBackend, MemoryChunk, PermissionBackend,
-    ProcessBackend, SecretProtectionBackend, SignatureBackend, StartupBackend,
+    ElevationLauncher, GpuBackend, HardwareBackend, IdleBackend, MemoryBackend, MemoryChunk,
+    PermissionBackend, ProcessBackend, SecretProtectionBackend, ServiceBackend, SignatureBackend,
+    StartupBackend, TamperBackend,
 };
 
 const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
@@ -1741,6 +1748,10 @@ pub fn native_platform() -> PlatformBundle {
         signatures: Arc::new(WindowsSignatureBackend),
         memory: Arc::new(WindowsMemoryBackend),
         secrets: Arc::new(WindowsSecretProtectionBackend),
+        idle: Arc::new(WindowsIdleBackend),
+        gpu: Arc::new(WindowsGpuBackend),
+        tamper: Arc::new(WindowsTamperBackend),
+        service: Arc::new(WindowsServiceBackend),
     }
 }
 
@@ -2379,5 +2390,421 @@ impl SecretProtectionBackend for WindowsSecretProtectionBackend {
             unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }
                 .to_vec();
         Ok(plaintext)
+    }
+}
+
+struct WindowsIdleBackend;
+
+impl IdleBackend for WindowsIdleBackend {
+    fn user_idle_secs(&self) -> KraitResult<u64> {
+        let mut info = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        // SAFETY: `info.cbSize` equals `size_of::<LASTINPUTINFO>()` and `info` is valid writable memory.
+        let ok = unsafe { GetLastInputInfo(&mut info) };
+        if !ok.as_bool() {
+            return Err(KraitError::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `GetTickCount` has no preconditions and returns the 32-bit uptime tick counter in milliseconds.
+        let now_ms = unsafe { GetTickCount() };
+        let elapsed_ms = now_ms.wrapping_sub(info.dwTime);
+        Ok(u64::from(elapsed_ms / 1000))
+    }
+}
+
+struct WindowsGpuBackend;
+
+impl GpuBackend for WindowsGpuBackend {
+    fn query_gpus(&self) -> KraitResult<Vec<GpuMetrics>> {
+        let candidates = [
+            PathBuf::from("nvidia-smi"),
+            PathBuf::from(r"C:\Windows\System32\nvidia-smi.exe"),
+            PathBuf::from(r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe"),
+        ];
+        for program in &candidates {
+            let output = Command::new(program)
+                .args([
+                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                    "--format=csv,noheader,nounits",
+                ])
+                .output();
+            let Ok(out) = output else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let text = decode_windows_output_with_oem(&out.stdout);
+            let parsed = parse_nvidia_smi_csv(&text);
+            if !parsed.is_empty() {
+                return Ok(parsed);
+            }
+        }
+        Ok(Vec::new())
+    }
+}
+
+const DEFENDER_EXCLUSION_SUBKEYS: &[(&str, &str)] = &[
+    (
+        "Paths",
+        r"SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths",
+    ),
+    (
+        "Extensions",
+        r"SOFTWARE\Microsoft\Windows Defender\Exclusions\Extensions",
+    ),
+    (
+        "Processes",
+        r"SOFTWARE\Microsoft\Windows Defender\Exclusions\Processes",
+    ),
+];
+
+struct WindowsTamperBackend;
+
+impl WindowsTamperBackend {
+    fn hosts_path() -> PathBuf {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+        PathBuf::from(root)
+            .join("System32")
+            .join("drivers")
+            .join("etc")
+            .join("hosts")
+    }
+
+    fn read_defender_exclusion_entries() -> Vec<(String, String)> {
+        let mut entries = Vec::new();
+        for &(category, subkey_str) in DEFENDER_EXCLUSION_SUBKEYS {
+            let subkey = str_to_wide_null(subkey_str);
+            let mut hkey = HKEY::default();
+            // SAFETY: `subkey` is NUL-terminated UTF-16; handle is closed by `OwnedRegKey` on success.
+            if unsafe {
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(subkey.as_ptr()),
+                    None,
+                    KEY_READ,
+                    &mut hkey,
+                )
+            }
+            .is_err()
+            {
+                continue;
+            }
+            let _guard = OwnedRegKey(hkey);
+            for value in enumerate_registry_values(hkey) {
+                if !value.name.trim().is_empty() {
+                    entries.push((category.to_string(), value.name));
+                }
+            }
+        }
+        entries
+    }
+
+    fn remove_defender_exclusion(category: &str, target: &str) -> KraitResult<bool> {
+        let mut removed = false;
+        let mut saw_denied = false;
+        for &(sub_cat, subkey_str) in DEFENDER_EXCLUSION_SUBKEYS {
+            if !category.is_empty() && !category.eq_ignore_ascii_case(sub_cat) {
+                continue;
+            }
+            let subkey = str_to_wide_null(subkey_str);
+            let mut hkey = HKEY::default();
+            // SAFETY: `subkey` is NUL-terminated UTF-16; `hkey` is closed by `OwnedRegKey`.
+            let open_res = unsafe {
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(subkey.as_ptr()),
+                    None,
+                    KEY_SET_VALUE,
+                    &mut hkey,
+                )
+            };
+            if open_res.is_ok() {
+                let _guard = OwnedRegKey(hkey);
+                let val_wide = str_to_wide_null(target);
+                // SAFETY: `hkey` is open with `KEY_SET_VALUE` and `val_wide` is NUL-terminated UTF-16.
+                let del_res = unsafe { RegDeleteValueW(hkey, PCWSTR(val_wide.as_ptr())) };
+                if del_res.is_ok() {
+                    removed = true;
+                } else if del_res == ERROR_FILE_NOT_FOUND {
+                    // Not present under this subkey.
+                } else if del_res == ERROR_ACCESS_DENIED {
+                    saw_denied = true;
+                } else {
+                    return Err(KraitError::Io(std::io::Error::other(format!(
+                        "RegDeleteValueW failed with code {}",
+                        del_res.0
+                    ))));
+                }
+            } else if open_res == ERROR_ACCESS_DENIED {
+                saw_denied = true;
+            }
+        }
+
+        if removed {
+            return Ok(true);
+        }
+
+        // Fall back to Defender's PowerShell cmdlet passing the target strictly via environment
+        // variable so untrusted input is never interpolated into shell script syntax.
+        let ps_param = match category.to_ascii_lowercase().as_str() {
+            "extensions" => "-ExclusionExtension",
+            "processes" => "-ExclusionProcess",
+            "paths" => "-ExclusionPath",
+            _ if target.starts_with('.') => "-ExclusionExtension",
+            _ if target.to_ascii_lowercase().ends_with(".exe") && !target.contains(['\\', '/']) => {
+                "-ExclusionProcess"
+            }
+            _ => "-ExclusionPath",
+        };
+        let ps_cmd = format!("Remove-MpPreference {ps_param} $env:KRAIT_EXCLUSION_TARGET");
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+            .env("KRAIT_EXCLUSION_TARGET", target)
+            .output()?;
+        if output.status.success() {
+            return Ok(true);
+        }
+        if saw_denied {
+            return Err(KraitError::ElevationRequired {
+                action: "repair_tampering".to_string(),
+            });
+        }
+        let stderr = decode_windows_output_with_oem(&output.stderr);
+        if stderr.to_ascii_lowercase().contains("access")
+            || stderr.to_ascii_lowercase().contains("denied")
+        {
+            return Err(KraitError::ElevationRequired {
+                action: "repair_tampering".to_string(),
+            });
+        }
+        Ok(false)
+    }
+}
+
+impl TamperBackend for WindowsTamperBackend {
+    fn audit_tampering(&self) -> KraitResult<Vec<TamperFinding>> {
+        let mut findings = Vec::new();
+        let hosts_path = Self::hosts_path();
+        if let Ok(contents) = fs::read_to_string(&hosts_path) {
+            findings.extend(parse_hosts_tampering(&contents));
+        }
+        let defender_entries = Self::read_defender_exclusion_entries();
+        findings.extend(parse_defender_exclusions(&defender_entries));
+        Ok(findings)
+    }
+
+    fn repair_tampering(&self, kind: TamperKind, target: &str) -> KraitResult<TamperRepairResult> {
+        if target.trim().is_empty() || target.chars().any(char::is_control) {
+            return Err(KraitError::InvalidInput(
+                "tamper repair target must be non-empty without control characters".into(),
+            ));
+        }
+        match kind {
+            TamperKind::HostsHijack => {
+                let hosts_path = Self::hosts_path();
+                let contents = fs::read_to_string(&hosts_path).map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::PermissionDenied {
+                        KraitError::ElevationRequired {
+                            action: "repair_tampering".to_string(),
+                        }
+                    } else {
+                        KraitError::Io(err)
+                    }
+                })?;
+                let (updated, removed) = remove_hosts_hijack_line(&contents, target);
+                if !removed {
+                    return Ok(TamperRepairResult {
+                        finding_id: format!("tamper:hosts:{target}"),
+                        repaired: false,
+                        detail: LocalizedText::new("error.not_found").with_param("target", target),
+                    });
+                }
+                fs::write(&hosts_path, updated).map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::PermissionDenied
+                        || err.raw_os_error() == Some(5)
+                    {
+                        KraitError::ElevationRequired {
+                            action: "repair_tampering".to_string(),
+                        }
+                    } else {
+                        KraitError::Io(err)
+                    }
+                })?;
+                Ok(TamperRepairResult {
+                    finding_id: format!("tamper:hosts:{target}"),
+                    repaired: true,
+                    detail: LocalizedText::new("tamper.repaired_hosts_line"),
+                })
+            }
+            TamperKind::DefenderExclusion => {
+                let (category, clean_target) = if let Some((cat, rest)) = target.split_once(':')
+                    && matches!(
+                        cat.to_ascii_lowercase().as_str(),
+                        "paths" | "extensions" | "processes"
+                    ) {
+                    (cat, rest.trim())
+                } else {
+                    ("", target.trim())
+                };
+                if !is_high_risk_defender_exclusion(category, clean_target) {
+                    return Err(KraitError::InvalidInput(format!(
+                        "refusing to remove non-broad Defender exclusion: {clean_target}"
+                    )));
+                }
+                if !is_windows_elevated() {
+                    return Err(KraitError::ElevationRequired {
+                        action: "repair_tampering".to_string(),
+                    });
+                }
+                let repaired = Self::remove_defender_exclusion(category, clean_target)?;
+                Ok(TamperRepairResult {
+                    finding_id: format!("tamper:defender:{clean_target}"),
+                    repaired,
+                    detail: if repaired {
+                        LocalizedText::new("tamper.repaired_defender_exclusion")
+                            .with_param("target", clean_target)
+                    } else {
+                        LocalizedText::new("error.not_found").with_param("target", clean_target)
+                    },
+                })
+            }
+            TamperKind::GatekeeperDisabled | TamperKind::SipDisabled | TamperKind::LdSoPreload => {
+                Err(KraitError::InvalidInput(
+                    "tamper kind is not applicable on Windows".into(),
+                ))
+            }
+        }
+    }
+}
+
+struct WindowsServiceBackend;
+
+impl WindowsServiceBackend {
+    fn map_sc_failure(output: &std::process::Output, action: &str) -> KraitError {
+        let combined = format!(
+            "{}\n{}",
+            decode_windows_output_with_oem(&output.stdout),
+            decode_windows_output_with_oem(&output.stderr)
+        );
+        let lower = combined.to_ascii_lowercase();
+        if output.status.code() == Some(5)
+            || lower.contains("access is denied")
+            || lower.contains("failed 5")
+            || lower.contains("отказано в доступе")
+        {
+            KraitError::ElevationRequired {
+                action: action.to_string(),
+            }
+        } else {
+            KraitError::Io(std::io::Error::other(combined.trim().to_string()))
+        }
+    }
+}
+
+impl ServiceBackend for WindowsServiceBackend {
+    fn service_status(&self) -> KraitResult<(bool, bool)> {
+        let output = Command::new("sc.exe")
+            .args(["query", WINDOWS_SERVICE_NAME])
+            .output()?;
+        let combined = format!(
+            "{}\n{}",
+            decode_windows_output_with_oem(&output.stdout),
+            decode_windows_output_with_oem(&output.stderr)
+        );
+        Ok(parse_windows_sc_query(&combined, output.status.code()))
+    }
+
+    fn install_and_start_service(&self, daemon_binary: &Path) -> KraitResult<()> {
+        let validated = validate_daemon_binary_path(daemon_binary)?;
+        if !is_windows_elevated() {
+            return Err(KraitError::ElevationRequired {
+                action: "install_and_start_service".to_string(),
+            });
+        }
+
+        let bin_path = format!("\"{}\" --foreground", validated.display());
+        let (installed, running) = self.service_status()?;
+        if !installed {
+            let create_out = Command::new("sc.exe")
+                .args([
+                    "create",
+                    WINDOWS_SERVICE_NAME,
+                    "binPath=",
+                    &bin_path,
+                    "start=",
+                    "auto",
+                    "DisplayName=",
+                    "Krait Background Guard",
+                ])
+                .output()?;
+            if !create_out.status.success() {
+                return Err(Self::map_sc_failure(
+                    &create_out,
+                    "install_and_start_service",
+                ));
+            }
+        } else {
+            let cfg_out = Command::new("sc.exe")
+                .args([
+                    "config",
+                    WINDOWS_SERVICE_NAME,
+                    "binPath=",
+                    &bin_path,
+                    "start=",
+                    "auto",
+                ])
+                .output()?;
+            if !cfg_out.status.success() {
+                return Err(Self::map_sc_failure(&cfg_out, "install_and_start_service"));
+            }
+        }
+
+        if !running {
+            let start_out = Command::new("sc.exe")
+                .args(["start", WINDOWS_SERVICE_NAME])
+                .output()?;
+            // 1056 = ERROR_SERVICE_ALREADY_RUNNING
+            if !start_out.status.success() && start_out.status.code() != Some(1056) {
+                return Err(Self::map_sc_failure(
+                    &start_out,
+                    "install_and_start_service",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn stop_and_uninstall_service(&self) -> KraitResult<()> {
+        let (installed, running) = self.service_status()?;
+        if !installed {
+            return Ok(());
+        }
+        if !is_windows_elevated() {
+            return Err(KraitError::ElevationRequired {
+                action: "stop_and_uninstall_service".to_string(),
+            });
+        }
+        if running {
+            let stop_out = Command::new("sc.exe")
+                .args(["stop", WINDOWS_SERVICE_NAME])
+                .output()?;
+            // 1062 = ERROR_SERVICE_NOT_ACTIVE
+            if !stop_out.status.success() && stop_out.status.code() != Some(1062) {
+                return Err(Self::map_sc_failure(
+                    &stop_out,
+                    "stop_and_uninstall_service",
+                ));
+            }
+        }
+        let del_out = Command::new("sc.exe")
+            .args(["delete", WINDOWS_SERVICE_NAME])
+            .output()?;
+        // 1060 = ERROR_SERVICE_DOES_NOT_EXIST
+        if !del_out.status.success() && del_out.status.code() != Some(1060) {
+            return Err(Self::map_sc_failure(&del_out, "stop_and_uninstall_service"));
+        }
+        Ok(())
     }
 }

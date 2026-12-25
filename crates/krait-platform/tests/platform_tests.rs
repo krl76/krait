@@ -2,6 +2,8 @@ use std::path::Path;
 
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
 use krait_common::error::KraitError;
+use krait_common::guard::{GpuMetrics, TamperFinding, TamperKind, TamperSeverity};
+use krait_common::i18n::LocalizedText;
 use krait_common::models::{
     ProcessControlAction, StartupEntry, StartupImpact, StartupOrigin, StartupScope,
 };
@@ -9,15 +11,19 @@ use krait_common::security::SignatureStatus;
 use krait_platform::mock::MockPlatform;
 use krait_platform::native_platform;
 use krait_platform::parsers::{
-    classify_startup_origin, classify_wintrust_status, decode_windows_cmd_output,
-    extract_executable_path, launchd_domain_for_entry, merge_xdg_desktop_entries,
-    parse_ata_smart_return_status, parse_btm_dump, parse_codesign_output,
-    parse_ioreg_battery_plist, parse_launchd_plist, parse_linux_battery_sysfs,
-    parse_linux_pkg_verify, parse_nvme_health_log, parse_pmset_assertions, parse_powercfg_requests,
-    parse_proc_maps_readable_regions, parse_schtasks_xml, parse_smartctl_json,
-    parse_systemd_inhibit, parse_xdg_desktop_entry, update_xdg_desktop_enabled,
-    validate_scheduled_task_uri, validate_startup_file_in_roots, validate_startup_label,
-    validate_systemd_unit_name,
+    LINUX_SYSTEMD_UNIT, MACOS_LAUNCHD_LABEL, WINDOWS_SERVICE_NAME, classify_startup_origin,
+    classify_wintrust_status, decode_windows_cmd_output, extract_executable_path,
+    launchd_domain_for_entry, merge_xdg_desktop_entries, parse_ata_smart_return_status,
+    parse_btm_dump, parse_codesign_output, parse_defender_exclusions, parse_gnome_idle_ms,
+    parse_hosts_tampering, parse_ioreg_battery_plist, parse_ioreg_hid_idle_secs,
+    parse_launchd_plist, parse_ld_so_preload, parse_linux_amdgpu_sysfs, parse_linux_battery_sysfs,
+    parse_linux_pkg_verify, parse_macos_gpu_plist, parse_nvidia_smi_csv, parse_nvme_health_log,
+    parse_pmset_assertions, parse_powercfg_requests, parse_proc_maps_readable_regions,
+    parse_schtasks_xml, parse_smartctl_json, parse_spctl_and_csrutil, parse_systemd_inhibit,
+    parse_windows_sc_query, parse_xdg_desktop_entry, parse_xprintidle_ms, remove_hosts_hijack_line,
+    remove_ld_so_preload_entry, render_linux_systemd_unit, render_macos_launchd_plist,
+    update_xdg_desktop_enabled, validate_daemon_binary_path, validate_scheduled_task_uri,
+    validate_startup_file_in_roots, validate_startup_label, validate_systemd_unit_name,
 };
 
 #[test]
@@ -1161,4 +1167,425 @@ fn test_windows_exclusively_locked_file_never_reports_invalid_or_tampered() {
     );
 
     drop(locked_handle);
+}
+
+#[test]
+fn test_hosts_parser_detects_security_domain_hijack_and_preserves_localhost_on_repair() {
+    assert_eq!(WINDOWS_SERVICE_NAME, "KraitGuard");
+    assert_eq!(MACOS_LAUNCHD_LABEL, "io.github.krl76.kraitd");
+    assert_eq!(LINUX_SYSTEMD_UNIT, "kraitd.service");
+
+    let hosts = "\
+# System hosts comment
+127.0.0.1 localhost
+::1 localhost
+192.168.1.50 dev.internal
+0.0.0.0 virustotal.com
+127.0.0.1 windowsupdate.com # injected
+";
+
+    let findings = parse_hosts_tampering(hosts);
+    assert_eq!(findings.len(), 2);
+
+    let vt = findings
+        .iter()
+        .find(|f| f.target.contains("virustotal.com"))
+        .expect("virustotal.com hijack should be flagged");
+    assert_eq!(vt.kind, TamperKind::HostsHijack);
+    assert_eq!(vt.severity, TamperSeverity::Critical);
+    assert!(vt.repairable);
+    assert_eq!(vt.summary.key, "tamper.hosts_hijack");
+    assert_eq!(
+        vt.summary.params.get("domain").map(String::as_str),
+        Some("virustotal.com")
+    );
+    assert_eq!(
+        vt.summary.params.get("ip").map(String::as_str),
+        Some("0.0.0.0")
+    );
+
+    let wu = findings
+        .iter()
+        .find(|f| f.target.contains("windowsupdate.com"))
+        .expect("windowsupdate.com hijack should be flagged");
+    assert_eq!(wu.kind, TamperKind::HostsHijack);
+    assert!(wu.repairable);
+
+    // Repair removes ONLY the matching hijacked line while preserving comments, localhost, and custom entries.
+    let (after_vt, removed_vt) = remove_hosts_hijack_line(hosts, &vt.target);
+    assert!(removed_vt);
+    assert!(!after_vt.contains("virustotal.com"));
+    assert!(after_vt.contains("# System hosts comment"));
+    assert!(after_vt.contains("127.0.0.1 localhost"));
+    assert!(after_vt.contains("::1 localhost"));
+    assert!(after_vt.contains("192.168.1.50 dev.internal"));
+    assert!(after_vt.contains("127.0.0.1 windowsupdate.com"));
+
+    let (after_wu, removed_wu) = remove_hosts_hijack_line(&after_vt, &wu.target);
+    assert!(removed_wu);
+    assert!(!after_wu.contains("windowsupdate.com"));
+    assert!(after_wu.contains("127.0.0.1 localhost"));
+    assert!(after_wu.contains("::1 localhost"));
+    assert!(after_wu.contains("192.168.1.50 dev.internal"));
+
+    // Attempting to remove localhost or unrelated user lines MUST be refused.
+    let (unchanged_localhost, removed_localhost) =
+        remove_hosts_hijack_line(&after_wu, "127.0.0.1 localhost");
+    assert!(!removed_localhost);
+    assert_eq!(unchanged_localhost, after_wu);
+
+    let (unchanged_v6, removed_v6) = remove_hosts_hijack_line(&after_wu, "::1 localhost");
+    assert!(!removed_v6);
+    assert_eq!(unchanged_v6, after_wu);
+
+    let (unchanged_custom, removed_custom) =
+        remove_hosts_hijack_line(&after_wu, "192.168.1.50 dev.internal");
+    assert!(!removed_custom);
+    assert_eq!(unchanged_custom, after_wu);
+}
+
+#[test]
+fn test_defender_spctl_csrutil_and_ld_preload_parsers() {
+    let defender_entries = vec![
+        ("Paths".to_string(), r"C:\".to_string()),
+        (
+            "Paths".to_string(),
+            r"C:\Users\alice\AppData\Local\Temp".to_string(),
+        ),
+        (
+            "Paths".to_string(),
+            r"C:\Dev\my-safe-workspace\target".to_string(),
+        ),
+        ("Extensions".to_string(), ".exe".to_string()),
+        ("Extensions".to_string(), ".log".to_string()),
+    ];
+    let def_findings = parse_defender_exclusions(&defender_entries);
+    assert_eq!(def_findings.len(), 3);
+    assert!(def_findings.iter().all(|f| {
+        f.kind == TamperKind::DefenderExclusion
+            && f.repairable
+            && f.summary.key == "tamper.defender_exclusion"
+    }));
+    assert!(def_findings.iter().any(|f| f.target == r"C:\"));
+    assert!(
+        def_findings
+            .iter()
+            .any(|f| f.target == r"C:\Users\alice\AppData\Local\Temp")
+    );
+    assert!(def_findings.iter().any(|f| f.target == ".exe"));
+
+    let mac_disabled = parse_spctl_and_csrutil(
+        Some("assessments disabled\n"),
+        Some("System Integrity Protection status: disabled.\n"),
+    );
+    assert_eq!(mac_disabled.len(), 2);
+    let gk = mac_disabled
+        .iter()
+        .find(|f| f.kind == TamperKind::GatekeeperDisabled)
+        .expect("Gatekeeper disabled finding expected");
+    assert_eq!(gk.severity, TamperSeverity::Critical);
+    assert!(!gk.repairable);
+    assert_eq!(gk.summary.key, "tamper.gatekeeper_disabled");
+
+    let sip = mac_disabled
+        .iter()
+        .find(|f| f.kind == TamperKind::SipDisabled)
+        .expect("SIP disabled finding expected");
+    assert_eq!(sip.severity, TamperSeverity::Critical);
+    assert!(!sip.repairable);
+    assert_eq!(sip.summary.key, "tamper.sip_disabled");
+
+    let mac_enabled = parse_spctl_and_csrutil(
+        Some("assessments enabled\n"),
+        Some("System Integrity Protection status: enabled.\n"),
+    );
+    assert!(mac_enabled.is_empty());
+
+    let ld_preload = "\
+# comment line
+/usr/local/lib/libevil_hook.so
+/tmp/inject.so
+";
+    let ld_findings = parse_ld_so_preload(ld_preload);
+    assert_eq!(ld_findings.len(), 2);
+    assert_eq!(ld_findings[0].kind, TamperKind::LdSoPreload);
+    assert_eq!(ld_findings[0].severity, TamperSeverity::Critical);
+    assert!(ld_findings[0].repairable);
+    assert_eq!(ld_findings[0].target, "/usr/local/lib/libevil_hook.so");
+    assert_eq!(ld_findings[0].summary.key, "tamper.ld_so_preload");
+    assert_eq!(
+        ld_findings[0]
+            .summary
+            .params
+            .get("target")
+            .map(String::as_str),
+        Some("/usr/local/lib/libevil_hook.so")
+    );
+    assert_eq!(ld_findings[1].target, "/tmp/inject.so");
+}
+
+#[test]
+fn test_nvidia_smi_csv_parser_handles_malformed_and_valid_rows() {
+    let raw = "\
+name, utilization.gpu [%], memory.used [MiB], memory.total [MiB], temperature.gpu
+NVIDIA GeForce RTX 4080, 67, 4096, 16384, 64
+NVIDIA GeForce RTX 3060, [N/A], 512, 12288, [Not Supported]
+malformed line without enough columns
+garbage, nope, bad, invalid, text
+NVIDIA RTX A2000, 12 %, 1024 MiB, 6144 MiB, 49 C
+";
+    let gpus = parse_nvidia_smi_csv(raw);
+    assert_eq!(gpus.len(), 3);
+
+    assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 4080");
+    assert_eq!(gpus[0].vendor, "NVIDIA");
+    assert_eq!(gpus[0].utilization_percent, Some(67.0));
+    assert_eq!(gpus[0].memory_used_bytes, Some(4096 * 1024 * 1024));
+    assert_eq!(gpus[0].memory_total_bytes, Some(16384 * 1024 * 1024));
+    assert_eq!(gpus[0].temperature_celsius, Some(64));
+
+    assert_eq!(gpus[1].name, "NVIDIA GeForce RTX 3060");
+    assert_eq!(gpus[1].utilization_percent, None);
+    assert_eq!(gpus[1].memory_used_bytes, Some(512 * 1024 * 1024));
+    assert_eq!(gpus[1].memory_total_bytes, Some(12288 * 1024 * 1024));
+    assert_eq!(gpus[1].temperature_celsius, None);
+
+    assert_eq!(gpus[2].name, "NVIDIA RTX A2000");
+    assert_eq!(gpus[2].utilization_percent, Some(12.0));
+    assert_eq!(gpus[2].memory_used_bytes, Some(1024 * 1024 * 1024));
+    assert_eq!(gpus[2].memory_total_bytes, Some(6144 * 1024 * 1024));
+    assert_eq!(gpus[2].temperature_celsius, Some(49));
+
+    assert!(parse_nvidia_smi_csv("").is_empty());
+    assert!(
+        parse_nvidia_smi_csv("NVIDIA-SMI has failed because it couldn't communicate").is_empty()
+    );
+}
+
+#[test]
+fn test_mock_platform_wave3a_backends_roundtrip() {
+    let mock = MockPlatform::new();
+    let sample_finding = TamperFinding {
+        id: "tamper:hosts:virustotal.com:0.0.0.0".to_string(),
+        kind: TamperKind::HostsHijack,
+        severity: TamperSeverity::Critical,
+        target: "0.0.0.0 virustotal.com".to_string(),
+        repairable: true,
+        summary: LocalizedText::new("tamper.hosts_hijack")
+            .with_param("domain", "virustotal.com")
+            .with_param("ip", "0.0.0.0"),
+        technical_detail: "0.0.0.0 virustotal.com".to_string(),
+    };
+    mock.configure(|s| {
+        s.user_idle_secs = 185;
+        s.gpus = vec![GpuMetrics {
+            name: "Mock GPU".to_string(),
+            vendor: "NVIDIA".to_string(),
+            utilization_percent: Some(72.5),
+            memory_used_bytes: Some(2 * 1024 * 1024 * 1024),
+            memory_total_bytes: Some(8 * 1024 * 1024 * 1024),
+            temperature_celsius: Some(61),
+        }];
+        s.tamper_findings = vec![sample_finding.clone()];
+        s.tamper_repair_requires_elevation = true;
+        s.service_requires_elevation = true;
+        s.is_elevated = false;
+    });
+    let bundle = mock.clone().into_bundle();
+
+    // Idle & GPU
+    assert_eq!(bundle.idle.user_idle_secs().expect("idle secs"), 185);
+    let gpus = bundle.gpu.query_gpus().expect("query gpus");
+    assert_eq!(gpus.len(), 1);
+    assert_eq!(gpus[0].name, "Mock GPU");
+
+    // Tamper audit & elevation-gated repair
+    let audited = bundle.tamper.audit_tampering().expect("audit tampering");
+    assert_eq!(audited.len(), 1);
+    assert!(matches!(
+        bundle
+            .tamper
+            .repair_tampering(TamperKind::HostsHijack, "0.0.0.0 virustotal.com"),
+        Err(KraitError::ElevationRequired { .. })
+    ));
+
+    // Service status & elevation-gated install
+    assert_eq!(
+        bundle.service.service_status().expect("service status"),
+        (false, false)
+    );
+    assert!(matches!(
+        bundle
+            .service
+            .install_and_start_service(Path::new("/opt/krait/kraitd")),
+        Err(KraitError::ElevationRequired { .. })
+    ));
+
+    // Elevate and verify repair + service install/uninstall transitions
+    mock.configure(|s| s.is_elevated = true);
+
+    let repair_res = bundle
+        .tamper
+        .repair_tampering(TamperKind::HostsHijack, "0.0.0.0 virustotal.com")
+        .expect("elevated repair should succeed");
+    assert!(repair_res.repaired);
+    assert_eq!(repair_res.detail.key, "tamper.repaired_hosts_line");
+    assert!(
+        bundle
+            .tamper
+            .audit_tampering()
+            .expect("audit after repair")
+            .is_empty()
+    );
+
+    bundle
+        .service
+        .install_and_start_service(Path::new("/opt/krait/kraitd"))
+        .expect("elevated install should succeed");
+    assert_eq!(
+        bundle
+            .service
+            .service_status()
+            .expect("status after install"),
+        (true, true)
+    );
+    assert_eq!(
+        mock.snapshot().service_installed_binary.as_deref(),
+        Some(Path::new("/opt/krait/kraitd"))
+    );
+
+    bundle
+        .service
+        .stop_and_uninstall_service()
+        .expect("elevated uninstall should succeed");
+    assert_eq!(
+        bundle
+            .service
+            .service_status()
+            .expect("status after uninstall"),
+        (false, false)
+    );
+    assert!(mock.snapshot().service_installed_binary.is_none());
+}
+
+#[test]
+fn test_wave3a_auxiliary_parsers_service_manifest_validation_and_native_smoke() {
+    // Co-located localhost + hijack line preserves localhost while removing only the hijack.
+    let colocated = "127.0.0.1 localhost virustotal.com\n";
+    let (cleaned, removed) = remove_hosts_hijack_line(colocated, "127.0.0.1 virustotal.com");
+    assert!(removed);
+    assert_eq!(cleaned, "127.0.0.1 localhost\n");
+
+    // ld.so.preload targeted removal preserves comments and other entries.
+    let preload = "# comment\n/tmp/a.so\n/tmp/b.so\n";
+    let (after_ld, ld_removed) = remove_ld_so_preload_entry(preload, "/tmp/a.so");
+    assert!(ld_removed);
+    assert_eq!(after_ld, "# comment\n/tmp/b.so\n");
+    assert!(!remove_ld_so_preload_entry(preload, "/tmp/missing.so").1);
+
+    // Idle parsers for macOS and Linux.
+    assert_eq!(
+        parse_ioreg_hid_idle_secs("      \"HIDIdleTime\" = 145000000000\n"),
+        Some(145)
+    );
+    assert_eq!(parse_xprintidle_ms("62500\n"), Some(62));
+    assert_eq!(parse_gnome_idle_ms("(uint64 91234,)\n"), Some(91));
+
+    // macOS IOAccelerator GPU plist and Linux AMD sysfs parsers.
+    let mac_gpu_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <dict>
+    <key>model</key><string>Apple M3 Pro</string>
+    <key>PerformanceStatistics</key>
+    <dict>
+      <key>Device Utilization %</key><integer>42</integer>
+      <key>In use system memory</key><integer>1073741824</integer>
+      <key>Alloc system memory</key><integer>4294967296</integer>
+    </dict>
+  </dict>
+</array>
+</plist>
+"#;
+    let mac_gpus = parse_macos_gpu_plist(mac_gpu_plist);
+    assert_eq!(mac_gpus.len(), 1);
+    assert_eq!(mac_gpus[0].vendor, "Apple");
+    assert_eq!(mac_gpus[0].utilization_percent, Some(42.0));
+
+    let amd_gpu = parse_linux_amdgpu_sysfs(
+        "AMD (card0)",
+        "AMD",
+        Some("55\n"),
+        Some("2147483648\n"),
+        Some("8589934592\n"),
+        Some("63000\n"),
+    )
+    .expect("amdgpu sysfs should parse");
+    assert_eq!(amd_gpu.utilization_percent, Some(55.0));
+    assert_eq!(amd_gpu.temperature_celsius, Some(63));
+
+    // Windows sc.exe query parser.
+    assert_eq!(
+        parse_windows_sc_query(
+            "SERVICE_NAME: KraitGuard\n        STATE              : 4  RUNNING\n",
+            Some(0)
+        ),
+        (true, true)
+    );
+    assert_eq!(
+        parse_windows_sc_query(
+            "SERVICE_NAME: KraitGuard\n        STATE              : 1  STOPPED\n",
+            Some(0)
+        ),
+        (true, false)
+    );
+    assert_eq!(
+        parse_windows_sc_query(
+            "[SC] EnumQueryServicesStatus:OpenService FAILED 1060:",
+            Some(1060)
+        ),
+        (false, false)
+    );
+
+    // Service manifest rendering & path validation reject injection/relative/missing paths.
+    assert!(validate_daemon_binary_path(Path::new("relative/kraitd")).is_err());
+    assert!(render_macos_launchd_plist(Path::new("/opt/krait/<evil>")).is_err());
+    assert!(render_linux_systemd_unit(Path::new("/opt/krait/bad;cmd")).is_err());
+
+    let tmp_base = env!("CARGO_TARGET_TMPDIR");
+    std::fs::create_dir_all(tmp_base).expect("create CARGO_TARGET_TMPDIR");
+    let dir = tempfile::Builder::new()
+        .prefix("krait-svc-")
+        .tempdir_in(tmp_base)
+        .expect("tempdir in CARGO_TARGET_TMPDIR");
+    let fake_bin = dir.path().join("kraitd");
+    std::fs::write(&fake_bin, b"synthetic-daemon-stub").expect("write stub");
+    assert!(validate_daemon_binary_path(&fake_bin).is_ok());
+
+    let plist_xml =
+        render_macos_launchd_plist(Path::new("/Applications/Krait.app/Contents/MacOS/kraitd"))
+            .expect("valid plist");
+    assert!(plist_xml.contains(MACOS_LAUNCHD_LABEL));
+    assert!(plist_xml.contains("--foreground"));
+
+    let unit = render_linux_systemd_unit(Path::new("/usr/lib/krait/kraitd")).expect("valid unit");
+    assert!(unit.contains(LINUX_SYSTEMD_UNIT));
+    assert!(unit.contains("--foreground"));
+
+    // Native host smoke checks: idle, gpu, tamper audit, and service status must not panic.
+    let platform = native_platform();
+    let _idle = platform.idle.user_idle_secs();
+    let _gpus = platform
+        .gpu
+        .query_gpus()
+        .expect("query_gpus should not fail");
+    let _findings = platform
+        .tamper
+        .audit_tampering()
+        .expect("audit_tampering should not fail");
+    let _svc_status = platform
+        .service
+        .service_status()
+        .expect("service_status should not fail");
 }

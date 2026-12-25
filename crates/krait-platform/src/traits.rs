@@ -4,6 +4,7 @@ use std::path::Path;
 
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
 use krait_common::error::KraitResult;
+use krait_common::guard::{GpuMetrics, TamperFinding, TamperKind, TamperRepairResult};
 use krait_common::models::{
     BatteryInfo, DriveInfo, ProcessControlAction, ProcessInfo, SleepBlocker, SmartHealth,
     StartupEntry,
@@ -102,4 +103,38 @@ pub trait SecretProtectionBackend: Send + Sync {
 
     /// Recovers plaintext bytes from a blob previously returned by [`Self::protect_secret`].
     fn unprotect_secret(&self, ciphertext: &[u8]) -> KraitResult<Vec<u8>>;
+}
+
+/// User keyboard/mouse idle duration backend used by the Idle-Trap correlator.
+pub trait IdleBackend: Send + Sync {
+    /// Returns elapsed seconds since the last user input event.
+    fn user_idle_secs(&self) -> KraitResult<u64>;
+}
+
+/// GPU adapter utilization, VRAM, and temperature inspection backend.
+pub trait GpuBackend: Send + Sync {
+    /// Queries available GPU telemetry, returning an empty list when unavailable.
+    fn query_gpus(&self) -> KraitResult<Vec<GpuMetrics>>;
+}
+
+/// OS tampering audit and targeted safe repair backend.
+pub trait TamperBackend: Send + Sync {
+    /// Audits OS-level tampering indicators (hosts hijacks, Defender exclusions,
+    /// macOS Gatekeeper/SIP status, Linux `/etc/ld.so.preload`).
+    fn audit_tampering(&self) -> KraitResult<Vec<TamperFinding>>;
+
+    /// Performs a targeted safe repair for a specific tamper finding kind and target.
+    fn repair_tampering(&self, kind: TamperKind, target: &str) -> KraitResult<TamperRepairResult>;
+}
+
+/// Fixed-identity OS system service management backend for `kraitd`.
+pub trait ServiceBackend: Send + Sync {
+    /// Returns `(installed, running)` for Krait's fixed-identity OS service.
+    fn service_status(&self) -> KraitResult<(bool, bool)>;
+
+    /// Installs and starts Krait's fixed-identity OS service pointing to `daemon_binary`.
+    fn install_and_start_service(&self, daemon_binary: &Path) -> KraitResult<()>;
+
+    /// Stops and completely uninstalls Krait's fixed-identity OS service.
+    fn stop_and_uninstall_service(&self) -> KraitResult<()>;
 }
