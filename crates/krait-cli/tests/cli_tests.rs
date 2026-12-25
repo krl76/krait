@@ -917,3 +917,233 @@ fn test_cli_timeline_audit_daemon_status_and_rescue_json() {
         );
     }
 }
+
+#[test]
+fn test_smart_elevation_launcher_falls_back_on_unprivileged_daemon_but_never_on_safety_violation() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+    use krait_common::i18n::LocalizedText;
+    use krait_common::models::{ProcessControlAction, SmartHealth};
+    use krait_ipc::protocol::{IpcRequest, IpcResponse};
+    use krait_ipc::server::{IpcHandler, IpcServer};
+    use krait_ipc::transport::default_ipc_endpoint;
+    use krait_platform::mock::MockPlatform;
+    use krait_platform::traits::ElevationLauncher;
+
+    struct UnprivilegedSessionHandler;
+
+    impl IpcHandler for UnprivilegedSessionHandler {
+        fn handle(&self, req: IpcRequest) -> IpcResponse {
+            match req {
+                IpcRequest::RunElevated {
+                    request: ElevatedRequest::QuerySmart,
+                } => IpcResponse::Elevated {
+                    response: ElevatedResponse::Error {
+                        code: "elevation_required".to_string(),
+                        message: LocalizedText::new("error.elevation_required"),
+                    },
+                },
+                IpcRequest::RunElevated {
+                    request: ElevatedRequest::ControlProcess { .. },
+                } => IpcResponse::Elevated {
+                    response: ElevatedResponse::Error {
+                        code: "safety_violation".to_string(),
+                        message: LocalizedText::new("safety.protected_process"),
+                    },
+                },
+                IpcRequest::Shutdown => IpcResponse::Ack,
+                _ => IpcResponse::Ack,
+            }
+        }
+    }
+
+    let dir = test_tempdir();
+    let endpoint = default_ipc_endpoint(dir.path());
+    let server = IpcServer::bind(&endpoint).expect("bind mock session IPC server");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        server
+            .serve_until_shutdown(Arc::new(UnprivilegedSessionHandler), shutdown_clone)
+            .expect("serve mock session IPC")
+    });
+
+    let fallback = MockPlatform::new();
+    fallback.configure(|s| {
+        s.elevation_responses.push_back(ElevatedResponse::Smart {
+            items: vec![SmartHealth {
+                device_id: "fallback-nvme0".to_string(),
+                model: "Fallback NVMe".to_string(),
+                healthy: true,
+                temperature_celsius: Some(36),
+                wear_percent_used: Some(2),
+                power_on_hours: Some(100),
+                media_errors: Some(0),
+            }],
+        });
+    });
+
+    let launcher = krait_cli::elevation::SmartElevationLauncher {
+        ipc_endpoint: endpoint.clone(),
+        fallback: Arc::new(fallback.clone()),
+    };
+
+    // Wait briefly for server loop to enter accept.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let smart_resp = loop {
+        match launcher.run_elevated(&ElevatedRequest::QuerySmart) {
+            Ok(resp) => break resp,
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Err(err) => panic!("SmartElevationLauncher failed: {err}"),
+        }
+    };
+    match smart_resp {
+        ElevatedResponse::Smart { items } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].device_id, "fallback-nvme0");
+        }
+        other => panic!("expected Smart from fallback krait-elevate, got {other:?}"),
+    }
+    assert_eq!(
+        fallback.snapshot().elevated_requests.len(),
+        1,
+        "fallback krait-elevate must be called when Session kraitd returns elevation_required"
+    );
+
+    // Safety violation from daemon must NEVER fall back to krait-elevate!
+    let safety_resp = launcher
+        .run_elevated(&ElevatedRequest::ControlProcess {
+            pid: 4,
+            name: "System".to_string(),
+            action: ProcessControlAction::Terminate,
+        })
+        .expect("safety_violation response should be returned without fallback");
+    match safety_resp {
+        ElevatedResponse::Error { code, .. } => assert_eq!(code, "safety_violation"),
+        other => panic!("expected safety_violation, got {other:?}"),
+    }
+    assert_eq!(
+        fallback.snapshot().elevated_requests.len(),
+        1,
+        "fallback krait-elevate must NEVER be called on safety_violation"
+    );
+
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = krait_ipc::client::IpcClient::new(endpoint).call(&IpcRequest::Shutdown);
+    handle.join().expect("mock IPC server exited cleanly");
+}
+
+#[test]
+fn test_sibling_daemon_binary_rejects_symlink_or_reparse_point() {
+    let dir = test_tempdir();
+    let name = if cfg!(windows) {
+        "kraitd.exe"
+    } else {
+        "kraitd"
+    };
+    let link_path = dir.path().join(name);
+
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("real-kraitd");
+        fs::write(&target, b"stub").expect("write target");
+        std::os::unix::fs::symlink(&target, &link_path).expect("create symlink");
+    }
+    #[cfg(windows)]
+    {
+        let target_dir = dir.path().join("real-dir");
+        fs::create_dir_all(&target_dir).expect("create target dir");
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link_path)
+            .arg(&target_dir)
+            .status()
+            .expect("create junction");
+        assert!(status.success(), "mklink /J failed");
+    }
+
+    assert!(
+        krait_cli::elevation::validate_sibling_daemon_binary_in_dir(dir.path()).is_err(),
+        "symlink/reparse sibling kraitd binary must be rejected"
+    );
+}
+
+#[test]
+fn test_chameleon_arg_builder_and_reexec_handle_hyphen_prefixed_paths() {
+    let built = krait_cli::chameleon::build_chameleon_rescue_args(
+        "en",
+        true,
+        Some(Path::new("-hyphen-target")),
+        false,
+        false,
+        false,
+        Some(Path::new("-hyphen-data")),
+        Some("-custom-ep"),
+    );
+    assert!(built.contains(&"--target=-hyphen-target".to_string()));
+    assert!(built.contains(&"--data-dir=-hyphen-data".to_string()));
+    assert!(built.contains(&"--endpoint=-custom-ep".to_string()));
+    assert!(built.contains(&"--lang=en".to_string()));
+
+    // End-to-end chameleon re-exec with a real hyphen-prefixed directory name.
+    let base = test_tempdir();
+    let hyphen_target = base.path().join("-hyphen-dir");
+    let hyphen_data = base.path().join("-hyphen-data");
+    let chameleon_tmp = test_tempdir();
+    fs::create_dir_all(&hyphen_target).expect("create -hyphen-dir");
+    fs::create_dir_all(&hyphen_data).expect("create -hyphen-data");
+
+    let fixture = hyphen_target.join("miner-cfg.json");
+    fs::write(
+        &fixture,
+        r#"{
+            "randomx": { "mode": "auto" },
+            "pools": [{ "url": "stratum+tcp://pool.example.invalid:3333", "user": "44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A", "pass": "x" }],
+            "donate-level": 1
+        }"#,
+    )
+    .expect("write fixture");
+
+    let bin = env!("CARGO_BIN_EXE_krait");
+    let out = Command::new(bin)
+        .current_dir(base.path())
+        .env("TMP", chameleon_tmp.path())
+        .env("TEMP", chameleon_tmp.path())
+        .env("TMPDIR", chameleon_tmp.path())
+        .args([
+            "rescue",
+            "--chameleon",
+            "--target=-hyphen-dir",
+            "--data-dir=-hyphen-data",
+            "--json",
+        ])
+        .output()
+        .expect("run krait rescue --chameleon with hyphen-prefixed paths");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(
+        parsed.get("chameleon_active").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(
+        parsed
+            .get("file_scan")
+            .and_then(|s| s.get("findings"))
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty()),
+        "expected finding inside -hyphen-dir: {parsed}"
+    );
+    let leftover: Vec<_> = fs::read_dir(chameleon_tmp.path())
+        .expect("read chameleon_tmp")
+        .flatten()
+        .collect();
+    assert!(leftover.is_empty(), "zero leftover chameleon temp dirs");
+}

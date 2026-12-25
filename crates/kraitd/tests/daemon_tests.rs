@@ -346,3 +346,111 @@ fn test_kraitd_routes_daemon_elevation_launcher_without_fallback() {
         .expect("daemon thread panicked")
         .expect("daemon exited cleanly");
 }
+
+#[test]
+fn test_kraitd_instance_lock_rejects_symlink_or_reparse_point() {
+    let dir = test_tempdir();
+    let data_dir = dir.path().join("data");
+    fs::create_dir_all(&data_dir).expect("create data dir");
+    let lock_path = data_dir.join("kraitd.lock");
+
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("real-target.txt");
+        fs::write(&target, b"target").expect("write target");
+        std::os::unix::fs::symlink(&target, &lock_path).expect("create symlink lock");
+    }
+    #[cfg(windows)]
+    {
+        let target_dir = dir.path().join("real-dir");
+        fs::create_dir_all(&target_dir).expect("create target dir");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&lock_path)
+            .arg(&target_dir)
+            .status()
+            .expect("create junction at kraitd.lock");
+        assert!(status.success(), "mklink /J failed");
+    }
+
+    let endpoint = default_ipc_endpoint(&data_dir);
+    let err = KraitDaemon::new(
+        MockPlatform::new().into_bundle(),
+        data_dir,
+        endpoint,
+        DaemonMode::Session,
+    )
+    .err()
+    .expect("KraitDaemon must reject symlink/reparse point at kraitd.lock");
+    assert!(
+        matches!(err, krait_common::error::KraitError::SafetyViolation { .. }),
+        "expected SafetyViolation for symlink/reparse lockfile, got: {err:?}"
+    );
+}
+
+#[test]
+fn test_kraitd_binary_service_flag_falls_back_cleanly_from_console_and_shuts_down() {
+    use std::process::{Command, Stdio};
+
+    let dir = test_tempdir();
+    let data_dir = dir.path().to_path_buf();
+    let endpoint = default_ipc_endpoint(&data_dir);
+    let lock_path = data_dir.join("kraitd.lock");
+
+    let bin = env!("CARGO_BIN_EXE_kraitd");
+    let child = Command::new(bin)
+        .args(["--service", "--data-dir"])
+        .arg(&data_dir)
+        .args(["--endpoint", &endpoint])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kraitd --service");
+
+    let client = IpcClient::new(endpoint.clone()).with_timeout(Duration::from_secs(5));
+    let pong = wait_for_daemon_ping(&client);
+    match pong {
+        IpcResponse::Pong { status } => {
+            assert!(status.running);
+            assert_eq!(status.mode, DaemonMode::SystemService);
+            assert_eq!(status.pid, Some(child.id()));
+        }
+        other => panic!("expected Pong from kraitd --service, got {other:?}"),
+    }
+
+    assert!(
+        lock_path.is_file(),
+        "lockfile should exist while kraitd --service is running"
+    );
+
+    match client.call(&IpcRequest::Shutdown).expect("Shutdown kraitd") {
+        IpcResponse::Ack => {}
+        other => panic!("expected Ack on Shutdown, got {other:?}"),
+    }
+
+    let output = child.wait_with_output().expect("wait for kraitd --service");
+    assert!(
+        output.status.success(),
+        "kraitd --service failed to exit cleanly: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !lock_path.exists(),
+        "lockfile must be removed on clean shutdown"
+    );
+    #[cfg(unix)]
+    assert!(
+        !Path::new(&endpoint).exists(),
+        "Unix socket must be removed on clean shutdown"
+    );
+}
+
+#[test]
+fn test_shutdown_signal_guard_installs_and_drops_cleanly() {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let guard =
+        kraitd::os_runtime::ShutdownSignalGuard::install(Arc::clone(&shutdown)).expect("install");
+    assert!(!shutdown.load(std::sync::atomic::Ordering::Acquire));
+    drop(guard);
+}

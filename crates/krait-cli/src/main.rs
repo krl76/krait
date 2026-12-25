@@ -16,7 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
-use krait_cli::chameleon::run_chameleon_reexec;
+use krait_cli::chameleon::{build_chameleon_rescue_args, run_chameleon_reexec};
+use krait_cli::elevation::{SmartElevationLauncher, validate_sibling_daemon_binary_in_dir};
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse, map_elevated_error};
 use krait_common::guard::{
     DaemonMode, DaemonStatus, GpuMetrics, IdleTrapFinding, ServiceAction, SmartProfile,
@@ -37,7 +38,7 @@ use krait_engine::quarantine::QuarantineVault;
 use krait_engine::scanner::{ScanOptions, SecurityScanner};
 use krait_engine::updater::SignedDbUpdater;
 use krait_engine::yara_engine::{BUNDLED_STARTER_VERSION, YaraEngine};
-use krait_ipc::client::{DaemonElevationLauncher, IpcClient};
+use krait_ipc::client::IpcClient;
 use krait_ipc::protocol::{IpcRequest, IpcResponse};
 use krait_ipc::transport::default_ipc_endpoint;
 use krait_platform::native_platform;
@@ -216,6 +217,10 @@ struct ScanArgs {
     /// Override Krait's local data directory.
     #[arg(long = "data-dir")]
     data_dir: Option<PathBuf>,
+
+    /// Optional kraitd IPC endpoint override (used with --elevate).
+    #[arg(long = "endpoint")]
+    endpoint: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -314,6 +319,10 @@ struct RescueArgs {
     /// Override Krait's local data directory.
     #[arg(long = "data-dir")]
     data_dir: Option<PathBuf>,
+
+    /// Optional kraitd IPC endpoint override (used with --elevate).
+    #[arg(long = "endpoint")]
+    endpoint: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -742,9 +751,21 @@ fn run_processes(args: ProcessesArgs, json: bool, bundle: &Bundle) -> anyhow::Re
         let store =
             LocalStore::open(&data_dir.join(STORE_FILE_NAME)).context("failed to open store")?;
         let scanner = build_scanner(&data_dir, &store, &platform)?;
-        let elev = (args.ram && args.elevate).then_some(platform.elevation.as_ref());
+        let elev_launcher: Option<Box<dyn ElevationLauncher>> = if args.ram && args.elevate {
+            Some(Box::new(SmartElevationLauncher {
+                ipc_endpoint: default_ipc_endpoint(&data_dir),
+                fallback: platform.elevation.clone(),
+            }))
+        } else {
+            None
+        };
         let findings = scanner
-            .scan_processes_deep(platform.processes.as_ref(), Some(&store), args.ram, elev)
+            .scan_processes_deep(
+                platform.processes.as_ref(),
+                Some(&store),
+                args.ram,
+                elev_launcher.as_deref(),
+            )
             .context("failed to inspect running processes")?;
         Some(findings)
     } else {
@@ -1473,28 +1494,16 @@ fn run_rescue(
         if !json {
             println!("{}", bundle.t("cli.chameleon_launching"));
         }
-        let mut forwarded = vec!["--lang".to_string(), lang.as_str().to_string()];
-        if json {
-            forwarded.push("--json".to_string());
-        }
-        forwarded.push("rescue".to_string());
-        if let Some(ref target) = args.target {
-            forwarded.push("--target".to_string());
-            forwarded.push(target.to_string_lossy().into_owned());
-        }
-        if args.deep_processes {
-            forwarded.push("--deep-processes".to_string());
-        }
-        if args.ram {
-            forwarded.push("--ram".to_string());
-        }
-        if args.elevate {
-            forwarded.push("--elevate".to_string());
-        }
-        if let Some(ref data_dir) = args.data_dir {
-            forwarded.push("--data-dir".to_string());
-            forwarded.push(data_dir.to_string_lossy().into_owned());
-        }
+        let forwarded = build_chameleon_rescue_args(
+            lang.as_str(),
+            json,
+            args.target.as_deref(),
+            args.deep_processes,
+            args.ram,
+            args.elevate,
+            args.data_dir.as_deref(),
+            args.endpoint.as_deref(),
+        );
 
         let exit_code = run_chameleon_reexec(&forwarded)?;
         if exit_code != 0 {
@@ -1505,6 +1514,9 @@ fn run_rescue(
 
     let platform = native_platform();
     let data_dir = resolve_data_dir(args.data_dir)?;
+    let endpoint = args
+        .endpoint
+        .unwrap_or_else(|| default_ipc_endpoint(&data_dir));
     let store =
         LocalStore::open(&data_dir.join(STORE_FILE_NAME)).context("failed to open local store")?;
     let scanner = build_scanner(&data_dir, &store, &platform)?;
@@ -1520,9 +1532,21 @@ fn run_rescue(
         .context("failed to execute rescue file scan")?;
 
     let process_findings = if args.deep_processes || args.ram {
-        let elev = (args.ram && args.elevate).then_some(platform.elevation.as_ref());
+        let elev_launcher: Option<Box<dyn ElevationLauncher>> = if args.ram && args.elevate {
+            Some(Box::new(SmartElevationLauncher {
+                ipc_endpoint: endpoint,
+                fallback: platform.elevation.clone(),
+            }))
+        } else {
+            None
+        };
         scanner
-            .scan_processes_deep(platform.processes.as_ref(), Some(&store), args.ram, elev)
+            .scan_processes_deep(
+                platform.processes.as_ref(),
+                Some(&store),
+                args.ram,
+                elev_launcher.as_deref(),
+            )
             .context("failed to execute rescue process scan")?
     } else {
         Vec::new()
@@ -1705,7 +1729,7 @@ fn run_audit(args: AuditArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()>
             let endpoint = args
                 .endpoint
                 .unwrap_or_else(|| default_ipc_endpoint(&data_dir));
-            Some(Box::new(DaemonElevationLauncher {
+            Some(Box::new(SmartElevationLauncher {
                 ipc_endpoint: endpoint,
                 fallback: platform.elevation.clone(),
             }))
@@ -1979,19 +2003,7 @@ fn resolve_sibling_daemon_binary() -> anyhow::Result<PathBuf> {
     let dir = exe
         .parent()
         .context("current executable has no parent directory")?;
-    let name = if cfg!(windows) {
-        "kraitd.exe"
-    } else {
-        "kraitd"
-    };
-    let candidate = dir.join(name);
-    if candidate.is_file() {
-        return Ok(candidate);
-    }
-    bail!(
-        "kraitd binary not found alongside krait CLI in {}",
-        dir.display()
-    )
+    validate_sibling_daemon_binary_in_dir(dir)
 }
 
 fn print_tamper_findings(findings: &[TamperFinding], bundle: &Bundle) {

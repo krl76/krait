@@ -1995,7 +1995,9 @@ dependencies = [
  "krait-platform",
  "krait-remediation",
  "krait-telemetry",
+ "libc",
  "tempfile",
+ "windows",
 ]
 
 [[package]]

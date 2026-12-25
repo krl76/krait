@@ -106,8 +106,9 @@ use crate::parsers::{
     extract_executable_path, hosts_tamper_finding_id, is_high_risk_defender_exclusion,
     parse_ata_smart_return_status, parse_defender_exclusions, parse_hosts_tampering,
     parse_nvidia_smi_csv, parse_nvme_health_log, parse_powercfg_requests, parse_schtasks_xml,
-    parse_windows_sc_query, remove_hosts_hijack_line, resolve_defender_exclusion_categories,
-    validate_daemon_binary_path, validate_scheduled_task_uri, validate_startup_file_in_roots,
+    parse_windows_sc_query, remove_hosts_hijack_line, render_windows_service_bin_path,
+    resolve_defender_exclusion_categories, validate_daemon_binary_path,
+    validate_scheduled_task_uri, validate_startup_file_in_roots,
 };
 use crate::shared::{
     GuardedTrash, SysinfoProcessState, clamp_memory_limits, list_drives_sysinfo, read_bounded_file,
@@ -2772,7 +2773,7 @@ impl ServiceBackend for WindowsServiceBackend {
         }
 
         let sc_exe = windows_sc_exe();
-        let bin_path = format!("\"{}\" --foreground", validated.display());
+        let bin_path = render_windows_service_bin_path(&validated)?;
         let (installed, running) = self.service_status()?;
         if !installed {
             let create_out = Command::new(&sc_exe)

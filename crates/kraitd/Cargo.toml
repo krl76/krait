@@ -17,5 +17,15 @@ krait-platform = { path = "../krait-platform" }
 krait-remediation = { path = "../krait-remediation" }
 krait-telemetry = { path = "../krait-telemetry" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Services",
+] }
+
 [dev-dependencies]
 tempfile.workspace = true

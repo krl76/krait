@@ -40,27 +40,63 @@ const IDLE_RAM_MAX_REGION_BYTES: usize = 4 * 1024 * 1024;
 const IDLE_RAM_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const IDLE_RAM_YARA_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
 /// Exclusive single-instance lockfile guard for `kraitd`.
 ///
 /// Uses OS kernel file locks (`File::try_lock`) so a crashed daemon's leftover lockfile
 /// never blocks restart, while a live daemon reliably rejects duplicate instances.
+/// Rejects symlinks and Windows reparse points on both pre-open and opened-handle checks
+/// (`O_NOFOLLOW` on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` on Windows).
 struct InstanceLock {
     path: PathBuf,
     file: Option<File>,
 }
 
+fn reject_symlink_or_reparse(meta: &fs::Metadata, target: &Path) -> KraitResult<()> {
+    if meta.file_type().is_symlink() {
+        return Err(KraitError::SafetyViolation {
+            reason: LocalizedText::new("safety.protected_path")
+                .with_param("target", target.display().to_string()),
+        });
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(KraitError::SafetyViolation {
+                reason: LocalizedText::new("safety.protected_path")
+                    .with_param("target", target.display().to_string()),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl InstanceLock {
     fn acquire(data_dir: &Path) -> KraitResult<Self> {
-        fs::create_dir_all(data_dir)?;
+        if let Ok(dir_meta) = fs::symlink_metadata(data_dir) {
+            reject_symlink_or_reparse(&dir_meta, data_dir)?;
+            if !dir_meta.is_dir() {
+                return Err(KraitError::InvalidInput(format!(
+                    "daemon data_dir is not a directory: {}",
+                    data_dir.display()
+                )));
+            }
+        } else {
+            fs::create_dir_all(data_dir)?;
+        }
+
+        let dir_meta = fs::symlink_metadata(data_dir)?;
+        reject_symlink_or_reparse(&dir_meta, data_dir)?;
+
         let path = data_dir.join(LOCK_FILE_NAME);
 
         if let Ok(meta) = fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() {
-                return Err(KraitError::SafetyViolation {
-                    reason: LocalizedText::new("safety.protected_path")
-                        .with_param("target", path.display().to_string()),
-                });
-            }
+            reject_symlink_or_reparse(&meta, &path)?;
             if !meta.is_file() {
                 return Err(KraitError::InvalidInput(format!(
                     "daemon lock path is not a regular file: {}",
@@ -74,10 +110,24 @@ impl InstanceLock {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
 
         let mut file = opts.open(&path)?;
+        let open_meta = file.metadata()?;
+        reject_symlink_or_reparse(&open_meta, &path)?;
+        if !open_meta.is_file() {
+            return Err(KraitError::InvalidInput(format!(
+                "opened daemon lock path is not a regular file: {}",
+                path.display()
+            )));
+        }
+
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -207,6 +257,20 @@ impl KraitDaemon {
     ///
     /// Propagates IPC binding/serving errors or thread-spawn failures.
     pub fn run(self, shutdown: Arc<AtomicBool>) -> KraitResult<()> {
+        self.run_with_ready_hook(shutdown, || {})
+    }
+
+    /// Runs the daemon like [`Self::run`], invoking `on_ready` immediately after binding the
+    /// IPC server and spawning the background sampler thread (used by Windows SCM to report
+    /// `SERVICE_RUNNING` only once the daemon is ready to accept connections).
+    ///
+    /// # Errors
+    ///
+    /// Propagates IPC binding/serving errors or thread-spawn failures.
+    pub fn run_with_ready_hook<F>(self, shutdown: Arc<AtomicBool>, on_ready: F) -> KraitResult<()>
+    where
+        F: FnOnce(),
+    {
         let server = IpcServer::bind(&self.endpoint)?;
 
         let sampler_platform = self.platform.clone();
@@ -228,6 +292,8 @@ impl KraitDaemon {
                     idle_poll_interval,
                 );
             })?;
+
+        on_ready();
 
         let handler = Arc::new(DaemonIpcHandler {
             platform: self.platform,

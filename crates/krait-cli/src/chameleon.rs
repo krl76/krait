@@ -50,6 +50,48 @@ pub fn plan_chameleon_binary_name() -> String {
     candidate
 }
 
+/// Builds the forwarded CLI argument vector for `krait rescue --chameleon` re-execution.
+///
+/// Formats all value-bearing options using `--flag=value` syntax so paths starting with `-`
+/// (e.g., `-suspicious-dir`) are never misinterpreted as CLI flags by `clap`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_chameleon_rescue_args(
+    lang: &str,
+    json: bool,
+    target: Option<&Path>,
+    deep_processes: bool,
+    ram: bool,
+    elevate: bool,
+    data_dir: Option<&Path>,
+    endpoint: Option<&str>,
+) -> Vec<String> {
+    let mut forwarded = vec![format!("--lang={lang}")];
+    if json {
+        forwarded.push("--json".to_string());
+    }
+    forwarded.push("rescue".to_string());
+    if let Some(target_path) = target {
+        forwarded.push(format!("--target={}", target_path.to_string_lossy()));
+    }
+    if deep_processes {
+        forwarded.push("--deep-processes".to_string());
+    }
+    if ram {
+        forwarded.push("--ram".to_string());
+    }
+    if elevate {
+        forwarded.push("--elevate".to_string());
+    }
+    if let Some(dir) = data_dir {
+        forwarded.push(format!("--data-dir={}", dir.to_string_lossy()));
+    }
+    if let Some(ep) = endpoint {
+        forwarded.push(format!("--endpoint={ep}"));
+    }
+    forwarded
+}
+
 struct ChameleonTempDirGuard(PathBuf);
 
 impl ChameleonTempDirGuard {

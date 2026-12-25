@@ -2691,6 +2691,24 @@ pub fn render_macos_launchd_plist(daemon_binary: &Path) -> KraitResult<String> {
     ))
 }
 
+/// Renders the Windows Service Control Manager `binPath=` value for [`WINDOWS_SERVICE_NAME`].
+///
+/// Passes `--service` so `kraitd` registers with the Windows SCM dispatcher (`StartServiceCtrlDispatcherW`).
+pub fn render_windows_service_bin_path(daemon_binary: &Path) -> KraitResult<String> {
+    let raw = daemon_binary
+        .to_str()
+        .ok_or_else(|| KraitError::InvalidInput("daemon binary path must be valid UTF-8".into()))?;
+    if raw.trim().is_empty()
+        || raw.chars().any(char::is_control)
+        || raw.contains(['<', '>', '&', '"', '\'', '`', '$', ';', '|'])
+    {
+        return Err(KraitError::InvalidInput(
+            "daemon binary path contains forbidden service or control characters".into(),
+        ));
+    }
+    Ok(format!("\"{raw}\" --service"))
+}
+
 /// Renders the fixed-identity Linux systemd unit file for [`LINUX_SYSTEMD_UNIT`].
 pub fn render_linux_systemd_unit(daemon_binary: &Path) -> KraitResult<String> {
     let raw = daemon_binary

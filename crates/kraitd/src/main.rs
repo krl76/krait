@@ -3,10 +3,11 @@
 //! Strictly opt-in: never auto-started unless invoked explicitly in Session Mode
 //! (`--foreground`) or installed as an OS service (`--service`).
 //!
-//! Note on Windows Session 0 services: Win32 `GetLastInputInfo` is session-local, so
-//! interactive user idle tracking is only observable in user Session Mode (`--foreground`).
-//! System service mode runs the same headless IPC + timeline + elevation dispatcher loop
-//! safely without unsafe or panicking SCM stubs.
+//! On Windows, `--service` registers with the Windows Service Control Manager
+//! (`StartServiceCtrlDispatcherW` for `KraitGuard`) and cleanly falls back to
+//! direct console execution if invoked interactively (`ERROR_FAILED_SERVICE_CONTROLLER_CONNECT`).
+//! Note that Win32 `GetLastInputInfo` is session-local, so interactive idle tracking
+//! requires Session Mode (`--foreground`) on Windows.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use krait_common::guard::DaemonMode;
 use krait_ipc::transport::default_ipc_endpoint;
 use krait_platform::native_platform;
 use kraitd::KraitDaemon;
+use kraitd::os_runtime::ShutdownSignalGuard;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -26,11 +28,11 @@ use kraitd::KraitDaemon;
     about = "Opt-in local-first background guard daemon for Krait"
 )]
 struct DaemonCli {
-    /// Run in foreground (Session mode, launchd/systemd/Windows service wrapper, or testing).
+    /// Run in foreground (Session mode, launchd/systemd wrapper, or testing).
     #[arg(long = "foreground", conflicts_with = "service")]
     foreground: bool,
 
-    /// Run in OS background service mode.
+    /// Run in OS background service mode (registers with Windows SCM when started by SCM).
     #[arg(long = "service", conflicts_with = "foreground")]
     service: bool,
 
@@ -49,6 +51,22 @@ fn main() -> anyhow::Result<()> {
     let endpoint = args
         .endpoint
         .unwrap_or_else(|| default_ipc_endpoint(&data_dir));
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    #[cfg(windows)]
+    if args.service {
+        use kraitd::os_runtime::windows_scm::{WindowsServiceOutcome, run_windows_service};
+        match run_windows_service(data_dir.clone(), endpoint.clone(), Arc::clone(&shutdown))? {
+            WindowsServiceOutcome::Completed => return Ok(()),
+            WindowsServiceOutcome::NotStartedByScm => {
+                // Direct console invocation with --service: fall back cleanly below.
+            }
+        }
+    }
+
+    let _signal_guard = ShutdownSignalGuard::install(Arc::clone(&shutdown))
+        .context("failed to install OS termination signal handler")?;
+
     let mode = if args.service {
         DaemonMode::SystemService
     } else {
@@ -59,7 +77,6 @@ fn main() -> anyhow::Result<()> {
     let daemon = KraitDaemon::new(platform, data_dir, endpoint, mode)
         .context("failed to initialize kraitd")?;
 
-    let shutdown = Arc::new(AtomicBool::new(false));
     daemon.run(shutdown).context("kraitd exited with error")
 }
 

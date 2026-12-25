@@ -24,9 +24,9 @@ use krait_platform::parsers::{
     parse_smartctl_json, parse_spctl_and_csrutil, parse_systemd_inhibit, parse_windows_sc_query,
     parse_xdg_desktop_entry, parse_xprintidle_ms, remove_hosts_hijack_line,
     remove_ld_so_preload_entry, render_linux_systemd_unit, render_macos_launchd_plist,
-    resolve_defender_exclusion_categories, update_xdg_desktop_enabled, validate_daemon_binary_path,
-    validate_scheduled_task_uri, validate_startup_file_in_roots, validate_startup_label,
-    validate_systemd_unit_name,
+    render_windows_service_bin_path, resolve_defender_exclusion_categories,
+    update_xdg_desktop_enabled, validate_daemon_binary_path, validate_scheduled_task_uri,
+    validate_startup_file_in_roots, validate_startup_label, validate_systemd_unit_name,
 };
 
 #[test]
@@ -1676,6 +1676,15 @@ fn test_wave3a_auxiliary_parsers_service_manifest_validation_and_native_smoke() 
     let unit = render_linux_systemd_unit(Path::new("/usr/lib/krait/kraitd")).expect("valid unit");
     assert!(unit.contains(LINUX_SYSTEMD_UNIT));
     assert!(unit.contains("--foreground"));
+
+    let win_bin_path =
+        render_windows_service_bin_path(Path::new(r"C:\Program Files\Krait\kraitd.exe"))
+            .expect("valid windows service binPath");
+    assert_eq!(
+        win_bin_path,
+        r#""C:\Program Files\Krait\kraitd.exe" --service"#
+    );
+    assert!(render_windows_service_bin_path(Path::new(r#"C:\bad"path\kraitd.exe"#)).is_err());
 
     // Native host smoke checks: idle, gpu, tamper audit, and service status must not panic.
     let platform = native_platform();
