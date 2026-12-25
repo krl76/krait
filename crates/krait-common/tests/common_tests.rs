@@ -6,6 +6,12 @@ use krait_common::elevation::{
     ElevatedRequest, ElevatedResponse, extract_startup_folder_new_path, map_elevated_error,
 };
 use krait_common::error::KraitError;
+use krait_common::guard::{
+    AtomicRemediationPlan, AtomicRemediationReport, AtomicRemediationStep, AtomicRemediationTarget,
+    DaemonMode, DaemonStatus, GpuMetrics, GuardSettings, IdleTrapFinding, ServiceAction,
+    SmartProfile, TamperFinding, TamperKind, TamperRepairResult, TamperSeverity,
+    TimelineProcessEntry, TimelineSample, TimelineSpike,
+};
 use krait_common::i18n::{LocaleCode, LocalizedText};
 use krait_common::models::{
     AppSettings, CleanupActionMode, CleanupSummary, ProcessControlAction, ThemeMode,
@@ -405,6 +411,17 @@ fn test_all_four_locales_have_identical_keys() {
                 "security.guard_toggle_label",
                 "security.cloud_toggle_label",
                 "error.not_implemented",
+                "security.layer_idle_trap",
+                "profile.standard",
+                "profile.afk_guard",
+                "profile.focus_game",
+                "guard.mode_off",
+                "guard.uninstall_service",
+                "processes.tab_timeline",
+                "timeline.title",
+                "security.tab_tamper",
+                "tamper.title",
+                "atomic.modal_title",
             ] {
                 assert!(
                     keys.contains(required_key),
@@ -932,4 +949,368 @@ fn test_map_elevated_error_preserves_codes_without_leaking_keys() {
         None
     );
     assert_eq!(extract_startup_folder_new_path("not json"), None);
+}
+
+#[test]
+fn test_guard_settings_defaults_zero_background_and_roundtrip() {
+    let defaults = GuardSettings::default();
+    assert_eq!(defaults.daemon_mode, DaemonMode::Off);
+    assert_eq!(defaults.active_profile, SmartProfile::Standard);
+    assert!(defaults.idle_trap_enabled);
+    assert_eq!(defaults.idle_threshold_secs, 120);
+    assert!((defaults.idle_cpu_threshold - 60.0).abs() < f32::EPSILON);
+    assert!((defaults.idle_gpu_threshold - 50.0).abs() < f32::EPSILON);
+    assert!(!defaults.focus_throttle_hogs);
+
+    // Verify all Wave 3A DTO types serialize/deserialize cleanly.
+    let status = DaemonStatus {
+        mode: DaemonMode::Off,
+        running: false,
+        service_installed: false,
+        pid: None,
+        profile: SmartProfile::default(),
+        ipc_endpoint: r"\\.\pipe\kraitd-test".to_string(),
+        uptime_secs: 0,
+    };
+    let status_rt: DaemonStatus =
+        serde_json::from_str(&serde_json::to_string(&status).expect("ser status"))
+            .expect("de status");
+    assert_eq!(status_rt, status);
+
+    let gpu = GpuMetrics {
+        name: "Test GPU".to_string(),
+        vendor: "NVIDIA".to_string(),
+        utilization_percent: Some(42.5),
+        memory_used_bytes: Some(1024),
+        memory_total_bytes: Some(8192),
+        temperature_celsius: Some(61),
+    };
+    let gpu_rt: GpuMetrics =
+        serde_json::from_str(&serde_json::to_string(&gpu).expect("ser gpu")).expect("de gpu");
+    assert_eq!(gpu_rt, gpu);
+
+    let spike = TimelineSpike {
+        start_unix_secs: 1000,
+        end_unix_secs: 1180,
+        peak_cpu_percent: 91.5,
+        peak_gpu_percent: Some(74.0),
+        peak_disk_write_bytes_per_sec: 12_000_000,
+        primary_process_name: "worker.exe".to_string(),
+        primary_pid: 4242,
+        during_idle: true,
+        summary: LocalizedText::new("timeline.spike_summary_idle_cpu")
+            .with_param("process", "worker.exe")
+            .with_param("cpu", "91.5")
+            .with_param("duration", "3m"),
+    };
+    let spike_rt: TimelineSpike =
+        serde_json::from_str(&serde_json::to_string(&spike).expect("ser spike")).expect("de spike");
+    assert_eq!(spike_rt, spike);
+
+    let plan = AtomicRemediationPlan {
+        root_pid: 4242,
+        process_tree: vec![AtomicRemediationTarget {
+            pid: 4242,
+            name: "watchdog.exe".to_string(),
+            exe_path: Some(PathBuf::from("/tmp/watchdog.exe")),
+        }],
+        matching_startup_entries: Vec::new(),
+        binaries_to_quarantine: vec![PathBuf::from("/tmp/watchdog.exe")],
+    };
+    let plan_rt: AtomicRemediationPlan =
+        serde_json::from_str(&serde_json::to_string(&plan).expect("ser plan")).expect("de plan");
+    assert_eq!(plan_rt, plan);
+
+    let report = AtomicRemediationReport {
+        steps_executed: vec![
+            AtomicRemediationStep::FreezeTree,
+            AtomicRemediationStep::RemovePersistence,
+            AtomicRemediationStep::QuarantineBinaries,
+            AtomicRemediationStep::TerminateTree,
+            AtomicRemediationStep::AuditTampering,
+        ],
+        frozen_pids: vec![4242],
+        disabled_startup_ids: vec!["s-1".to_string()],
+        quarantined_ids: vec!["q-1".to_string()],
+        terminated_pids: vec![4242],
+        tamper_findings: vec![TamperFinding {
+            id: "t-1".to_string(),
+            kind: TamperKind::HostsHijack,
+            severity: TamperSeverity::Critical,
+            target: "0.0.0.0 virustotal.com".to_string(),
+            repairable: true,
+            summary: LocalizedText::new("tamper.hosts_hijack")
+                .with_param("domain", "virustotal.com")
+                .with_param("ip", "0.0.0.0"),
+            technical_detail: "line 42".to_string(),
+        }],
+        warnings: Vec::new(),
+    };
+    let report_rt: AtomicRemediationReport =
+        serde_json::from_str(&serde_json::to_string(&report).expect("ser report"))
+            .expect("de report");
+    assert_eq!(report_rt, report);
+
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let db_path = dir.path().join("guard_settings.db");
+
+    let custom = GuardSettings {
+        daemon_mode: DaemonMode::Session,
+        active_profile: SmartProfile::AfkGuard,
+        idle_trap_enabled: false,
+        idle_threshold_secs: 60,
+        idle_cpu_threshold: 55.5,
+        idle_gpu_threshold: 45.0,
+        focus_throttle_hogs: true,
+    };
+
+    {
+        let store = LocalStore::open(&db_path).expect("open store");
+        assert_eq!(
+            store.load_guard_settings().expect("load default guard"),
+            defaults
+        );
+        store
+            .save_guard_settings(&custom)
+            .expect("save custom guard");
+    }
+
+    let reopened = LocalStore::open(&db_path).expect("reopen store");
+    assert_eq!(
+        reopened.load_guard_settings().expect("reload guard"),
+        custom
+    );
+}
+
+#[test]
+fn test_timeline_ring_buffer_prunes_beyond_24h_and_1440_cap() {
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let db_path = dir.path().join("timeline.db");
+    let store = LocalStore::open(&db_path).expect("open store");
+
+    let base_ts: i64 = 1_800_000_000;
+    let make_sample = |ts: i64, cpu: f32| TimelineSample {
+        timestamp_unix_secs: ts,
+        cpu_percent: cpu,
+        memory_used_bytes: 4_000_000_000,
+        memory_total_bytes: 16_000_000_000,
+        disk_write_bytes_per_sec: 1_024_000,
+        gpu_utilization_percent: Some(15.0),
+        user_idle_secs: 30,
+        top_processes: vec![TimelineProcessEntry {
+            pid: 1001,
+            name: "app.exe".to_string(),
+            cpu_percent: cpu,
+            memory_bytes: 512_000_000,
+            disk_write_bytes_per_sec: 512_000,
+        }],
+    };
+
+    // Insert samples older than 24h relative to base_ts.
+    store
+        .insert_timeline_sample(&make_sample(base_ts - 90_000, 10.0))
+        .expect("insert old sample 1");
+    store
+        .insert_timeline_sample(&make_sample(base_ts - 86_401, 11.0))
+        .expect("insert old sample 2");
+
+    // Insert 1,460 samples spaced 10s apart (all within 24h of the final sample).
+    let total_recent: i64 = 1_460;
+    for i in 0..total_recent {
+        let ts = base_ts + i * 10;
+        let cpu = (i % 100) as f32;
+        store
+            .insert_timeline_sample(&make_sample(ts, cpu))
+            .expect("insert recent sample");
+    }
+
+    let all = store
+        .list_timeline_samples(0)
+        .expect("list all retained timeline samples");
+    assert_eq!(all.len(), 1_440, "ring buffer must cap at 1,440 rows");
+
+    // Verify strictly ascending timestamp order and that old (>24h) + earliest 20 overflow samples were pruned.
+    let expected_first_ts = base_ts + (total_recent - 1_440) * 10;
+    let expected_last_ts = base_ts + (total_recent - 1) * 10;
+    assert_eq!(
+        all.first().map(|s| s.timestamp_unix_secs),
+        Some(expected_first_ts)
+    );
+    assert_eq!(
+        all.last().map(|s| s.timestamp_unix_secs),
+        Some(expected_last_ts)
+    );
+    for window in all.windows(2) {
+        assert!(
+            window[0].timestamp_unix_secs <= window[1].timestamp_unix_secs,
+            "samples must be returned in ascending timestamp order"
+        );
+    }
+
+    // Verify 24h pruning when a sample arrives >24h later.
+    let much_later_ts = expected_last_ts + 86_400 + 60;
+    store
+        .insert_timeline_sample(&make_sample(much_later_ts, 25.0))
+        .expect("insert sample 24h+ later");
+    let after_prune = store
+        .list_timeline_samples(0)
+        .expect("list after 24h prune");
+    assert_eq!(after_prune.len(), 1);
+    assert_eq!(after_prune[0].timestamp_unix_secs, much_later_ts);
+    assert_eq!(after_prune[0].top_processes.len(), 1);
+    assert_eq!(after_prune[0].top_processes[0].name, "app.exe");
+
+    // Verify `since_unix_secs` filter.
+    let none_after = store
+        .list_timeline_samples(much_later_ts + 1)
+        .expect("list after cutoff");
+    assert!(none_after.is_empty());
+}
+
+#[test]
+fn test_idle_trap_findings_store_roundtrip_and_cap() {
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let db_path = dir.path().join("idle_trap.db");
+    let store = LocalStore::open(&db_path).expect("open store");
+
+    let make_finding = |idx: usize| IdleTrapFinding {
+        id: format!("idle-{idx:04}"),
+        pid: 5000 + u32::try_from(idx).expect("idx fits u32"),
+        process_name: format!("stealth_{idx}.exe"),
+        exe_path: Some(PathBuf::from(format!("/tmp/stealth_{idx}.exe"))),
+        cmdline: vec!["--donate-level=0".to_string()],
+        parent_pid: Some(1234),
+        sha256: Some("ab".repeat(32)),
+        idle_secs_before_drop: 180,
+        peak_cpu_percent: 88.0,
+        peak_gpu_percent: Some(64.0),
+        post_input_cpu_percent: 2.0,
+        drop_percent: 97.7,
+        drop_latency_secs: 2,
+        ram_matches: vec![RamRuleMatch {
+            rule_name: "krait_miner_stratum".to_string(),
+            severity_weight: 85,
+            region_address: 0x0040_0000,
+            region_size: 4096,
+        }],
+        detected_unix_secs: 1_800_000_000 + i64::try_from(idx).expect("idx fits i64") * 10,
+        score: 90,
+        verdict: VerdictKind::Malicious,
+        evidence: vec![EvidenceItem {
+            layer: DetectionLayer::IdleTrap,
+            weight: 65,
+            summary: LocalizedText::new("evidence.idle_trap_evasion")
+                .with_param("peak_cpu", "88.0")
+                .with_param("idle_secs", "180")
+                .with_param("drop_percent", "97.7")
+                .with_param("latency_secs", "2"),
+            technical_detail: "evasion detected".to_string(),
+        }],
+    };
+
+    for i in 0..215 {
+        store
+            .insert_idle_trap_finding(&make_finding(i))
+            .expect("insert idle trap finding");
+    }
+
+    let all = store
+        .list_idle_trap_findings(500)
+        .expect("list capped idle trap findings");
+    assert_eq!(all.len(), 200, "idle_trap_findings must cap at 200 rows");
+    assert_eq!(all[0], make_finding(214));
+    assert_eq!(all[199], make_finding(15));
+
+    // Descending detected timestamp order.
+    for window in all.windows(2) {
+        assert!(window[0].detected_unix_secs >= window[1].detected_unix_secs);
+    }
+
+    // Respect explicit limit smaller than cap.
+    let top5 = store
+        .list_idle_trap_findings(5)
+        .expect("list top 5 findings");
+    assert_eq!(top5.len(), 5);
+    assert_eq!(top5[0].id, "idle-0214");
+    assert_eq!(top5[4].id, "idle-0210");
+
+    // Score > 100 must be rejected.
+    let mut bad = make_finding(999);
+    bad.score = 101;
+    assert!(matches!(
+        store.insert_idle_trap_finding(&bad),
+        Err(KraitError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn test_elevated_service_and_tamper_strict_serde() {
+    let svc_req = ElevatedRequest::ManageDaemonService {
+        action: ServiceAction::InstallAndStart,
+    };
+    let svc_json = serde_json::to_string(&svc_req).expect("serialize ManageDaemonService");
+    let svc_rt: ElevatedRequest =
+        serde_json::from_str(&svc_json).expect("deserialize ManageDaemonService");
+    assert_eq!(svc_rt, svc_req);
+
+    let stop_req = ElevatedRequest::ManageDaemonService {
+        action: ServiceAction::StopAndUninstall,
+    };
+    let stop_rt: ElevatedRequest =
+        serde_json::from_str(&serde_json::to_string(&stop_req).expect("ser stop"))
+            .expect("de stop");
+    assert_eq!(stop_rt, stop_req);
+
+    let tamper_req = ElevatedRequest::RepairTampering {
+        kind: TamperKind::HostsHijack,
+        target: "0.0.0.0 virustotal.com".to_string(),
+    };
+    let tamper_json = serde_json::to_string(&tamper_req).expect("serialize RepairTampering");
+    let tamper_rt: ElevatedRequest =
+        serde_json::from_str(&tamper_json).expect("deserialize RepairTampering");
+    assert_eq!(tamper_rt, tamper_req);
+
+    let svc_resp = ElevatedResponse::ServiceManaged {
+        installed: true,
+        running: true,
+    };
+    let svc_resp_rt: ElevatedResponse =
+        serde_json::from_str(&serde_json::to_string(&svc_resp).expect("ser svc_resp"))
+            .expect("de svc_resp");
+    assert_eq!(svc_resp_rt, svc_resp);
+
+    let tamper_resp = ElevatedResponse::TamperingRepaired {
+        result: TamperRepairResult {
+            finding_id: "t-hosts-1".to_string(),
+            repaired: true,
+            detail: LocalizedText::new("tamper.repaired_hosts_line"),
+        },
+    };
+    let tamper_resp_rt: ElevatedResponse =
+        serde_json::from_str(&serde_json::to_string(&tamper_resp).expect("ser tamper_resp"))
+            .expect("de tamper_resp");
+    assert_eq!(tamper_resp_rt, tamper_resp);
+
+    let bad_requests = [
+        // Unknown field (e.g. trying to inject an arbitrary binary path!)
+        r#"{"type":"ManageDaemonService","action":"InstallAndStart","binary_path":"/tmp/evil"}"#,
+        // Duplicate key
+        r#"{"type":"ManageDaemonService","action":"InstallAndStart","action":"StopAndUninstall"}"#,
+        // Missing action
+        r#"{"type":"ManageDaemonService"}"#,
+        // Invalid action
+        r#"{"type":"ManageDaemonService","action":"RunArbitrary"}"#,
+        // Unknown field on RepairTampering
+        r#"{"type":"RepairTampering","kind":"HostsHijack","target":"0.0.0.0 virustotal.com","extra":true}"#,
+        // Duplicate key on RepairTampering
+        r#"{"type":"RepairTampering","kind":"HostsHijack","target":"a","target":"b"}"#,
+        // Missing target
+        r#"{"type":"RepairTampering","kind":"HostsHijack"}"#,
+    ];
+    for bad in bad_requests {
+        assert!(
+            serde_json::from_str::<ElevatedRequest>(bad).is_err(),
+            "expected invalid Wave 3A elevated request to be rejected: {bad}"
+        );
+    }
 }

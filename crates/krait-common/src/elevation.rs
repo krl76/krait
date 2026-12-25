@@ -8,6 +8,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::KraitError;
+use crate::guard::{ServiceAction, TamperKind, TamperRepairResult};
 use crate::i18n::LocalizedText;
 use crate::models::{ProcessControlAction, SleepBlocker, SmartHealth, StartupEntry};
 use crate::security::RamRuleMatch;
@@ -36,6 +37,26 @@ pub enum ElevatedRequest {
         max_region_bytes: usize,
         max_total_bytes: usize,
     },
+    ManageDaemonService {
+        action: ServiceAction,
+    },
+    RepairTampering {
+        kind: TamperKind,
+        target: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawManageDaemonService {
+    action: ServiceAction,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRepairTampering {
+    kind: TamperKind,
+    target: String,
 }
 
 #[derive(Deserialize)]
@@ -143,6 +164,25 @@ impl<'de> Deserialize<'de> for ElevatedRequest {
                             max_total_bytes: raw.max_total_bytes,
                         })
                     }
+                    "ManageDaemonService" => {
+                        let map: serde_json::Map<String, serde_json::Value> =
+                            fields.into_iter().collect();
+                        let raw: RawManageDaemonService =
+                            serde_json::from_value(serde_json::Value::Object(map))
+                                .map_err(de::Error::custom)?;
+                        Ok(ElevatedRequest::ManageDaemonService { action: raw.action })
+                    }
+                    "RepairTampering" => {
+                        let map: serde_json::Map<String, serde_json::Value> =
+                            fields.into_iter().collect();
+                        let raw: RawRepairTampering =
+                            serde_json::from_value(serde_json::Value::Object(map))
+                                .map_err(de::Error::custom)?;
+                        Ok(ElevatedRequest::RepairTampering {
+                            kind: raw.kind,
+                            target: raw.target,
+                        })
+                    }
                     other => Err(de::Error::unknown_variant(
                         other,
                         &[
@@ -151,6 +191,8 @@ impl<'de> Deserialize<'de> for ElevatedRequest {
                             "SetStartupEnabled",
                             "ControlProcess",
                             "ScanProcessMemory",
+                            "ManageDaemonService",
+                            "RepairTampering",
                         ],
                     )),
                 }
@@ -180,6 +222,13 @@ pub enum ElevatedResponse {
         matches: Vec<RamRuleMatch>,
         scanned_bytes: u64,
         regions_scanned: u32,
+    },
+    ServiceManaged {
+        installed: bool,
+        running: bool,
+    },
+    TamperingRepaired {
+        result: TamperRepairResult,
     },
     Error {
         code: String,

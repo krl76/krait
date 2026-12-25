@@ -2,6 +2,7 @@
 
 pub mod elevation;
 pub mod error;
+pub mod guard;
 pub mod i18n;
 pub mod models;
 pub mod safety;

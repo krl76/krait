@@ -107,6 +107,12 @@ pub fn handle_request(req: ElevatedRequest, platform: &PlatformBundle) -> Elevat
             max_region_bytes,
             max_total_bytes,
         } => handle_scan_process_memory(pid, &name, max_region_bytes, max_total_bytes, platform),
+        ElevatedRequest::ManageDaemonService { .. } | ElevatedRequest::RepairTampering { .. } => {
+            ElevatedResponse::Error {
+                code: "not_implemented".to_string(),
+                message: LocalizedText::new("error.not_implemented"),
+            }
+        }
     }
 }
 

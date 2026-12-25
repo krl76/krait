@@ -124,6 +124,7 @@ pub enum DetectionLayer {
     ProcessRam,
     TrustGuard,
     CloudHash,
+    IdleTrap,
 }
 
 /// Single explainable signal contributing to a [`ThreatVerdict`].

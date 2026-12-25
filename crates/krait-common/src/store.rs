@@ -7,6 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{KraitError, KraitResult};
+use crate::guard::{
+    DaemonMode, GuardSettings, IdleTrapFinding, SmartProfile, TimelineProcessEntry, TimelineSample,
+};
 use crate::i18n::LocalizedText;
 use crate::models::{AppSettings, CleanupActionMode, CleanupHistoryEntry, CleanupSummary};
 use crate::security::{
@@ -14,6 +17,9 @@ use crate::security::{
 };
 
 const SETTINGS_KEY: &str = "app_settings";
+const TIMELINE_WINDOW_SECS: i64 = 24 * 60 * 60;
+const TIMELINE_MAX_ROWS: i64 = 1_440;
+const IDLE_TRAP_MAX_ROWS: i64 = 200;
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS settings (
@@ -72,6 +78,37 @@ CREATE TABLE IF NOT EXISTS security_settings (
     malwarebazaar_enabled INTEGER NOT NULL,
     virustotal_api_key_configured INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS guard_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    daemon_mode TEXT NOT NULL,
+    active_profile TEXT NOT NULL,
+    idle_trap_enabled INTEGER NOT NULL,
+    idle_threshold_secs INTEGER NOT NULL,
+    idle_cpu_threshold REAL NOT NULL,
+    idle_gpu_threshold REAL NOT NULL,
+    focus_throttle_hogs INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS timeline_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp_unix_secs INTEGER NOT NULL,
+    cpu_percent REAL NOT NULL,
+    memory_used_bytes INTEGER NOT NULL,
+    memory_total_bytes INTEGER NOT NULL,
+    disk_write_bytes_per_sec INTEGER NOT NULL,
+    gpu_utilization_percent REAL,
+    user_idle_secs INTEGER NOT NULL,
+    top_processes_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_timeline_samples_ts
+    ON timeline_samples (timestamp_unix_secs);
+CREATE TABLE IF NOT EXISTS idle_trap_findings (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    detected_unix_secs INTEGER NOT NULL,
+    finding_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_idle_trap_findings_detected
+    ON idle_trap_findings (detected_unix_secs DESC, seq DESC);
 ";
 
 /// Persistent local-only SQLite store configured with WAL mode and foreign keys.
@@ -98,8 +135,10 @@ impl LocalStore {
         let _mode: String = conn
             .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
             .map_err(store_err)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
-            .map_err(store_err)?;
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(store_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(store_err)?;
 
         Ok(Self { conn })
@@ -732,6 +771,302 @@ impl LocalStore {
             .map_err(store_err)?;
         Ok(())
     }
+
+    /// Loads persisted Wave 3A background guard settings or returns [`GuardSettings::default`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KraitError::Store`] if the query fails or stored values are malformed.
+    pub fn load_guard_settings(&self) -> KraitResult<GuardSettings> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT daemon_mode, active_profile, idle_trap_enabled, idle_threshold_secs,
+                        idle_cpu_threshold, idle_gpu_threshold, focus_throttle_hogs
+                 FROM guard_settings
+                 WHERE id = 1;",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, f64>(4)?,
+                        row.get::<_, f64>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(store_err)?;
+
+        match row {
+            None => Ok(GuardSettings::default()),
+            Some((mode_raw, profile_raw, enabled, idle_secs, cpu_thr, gpu_thr, throttle)) => {
+                Ok(GuardSettings {
+                    daemon_mode: daemon_mode_from_str(&mode_raw)?,
+                    active_profile: smart_profile_from_str(&profile_raw)?,
+                    idle_trap_enabled: i64_to_bool(enabled)?,
+                    idle_threshold_secs: i64_to_u64(idle_secs)?,
+                    idle_cpu_threshold: f64_to_f32(cpu_thr)?,
+                    idle_gpu_threshold: f64_to_f32(gpu_thr)?,
+                    focus_throttle_hogs: i64_to_bool(throttle)?,
+                })
+            }
+        }
+    }
+
+    /// Persists Wave 3A background guard settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KraitError::InvalidInput`] if thresholds are non-finite, or [`KraitError::Store`]
+    /// if a counter overflows `i64` or the upsert fails.
+    pub fn save_guard_settings(&self, settings: &GuardSettings) -> KraitResult<()> {
+        if !settings.idle_cpu_threshold.is_finite() || !settings.idle_gpu_threshold.is_finite() {
+            return Err(KraitError::InvalidInput(
+                "guard threshold percentages must be finite".to_string(),
+            ));
+        }
+        self.conn
+            .execute(
+                "INSERT INTO guard_settings
+                 (id, daemon_mode, active_profile, idle_trap_enabled, idle_threshold_secs,
+                  idle_cpu_threshold, idle_gpu_threshold, focus_throttle_hogs)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                     daemon_mode = excluded.daemon_mode,
+                     active_profile = excluded.active_profile,
+                     idle_trap_enabled = excluded.idle_trap_enabled,
+                     idle_threshold_secs = excluded.idle_threshold_secs,
+                     idle_cpu_threshold = excluded.idle_cpu_threshold,
+                     idle_gpu_threshold = excluded.idle_gpu_threshold,
+                     focus_throttle_hogs = excluded.focus_throttle_hogs;",
+                params![
+                    daemon_mode_to_str(settings.daemon_mode),
+                    smart_profile_to_str(settings.active_profile),
+                    i64::from(settings.idle_trap_enabled),
+                    u64_to_i64(settings.idle_threshold_secs)?,
+                    f64::from(settings.idle_cpu_threshold),
+                    f64::from(settings.idle_gpu_threshold),
+                    i64::from(settings.focus_throttle_hogs),
+                ],
+            )
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Inserts a 24h performance timeline sample, auto-pruning samples older than 24h
+    /// relative to `sample.timestamp_unix_secs` and capping the ring buffer at `1_440` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KraitError::InvalidInput`] if floating-point metrics are non-finite, or
+    /// [`KraitError::Store`] if serialization or SQLite statements fail.
+    pub fn insert_timeline_sample(&self, sample: &TimelineSample) -> KraitResult<()> {
+        if !sample.cpu_percent.is_finite()
+            || sample
+                .gpu_utilization_percent
+                .is_some_and(|v| !v.is_finite())
+            || sample
+                .top_processes
+                .iter()
+                .any(|proc_entry| !proc_entry.cpu_percent.is_finite())
+        {
+            return Err(KraitError::InvalidInput(
+                "timeline sample percentages must be finite".to_string(),
+            ));
+        }
+        let top_processes_json = serde_json::to_string(&sample.top_processes).map_err(store_err)?;
+        let cutoff = sample
+            .timestamp_unix_secs
+            .saturating_sub(TIMELINE_WINDOW_SECS);
+        let mem_used = u64_to_i64(sample.memory_used_bytes)?;
+        let mem_total = u64_to_i64(sample.memory_total_bytes)?;
+        let disk_bps = u64_to_i64(sample.disk_write_bytes_per_sec)?;
+        let idle_secs = u64_to_i64(sample.user_idle_secs)?;
+        let gpu_util = sample.gpu_utilization_percent.map(f64::from);
+
+        let tx = self.conn.unchecked_transaction().map_err(store_err)?;
+        tx.execute(
+            "INSERT INTO timeline_samples
+             (timestamp_unix_secs, cpu_percent, memory_used_bytes, memory_total_bytes,
+              disk_write_bytes_per_sec, gpu_utilization_percent, user_idle_secs, top_processes_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+            params![
+                sample.timestamp_unix_secs,
+                f64::from(sample.cpu_percent),
+                mem_used,
+                mem_total,
+                disk_bps,
+                gpu_util,
+                idle_secs,
+                top_processes_json,
+            ],
+        )
+        .map_err(store_err)?;
+        tx.execute(
+            "DELETE FROM timeline_samples WHERE timestamp_unix_secs < ?1;",
+            params![cutoff],
+        )
+        .map_err(store_err)?;
+        tx.execute(
+            "DELETE FROM timeline_samples
+             WHERE id NOT IN (
+                 SELECT id FROM timeline_samples
+                 ORDER BY timestamp_unix_secs DESC, id DESC
+                 LIMIT ?1
+             );",
+            params![TIMELINE_MAX_ROWS],
+        )
+        .map_err(store_err)?;
+        tx.commit().map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Lists retained timeline samples with `timestamp_unix_secs >= since_unix_secs`
+    /// in ascending timestamp order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KraitError::Store`] if the query fails or a stored row is malformed.
+    pub fn list_timeline_samples(&self, since_unix_secs: i64) -> KraitResult<Vec<TimelineSample>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT timestamp_unix_secs, cpu_percent, memory_used_bytes, memory_total_bytes,
+                        disk_write_bytes_per_sec, gpu_utilization_percent, user_idle_secs,
+                        top_processes_json
+                 FROM timeline_samples
+                 WHERE timestamp_unix_secs >= ?1
+                 ORDER BY timestamp_unix_secs ASC, id ASC;",
+            )
+            .map_err(store_err)?;
+
+        let rows = stmt
+            .query_map(params![since_unix_secs], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, f64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<f64>>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })
+            .map_err(store_err)?;
+
+        let mut samples = Vec::new();
+        for row in rows {
+            let (
+                timestamp_unix_secs,
+                cpu_raw,
+                mem_used_raw,
+                mem_total_raw,
+                disk_bps_raw,
+                gpu_raw,
+                idle_raw,
+                top_json,
+            ) = row.map_err(store_err)?;
+            let top_processes: Vec<TimelineProcessEntry> =
+                serde_json::from_str(&top_json).map_err(store_err)?;
+            samples.push(TimelineSample {
+                timestamp_unix_secs,
+                cpu_percent: f64_to_f32(cpu_raw)?,
+                memory_used_bytes: i64_to_u64(mem_used_raw)?,
+                memory_total_bytes: i64_to_u64(mem_total_raw)?,
+                disk_write_bytes_per_sec: i64_to_u64(disk_bps_raw)?,
+                gpu_utilization_percent: gpu_raw.map(f64_to_f32).transpose()?,
+                user_idle_secs: i64_to_u64(idle_raw)?,
+                top_processes,
+            });
+        }
+        Ok(samples)
+    }
+
+    /// Inserts or updates an [`IdleTrapFinding`] and caps the table at the latest `200` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KraitError::InvalidInput`] if `score > 100` or float metrics are non-finite,
+    /// or [`KraitError::Store`] if serialization or SQLite statements fail.
+    pub fn insert_idle_trap_finding(&self, finding: &IdleTrapFinding) -> KraitResult<()> {
+        if finding.id.trim().is_empty() {
+            return Err(KraitError::InvalidInput(
+                "idle trap finding id must not be empty".to_string(),
+            ));
+        }
+        if finding.score > 100 {
+            return Err(KraitError::InvalidInput(format!(
+                "idle trap finding score must be in 0..=100, got {}",
+                finding.score
+            )));
+        }
+        if !finding.peak_cpu_percent.is_finite()
+            || !finding.post_input_cpu_percent.is_finite()
+            || !finding.drop_percent.is_finite()
+            || finding.peak_gpu_percent.is_some_and(|v| !v.is_finite())
+        {
+            return Err(KraitError::InvalidInput(
+                "idle trap finding percentages must be finite".to_string(),
+            ));
+        }
+        let finding_json = serde_json::to_string(finding).map_err(store_err)?;
+        let tx = self.conn.unchecked_transaction().map_err(store_err)?;
+        tx.execute(
+            "INSERT INTO idle_trap_findings (id, detected_unix_secs, finding_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+                 detected_unix_secs = excluded.detected_unix_secs,
+                 finding_json = excluded.finding_json;",
+            params![finding.id, finding.detected_unix_secs, finding_json],
+        )
+        .map_err(store_err)?;
+        tx.execute(
+            "DELETE FROM idle_trap_findings
+             WHERE seq NOT IN (
+                 SELECT seq FROM idle_trap_findings
+                 ORDER BY detected_unix_secs DESC, seq DESC
+                 LIMIT ?1
+             );",
+            params![IDLE_TRAP_MAX_ROWS],
+        )
+        .map_err(store_err)?;
+        tx.commit().map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Lists up to `limit` stored Idle-Trap findings in descending detection timestamp order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KraitError::Store`] if the query fails or stored JSON is malformed.
+    pub fn list_idle_trap_findings(&self, limit: usize) -> KraitResult<Vec<IdleTrapFinding>> {
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT finding_json
+                 FROM idle_trap_findings
+                 ORDER BY detected_unix_secs DESC, seq DESC
+                 LIMIT ?1;",
+            )
+            .map_err(store_err)?;
+
+        let rows = stmt
+            .query_map(params![sql_limit], |row| row.get::<_, String>(0))
+            .map_err(store_err)?;
+
+        let mut findings = Vec::new();
+        for row in rows {
+            let json = row.map_err(store_err)?;
+            findings.push(serde_json::from_str(&json).map_err(store_err)?);
+        }
+        Ok(findings)
+    }
 }
 
 fn store_err(err: impl std::fmt::Display) -> KraitError {
@@ -819,6 +1154,54 @@ fn i64_to_bool(raw: i64) -> KraitResult<bool> {
         other => Err(KraitError::Store(format!(
             "invalid stored boolean integer: {other}"
         ))),
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn f64_to_f32(raw: f64) -> KraitResult<f32> {
+    if !raw.is_finite() {
+        return Err(KraitError::Store(format!("non-finite stored float: {raw}")));
+    }
+    let narrowed = raw as f32;
+    if !narrowed.is_finite() {
+        return Err(KraitError::Store(format!(
+            "stored float out of f32 range: {raw}"
+        )));
+    }
+    Ok(narrowed)
+}
+
+const fn daemon_mode_to_str(mode: DaemonMode) -> &'static str {
+    match mode {
+        DaemonMode::Off => "off",
+        DaemonMode::Session => "session",
+        DaemonMode::SystemService => "system_service",
+    }
+}
+
+fn daemon_mode_from_str(raw: &str) -> KraitResult<DaemonMode> {
+    match raw {
+        "off" => Ok(DaemonMode::Off),
+        "session" => Ok(DaemonMode::Session),
+        "system_service" => Ok(DaemonMode::SystemService),
+        other => Err(KraitError::Store(format!("unknown daemon mode: {other}"))),
+    }
+}
+
+const fn smart_profile_to_str(profile: SmartProfile) -> &'static str {
+    match profile {
+        SmartProfile::Standard => "standard",
+        SmartProfile::AfkGuard => "afk_guard",
+        SmartProfile::FocusGame => "focus_game",
+    }
+}
+
+fn smart_profile_from_str(raw: &str) -> KraitResult<SmartProfile> {
+    match raw {
+        "standard" => Ok(SmartProfile::Standard),
+        "afk_guard" => Ok(SmartProfile::AfkGuard),
+        "focus_game" => Ok(SmartProfile::FocusGame),
+        other => Err(KraitError::Store(format!("unknown smart profile: {other}"))),
     }
 }
 

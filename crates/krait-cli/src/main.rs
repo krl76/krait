@@ -1112,6 +1112,7 @@ fn print_security_findings(findings: &[ThreatVerdict], bundle: &Bundle) {
                 DetectionLayer::ProcessRam => "security.layer_process_ram",
                 DetectionLayer::TrustGuard => "security.layer_trust_guard",
                 DetectionLayer::CloudHash => "security.layer_cloud_hash",
+                DetectionLayer::IdleTrap => "security.layer_idle_trap",
             };
             println!(
                 "  * [{}] {}",
