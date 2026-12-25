@@ -14,7 +14,14 @@ use krait_common::guard::{
 };
 use krait_common::i18n::{LocaleCode, LocalizedText};
 use krait_common::models::{
-    AppSettings, CleanupActionMode, CleanupSummary, ProcessControlAction, ThemeMode,
+    AppSettings, CleanupActionMode, CleanupSummary, ProcessControlAction, StartupEntry,
+    StartupImpact, StartupOrigin, StartupScope, ThemeMode,
+};
+use krait_common::privacy::{
+    AppFootprintReport, ClipperAlert, ConnectionProtocol, ConnectionState, CryptoAssetKind,
+    InstalledAppInfo, LeftoverItem, LeftoverKind, LeftoverScanReport, MediaDeviceKind,
+    MediaUsageEntry, NetworkAuditFinding, NetworkAuditKind, NetworkConnection, NetworkRiskKind,
+    PrivacySettings, SensitiveFolderAlert,
 };
 use krait_common::safety::{validate_cleanable_path, validate_controllable_process};
 use krait_common::security::{
@@ -422,6 +429,18 @@ fn test_all_four_locales_have_identical_keys() {
                 "security.tab_tamper",
                 "tamper.title",
                 "atomic.modal_title",
+                "nav.net_privacy",
+                "storage.tab_leftovers",
+                "netwatch.tab_title",
+                "netwatch.summary_mining_pool_port",
+                "net_audit.tab_title",
+                "net_audit.summary_system_proxy",
+                "privacy.tab_title",
+                "privacy.folder_alert_summary",
+                "clipper.toggle_label",
+                "clipper.alert_summary",
+                "leftovers.title",
+                "leftovers.orphaned_summary",
             ] {
                 assert!(
                     keys.contains(required_key),
@@ -1313,4 +1332,229 @@ fn test_elevated_service_and_tamper_strict_serde() {
             "expected invalid Wave 3A elevated request to be rejected: {bad}"
         );
     }
+}
+
+#[test]
+fn test_privacy_settings_default_opt_in_off_and_store_roundtrip() {
+    let defaults = PrivacySettings::default();
+    assert!(!defaults.clipper_guard_enabled);
+    assert!(!defaults.sensitive_folder_watch_enabled);
+    assert!(defaults.watched_folders.is_empty());
+
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let db_path = dir.path().join("privacy_settings.db");
+
+    {
+        let store = LocalStore::open(&db_path).expect("open store");
+        assert_eq!(
+            store
+                .load_privacy_settings()
+                .expect("load default privacy settings"),
+            defaults
+        );
+
+        let with_dupes = PrivacySettings {
+            clipper_guard_enabled: true,
+            sensitive_folder_watch_enabled: true,
+            watched_folders: vec![
+                PathBuf::from("/home/alice/.ssh"),
+                PathBuf::from("/home/alice/.gnupg"),
+                PathBuf::from("/home/alice/.ssh"),
+            ],
+        };
+        store
+            .save_privacy_settings(&with_dupes)
+            .expect("save privacy settings");
+
+        // Blank watched folder path must be rejected.
+        let invalid = PrivacySettings {
+            clipper_guard_enabled: false,
+            sensitive_folder_watch_enabled: true,
+            watched_folders: vec![PathBuf::from("   ")],
+        };
+        assert!(matches!(
+            store.save_privacy_settings(&invalid),
+            Err(KraitError::InvalidInput(_))
+        ));
+    }
+
+    let reopened = LocalStore::open(&db_path).expect("reopen store");
+    let loaded = reopened
+        .load_privacy_settings()
+        .expect("reload privacy settings");
+    assert_eq!(
+        loaded,
+        PrivacySettings {
+            clipper_guard_enabled: true,
+            sensitive_folder_watch_enabled: true,
+            watched_folders: vec![
+                PathBuf::from("/home/alice/.ssh"),
+                PathBuf::from("/home/alice/.gnupg"),
+            ],
+        }
+    );
+
+    // Turning watchers back off persists cleanly.
+    reopened
+        .save_privacy_settings(&defaults)
+        .expect("reset privacy settings");
+    assert_eq!(
+        reopened
+            .load_privacy_settings()
+            .expect("reload reset privacy settings"),
+        defaults
+    );
+}
+
+#[test]
+fn test_wave3b_privacy_and_leftover_dtos_serde_roundtrip() {
+    let conn = NetworkConnection {
+        pid: 4242,
+        process_name: "miner.exe".to_string(),
+        exe_path: Some(PathBuf::from("/tmp/miner.exe")),
+        protocol: ConnectionProtocol::Tcp,
+        local_addr: "192.168.1.25".to_string(),
+        local_port: 51234,
+        remote_addr: Some("203.0.113.10".to_string()),
+        remote_port: Some(14444),
+        state: ConnectionState::Established,
+        risk: Some(NetworkRiskKind::MiningPoolPort),
+        risk_summary: Some(
+            LocalizedText::new("netwatch.summary_mining_pool_port")
+                .with_param("process", "miner.exe")
+                .with_param("remote", "203.0.113.10")
+                .with_param("port", "14444"),
+        ),
+    };
+    let conn_rt: NetworkConnection =
+        serde_json::from_str(&serde_json::to_string(&conn).expect("ser conn")).expect("de conn");
+    assert_eq!(conn_rt, conn);
+
+    let audit = NetworkAuditFinding {
+        id: "net-proxy-1".to_string(),
+        kind: NetworkAuditKind::SystemProxy,
+        severity: TamperSeverity::Warning,
+        target: "http://127.0.0.1:8888".to_string(),
+        summary: LocalizedText::new("net_audit.summary_system_proxy")
+            .with_param("proxy", "http://127.0.0.1:8888"),
+        technical_detail: "HKCU ProxyEnable=1".to_string(),
+    };
+    let audit_rt: NetworkAuditFinding =
+        serde_json::from_str(&serde_json::to_string(&audit).expect("ser audit")).expect("de audit");
+    assert_eq!(audit_rt, audit);
+
+    let media = MediaUsageEntry {
+        device: MediaDeviceKind::Camera,
+        pid: Some(1337),
+        app_name: "MeetApp".to_string(),
+        exe_path: Some(PathBuf::from("/Applications/MeetApp.app")),
+        active: true,
+        detail: "CapabilityAccessManager active".to_string(),
+    };
+    let media_rt: MediaUsageEntry =
+        serde_json::from_str(&serde_json::to_string(&media).expect("ser media")).expect("de media");
+    assert_eq!(media_rt, media);
+
+    let clipper = ClipperAlert {
+        id: "clip-1".to_string(),
+        asset: CryptoAssetKind::Bitcoin,
+        original_redacted: "bc1q…9f2a".to_string(),
+        replaced_redacted: "bc1q…dead".to_string(),
+        swap_latency_ms: 280,
+        detected_unix_secs: 1_800_000_500,
+        summary: LocalizedText::new("clipper.alert_summary")
+            .with_param("asset", "Bitcoin")
+            .with_param("original", "bc1q…9f2a")
+            .with_param("replaced", "bc1q…dead")
+            .with_param("ms", "280"),
+    };
+    let clipper_rt: ClipperAlert =
+        serde_json::from_str(&serde_json::to_string(&clipper).expect("ser clipper"))
+            .expect("de clipper");
+    assert_eq!(clipper_rt, clipper);
+
+    let folder_alert = SensitiveFolderAlert {
+        id: "folder-1".to_string(),
+        watched_root: PathBuf::from("/home/alice/.ssh"),
+        touched_path: PathBuf::from("/home/alice/.ssh/authorized_keys"),
+        event_kind: "modify".to_string(),
+        detected_unix_secs: 1_800_000_600,
+        summary: LocalizedText::new("privacy.folder_alert_summary")
+            .with_param("event", "modify")
+            .with_param("root", "/home/alice/.ssh")
+            .with_param("path", "/home/alice/.ssh/authorized_keys"),
+    };
+    let folder_rt: SensitiveFolderAlert =
+        serde_json::from_str(&serde_json::to_string(&folder_alert).expect("ser folder_alert"))
+            .expect("de folder_alert");
+    assert_eq!(folder_rt, folder_alert);
+
+    let app = InstalledAppInfo {
+        id: "app-editor".to_string(),
+        display_name: "Example Editor".to_string(),
+        publisher: Some("Example Labs".to_string()),
+        install_location: Some(PathBuf::from("/opt/example-editor")),
+        bundle_id: Some("com.example.editor".to_string()),
+    };
+    let orphan_item = LeftoverItem {
+        id: "leftover-1".to_string(),
+        app_name: "RemovedAppPro".to_string(),
+        kind: LeftoverKind::OrphanedAppData,
+        path: PathBuf::from("/home/alice/.config/RemovedAppPro"),
+        size_bytes: 8_192,
+        orphaned: true,
+        summary: LocalizedText::new("leftovers.orphaned_summary")
+            .with_param("name", "RemovedAppPro")
+            .with_param("size", "8 KB"),
+    };
+    let scan_report = LeftoverScanReport {
+        installed_apps: vec![app.clone()],
+        orphaned_items: vec![orphan_item.clone()],
+        total_orphaned_bytes: 8_192,
+        scanned_roots: vec![PathBuf::from("/home/alice/.config")],
+        warnings: vec![
+            LocalizedText::new("leftovers.warning_skipped_root").with_param("path", "/root"),
+        ],
+    };
+    let scan_rt: LeftoverScanReport =
+        serde_json::from_str(&serde_json::to_string(&scan_report).expect("ser scan_report"))
+            .expect("de scan_report");
+    assert_eq!(scan_rt, scan_report);
+
+    let footprint = AppFootprintReport {
+        app,
+        data_items: vec![LeftoverItem {
+            id: "data-1".to_string(),
+            app_name: "Example Editor".to_string(),
+            kind: LeftoverKind::AppCache,
+            path: PathBuf::from("/home/alice/.cache/example-editor"),
+            size_bytes: 4_096,
+            orphaned: false,
+            summary: LocalizedText::new("leftovers.footprint_item_summary")
+                .with_param("app", "Example Editor")
+                .with_param("size", "4 KB"),
+        }],
+        startup_entries: vec![StartupEntry {
+            id: "startup-1".to_string(),
+            name: "Example Editor".to_string(),
+            command: "/opt/example-editor/bin/editor --tray".to_string(),
+            executable_path: Some(PathBuf::from("/opt/example-editor/bin/editor")),
+            declared_publisher: Some("Example Labs".to_string()),
+            verified_signature: false,
+            signature_status: SignatureStatus::Unknown,
+            origin: StartupOrigin::StandardInstallDir,
+            impact: StartupImpact::Low,
+            impact_is_estimate: true,
+            scope: StartupScope::User,
+            source_kind: "xdg_autostart".to_string(),
+            source_location: "/home/alice/.config/autostart/example-editor.desktop".to_string(),
+            enabled: true,
+            requires_elevation: false,
+        }],
+        total_bytes: 4_096,
+    };
+    let footprint_rt: AppFootprintReport =
+        serde_json::from_str(&serde_json::to_string(&footprint).expect("ser footprint"))
+            .expect("de footprint");
+    assert_eq!(footprint_rt, footprint);
 }

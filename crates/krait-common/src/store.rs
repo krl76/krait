@@ -1,5 +1,6 @@
 //! Local SQLite (WAL) store for settings, exclusions, cleanup history, and startup undo payloads.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +13,7 @@ use crate::guard::{
 };
 use crate::i18n::LocalizedText;
 use crate::models::{AppSettings, CleanupActionMode, CleanupHistoryEntry, CleanupSummary};
+use crate::privacy::PrivacySettings;
 use crate::security::{
     AllowlistEntry, AllowlistKind, QuarantineEntry, RuleDbStatus, SecuritySettings, VerdictKind,
 };
@@ -109,6 +111,12 @@ CREATE TABLE IF NOT EXISTS idle_trap_findings (
 );
 CREATE INDEX IF NOT EXISTS idx_idle_trap_findings_detected
     ON idle_trap_findings (detected_unix_secs DESC, seq DESC);
+CREATE TABLE IF NOT EXISTS privacy_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    clipper_guard_enabled INTEGER NOT NULL,
+    sensitive_folder_watch_enabled INTEGER NOT NULL,
+    watched_folders_json TEXT NOT NULL
+);
 ";
 
 /// Persistent local-only SQLite store configured with WAL mode and foreign keys.
@@ -1119,6 +1127,93 @@ impl LocalStore {
             findings.push(serde_json::from_str(&json).map_err(store_err)?);
         }
         Ok(findings)
+    }
+
+    /// Loads persisted Wave 3B privacy settings or returns [`PrivacySettings::default`]
+    /// (both opt-in watchers `false`, empty `watched_folders`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KraitError::Store`] if the query fails or stored values are malformed.
+    pub fn load_privacy_settings(&self) -> KraitResult<PrivacySettings> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT clipper_guard_enabled, sensitive_folder_watch_enabled, watched_folders_json
+                 FROM privacy_settings
+                 WHERE id = 1;",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(store_err)?;
+
+        match row {
+            None => Ok(PrivacySettings::default()),
+            Some((clipper, folder_watch, folders_json)) => {
+                let raw_folders: Vec<String> =
+                    serde_json::from_str(&folders_json).map_err(store_err)?;
+                Ok(PrivacySettings {
+                    clipper_guard_enabled: i64_to_bool(clipper)?,
+                    sensitive_folder_watch_enabled: i64_to_bool(folder_watch)?,
+                    watched_folders: raw_folders.into_iter().map(PathBuf::from).collect(),
+                })
+            }
+        }
+    }
+
+    /// Persists Wave 3B privacy settings into the single-row `privacy_settings` table (`id = 1`),
+    /// validating UTF-8 / non-empty `watched_folders` and deduplicating repeated entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KraitError::InvalidInput`] if any watched folder path is empty or not valid UTF-8,
+    /// or [`KraitError::Store`] if serialization or the SQLite upsert fails.
+    pub fn save_privacy_settings(&self, settings: &PrivacySettings) -> KraitResult<()> {
+        let mut seen = HashSet::new();
+        let mut deduped = Vec::with_capacity(settings.watched_folders.len());
+        for folder in &settings.watched_folders {
+            let text = path_to_utf8(folder)?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(KraitError::InvalidInput(
+                    "watched folder path must not be empty".to_string(),
+                ));
+            }
+            let key = if cfg!(windows) || is_windows_style_path(trimmed) {
+                normalize_windows_path(trimmed)
+            } else {
+                trimmed.to_string()
+            };
+            if seen.insert(key) {
+                deduped.push(trimmed);
+            }
+        }
+
+        let folders_json = serde_json::to_string(&deduped).map_err(store_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO privacy_settings
+                 (id, clipper_guard_enabled, sensitive_folder_watch_enabled, watched_folders_json)
+                 VALUES (1, ?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET
+                     clipper_guard_enabled = excluded.clipper_guard_enabled,
+                     sensitive_folder_watch_enabled = excluded.sensitive_folder_watch_enabled,
+                     watched_folders_json = excluded.watched_folders_json;",
+                params![
+                    i64::from(settings.clipper_guard_enabled),
+                    i64::from(settings.sensitive_folder_watch_enabled),
+                    folders_json,
+                ],
+            )
+            .map_err(store_err)?;
+        Ok(())
     }
 }
 
