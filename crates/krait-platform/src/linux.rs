@@ -1,5 +1,6 @@
 //! Linux platform adapter isolating POSIX/Linux calls.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -14,18 +15,25 @@ use krait_common::models::{
     BatteryInfo, DriveInfo, ProcessControlAction, ProcessInfo, SleepBlocker, SmartHealth,
     StartupEntry, StartupOrigin, StartupScope,
 };
+use krait_common::privacy::{
+    ConnectionProtocol, InstalledAppInfo, MediaDeviceKind, MediaUsageEntry, NetworkAuditFinding,
+    NetworkConnection,
+};
 use krait_common::safety::validate_controllable_process;
 use krait_common::security::SignatureStatus;
 
 use crate::PlatformBundle;
 use crate::parsers::{
-    LINUX_SYSTEMD_UNIT, hosts_tamper_finding_id, ld_so_preload_finding_id,
-    merge_xdg_desktop_entries, parse_gnome_idle_ms, parse_hosts_tampering, parse_ld_so_preload,
-    parse_linux_amdgpu_sysfs, parse_linux_battery_sysfs, parse_linux_pkg_verify,
-    parse_nvidia_smi_csv, parse_proc_maps_readable_regions, parse_smartctl_json,
-    parse_systemd_inhibit, parse_xdg_desktop_entry, parse_xprintidle_ms, remove_hosts_hijack_line,
-    remove_ld_so_preload_entry, render_linux_systemd_unit, update_xdg_desktop_enabled,
-    validate_daemon_binary_path, validate_startup_file_in_roots, validate_systemd_unit_name,
+    LINUX_SYSTEMD_UNIT, MAX_CLIPBOARD_TRANSIENT_BYTES, hosts_tamper_finding_id,
+    ld_so_preload_finding_id, merge_xdg_desktop_entries, parse_gnome_idle_ms,
+    parse_hosts_tampering, parse_ld_so_preload, parse_linux_amdgpu_sysfs,
+    parse_linux_battery_sysfs, parse_linux_desktop_app, parse_linux_pkg_verify,
+    parse_nvidia_smi_csv, parse_proc_maps_readable_regions, parse_proc_net_table,
+    parse_proxy_env_vars, parse_resolv_conf_custom_dns, parse_smartctl_json, parse_systemd_inhibit,
+    parse_user_root_ca_names, parse_xdg_desktop_entry, parse_xprintidle_ms,
+    remove_hosts_hijack_line, remove_ld_so_preload_entry, render_linux_systemd_unit,
+    truncate_clipboard_transient, update_xdg_desktop_enabled, validate_daemon_binary_path,
+    validate_startup_file_in_roots, validate_systemd_unit_name,
 };
 use crate::shared::{
     GuardedTrash, OwnerOnlySecretBackend, SysinfoProcessState, clamp_memory_limits,
@@ -33,9 +41,9 @@ use crate::shared::{
     validate_signature_target_path,
 };
 use crate::traits::{
-    ElevationLauncher, GpuBackend, HardwareBackend, IdleBackend, MemoryBackend, MemoryChunk,
-    PermissionBackend, ProcessBackend, ServiceBackend, SignatureBackend, StartupBackend,
-    TamperBackend,
+    AppInventoryBackend, ElevationLauncher, GpuBackend, HardwareBackend, IdleBackend,
+    MemoryBackend, MemoryChunk, NetworkBackend, PermissionBackend, PrivacyBackend, ProcessBackend,
+    ServiceBackend, SignatureBackend, StartupBackend, TamperBackend,
 };
 
 fn is_root() -> bool {
@@ -1045,6 +1053,283 @@ impl ServiceBackend for LinuxServiceBackend {
     }
 }
 
+struct LinuxNetworkBackend;
+
+impl LinuxNetworkBackend {
+    fn build_socket_inode_map() -> HashMap<u64, (u32, String, Option<PathBuf>)> {
+        let mut map = HashMap::new();
+        let Ok(proc_entries) = fs::read_dir("/proc") else {
+            return map;
+        };
+        for item in proc_entries.flatten() {
+            let file_name = item.file_name();
+            let Some(pid_str) = file_name.to_str() else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            let proc_dir = item.path();
+            let Ok(fd_entries) = fs::read_dir(proc_dir.join("fd")) else {
+                continue;
+            };
+            let mut proc_meta: Option<(String, Option<PathBuf>)> = None;
+            for fd in fd_entries.flatten() {
+                let Ok(target) = fs::read_link(fd.path()) else {
+                    continue;
+                };
+                let target_str = target.to_string_lossy();
+                let Some(inner) = target_str
+                    .strip_prefix("socket:[")
+                    .and_then(|s| s.strip_suffix(']'))
+                else {
+                    continue;
+                };
+                let Ok(inode) = inner.parse::<u64>() else {
+                    continue;
+                };
+                let (name, exe) = proc_meta.get_or_insert_with(|| {
+                    let comm = fs::read_to_string(proc_dir.join("comm"))
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("pid-{pid}"));
+                    let exe_path = fs::read_link(proc_dir.join("exe")).ok();
+                    (comm, exe_path)
+                });
+                map.entry(inode)
+                    .or_insert_with(|| (pid, name.clone(), exe.clone()));
+            }
+        }
+        map
+    }
+
+    fn read_local_root_ca_names() -> Vec<String> {
+        let mut subjects = Vec::new();
+        for dir in [
+            Path::new("/usr/local/share/ca-certificates"),
+            Path::new("/etc/pki/ca-trust/source/anchors"),
+        ] {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for item in entries.flatten() {
+                let path = item.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase);
+                if matches!(ext.as_deref(), Some("crt" | "pem" | "cer"))
+                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                {
+                    subjects.push(stem.to_string());
+                }
+            }
+        }
+        subjects
+    }
+}
+
+impl NetworkBackend for LinuxNetworkBackend {
+    fn list_connections(&self) -> KraitResult<Vec<NetworkConnection>> {
+        let inode_map = Self::build_socket_inode_map();
+        let tables = [
+            ("/proc/net/tcp", ConnectionProtocol::Tcp, false),
+            ("/proc/net/tcp6", ConnectionProtocol::Tcp, true),
+            ("/proc/net/udp", ConnectionProtocol::Udp, false),
+            ("/proc/net/udp6", ConnectionProtocol::Udp, true),
+        ];
+
+        let mut out = Vec::new();
+        for (path, protocol, ipv6) in tables {
+            let Ok(contents) = fs::read_to_string(path) else {
+                continue;
+            };
+            for (inode, mut conn) in parse_proc_net_table(&contents, protocol, ipv6) {
+                if let Some((pid, name, exe)) = inode_map.get(&inode) {
+                    conn.pid = *pid;
+                    conn.process_name = name.clone();
+                    conn.exe_path = exe.clone();
+                }
+                out.push(conn);
+            }
+        }
+        Ok(out)
+    }
+
+    fn audit_network_config(&self) -> KraitResult<Vec<NetworkAuditFinding>> {
+        let mut findings = Vec::new();
+
+        let env_pairs: Vec<(&str, String)> = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok().map(|v| (key, v)))
+        .collect();
+        findings.extend(parse_proxy_env_vars(&env_pairs));
+
+        if let Ok(resolv) = fs::read_to_string("/etc/resolv.conf") {
+            findings.extend(parse_resolv_conf_custom_dns(&resolv));
+        }
+
+        let local_cas = Self::read_local_root_ca_names();
+        findings.extend(parse_user_root_ca_names(
+            &local_cas,
+            "Linux Local Root CA Anchors",
+        ));
+
+        Ok(findings)
+    }
+}
+
+struct LinuxPrivacyBackend;
+
+impl LinuxPrivacyBackend {
+    fn run_clip_cmd(program: &str, args: &[&str]) -> Option<String> {
+        let out = Command::new(program).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let cap = out.stdout.len().min(MAX_CLIPBOARD_TRANSIENT_BYTES + 4);
+        let raw = String::from_utf8_lossy(out.stdout.get(..cap).unwrap_or(&[]));
+        truncate_clipboard_transient(&raw)
+    }
+}
+
+impl PrivacyBackend for LinuxPrivacyBackend {
+    fn list_media_usage(&self) -> KraitResult<Vec<MediaUsageEntry>> {
+        let mut entries = Vec::new();
+        let mut seen: HashSet<(MediaDeviceKind, u32)> = HashSet::new();
+        let Ok(proc_entries) = fs::read_dir("/proc") else {
+            return Ok(entries);
+        };
+
+        for item in proc_entries.flatten() {
+            let file_name = item.file_name();
+            let Some(pid_str) = file_name.to_str() else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            let proc_dir = item.path();
+            let Ok(fd_entries) = fs::read_dir(proc_dir.join("fd")) else {
+                continue;
+            };
+            for fd in fd_entries.flatten() {
+                let Ok(target) = fs::read_link(fd.path()) else {
+                    continue;
+                };
+                let target_str = target.to_string_lossy();
+                let device = if target_str.starts_with("/dev/video") {
+                    Some(MediaDeviceKind::Camera)
+                } else if target_str.starts_with("/dev/snd/pcm") && target_str.ends_with('c') {
+                    Some(MediaDeviceKind::Microphone)
+                } else {
+                    None
+                };
+                let Some(device) = device else {
+                    continue;
+                };
+                if !seen.insert((device, pid)) {
+                    continue;
+                }
+                let app_name = fs::read_to_string(proc_dir.join("comm"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("pid-{pid}"));
+                let exe_path = fs::read_link(proc_dir.join("exe")).ok();
+                entries.push(MediaUsageEntry {
+                    device,
+                    pid: Some(pid),
+                    app_name,
+                    exe_path,
+                    active: true,
+                    detail: target_str.into_owned(),
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    fn read_clipboard_text_transient(&self) -> KraitResult<Option<String>> {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && let Some(text) =
+                Self::run_clip_cmd("wl-paste", &["--no-newline", "--type", "text/plain"])
+        {
+            return Ok(Some(text));
+        }
+        if let Some(text) = Self::run_clip_cmd("xclip", &["-o", "-selection", "clipboard"]) {
+            return Ok(Some(text));
+        }
+        if let Some(text) = Self::run_clip_cmd("xsel", &["--clipboard", "--output"]) {
+            return Ok(Some(text));
+        }
+        Ok(None)
+    }
+}
+
+struct LinuxAppInventoryBackend;
+
+impl LinuxAppInventoryBackend {
+    fn scan_desktop_dir(dir: &Path, by_id: &mut BTreeMap<String, InstalledAppInfo>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for item in entries.flatten() {
+            let path = item.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") || !path.is_file() {
+                continue;
+            }
+            let Ok(contents) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if let Some(app) = parse_linux_desktop_app(&contents, &path) {
+                by_id.insert(app.id.clone(), app);
+            }
+        }
+    }
+}
+
+impl AppInventoryBackend for LinuxAppInventoryBackend {
+    fn list_installed_apps(&self) -> KraitResult<Vec<InstalledAppInfo>> {
+        let mut by_id = BTreeMap::new();
+        Self::scan_desktop_dir(Path::new("/usr/share/applications"), &mut by_id);
+        Self::scan_desktop_dir(Path::new("/usr/local/share/applications"), &mut by_id);
+        Self::scan_desktop_dir(
+            Path::new("/var/lib/flatpak/exports/share/applications"),
+            &mut by_id,
+        );
+        let user_apps_dir = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|xdg| PathBuf::from(xdg).join("applications"))
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| {
+                    PathBuf::from(h)
+                        .join(".local")
+                        .join("share")
+                        .join("applications")
+                })
+            });
+        if let Some(dir) = user_apps_dir {
+            Self::scan_desktop_dir(&dir, &mut by_id);
+        }
+
+        let mut apps: Vec<InstalledAppInfo> = by_id.into_values().collect();
+        apps.sort_by_cached_key(|a| a.display_name.to_ascii_lowercase());
+        Ok(apps)
+    }
+}
+
 /// Builds the native Linux [`PlatformBundle`].
 #[must_use]
 pub fn native_platform() -> PlatformBundle {
@@ -1062,5 +1347,8 @@ pub fn native_platform() -> PlatformBundle {
         gpu: Arc::new(LinuxGpuBackend),
         tamper: Arc::new(LinuxTamperBackend),
         service: Arc::new(LinuxServiceBackend),
+        network: Arc::new(LinuxNetworkBackend),
+        privacy: Arc::new(LinuxPrivacyBackend),
+        apps: Arc::new(LinuxAppInventoryBackend),
     }
 }

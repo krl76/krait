@@ -7,6 +7,7 @@ use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::mem::{MaybeUninit, offset_of, size_of};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,15 +23,32 @@ use krait_common::models::{
     BatteryInfo, DriveInfo, ProcessControlAction, ProcessInfo, SleepBlocker, SmartHealth,
     StartupEntry, StartupImpact, StartupOrigin, StartupScope,
 };
+use krait_common::privacy::{
+    ConnectionProtocol, ConnectionState, InstalledAppInfo, MediaDeviceKind, MediaUsageEntry,
+    NetworkAuditFinding, NetworkConnection,
+};
 use krait_common::safety::validate_controllable_process;
 use krait_common::security::SignatureStatus;
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
-    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PARTIAL_COPY, ERROR_SHARING_VIOLATION,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, HWND, LocalFree, TRUST_E_NOSIGNATURE,
-    TRUST_E_SUBJECT_FORM_UNKNOWN, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW, ERROR_CANCELLED,
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
+    ERROR_PARTIAL_COPY, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE, HGLOBAL,
+    HLOCAL, HWND, LocalFree, TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_FORM_UNKNOWN, WAIT_OBJECT_0,
 };
 use windows::Win32::Globalization::{CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
+    GetAdaptersAddresses, GetExtendedTcpTable, GetExtendedUdpTable, IP_ADAPTER_ADDRESSES_LH,
+    IP_ADAPTER_DNS_SERVER_ADDRESS_XP, MIB_TCP_STATE_CLOSE_WAIT, MIB_TCP_STATE_ESTAB,
+    MIB_TCP_STATE_LISTEN, MIB_TCP_STATE_SYN_SENT, MIB_TCP_STATE_TIME_WAIT, MIB_TCP6ROW_OWNER_PID,
+    MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID,
+    MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    UDP_TABLE_OWNER_PID,
+};
+use windows::Win32::Networking::WinSock::{
+    AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -41,13 +59,14 @@ use windows::Win32::Security::Cryptography::Catalog::{
 };
 use windows::Win32::Security::Cryptography::{
     BCRYPT_SHA256_ALGORITHM, CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO,
-    CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_ALL,
+    CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_OPEN_STORE_FLAGS, CERT_QUERY_CONTENT_FLAG_ALL,
     CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
-    CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CRYPT_INTEGER_BLOB,
-    CRYPTPROTECT_UI_FORBIDDEN, CertCloseStore, CertFindCertificateInStore,
-    CertFreeCertificateContext, CertGetNameStringW, CryptMsgClose, CryptMsgGetParam,
-    CryptProtectData, CryptQueryObject, CryptUnprotectData, HCERTSTORE, PKCS_7_ASN_ENCODING,
-    X509_ASN_ENCODING,
+    CERT_QUERY_OBJECT_FILE, CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_SYSTEM_W,
+    CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_CURRENT_USER, CMSG_SIGNER_INFO,
+    CMSG_SIGNER_INFO_PARAM, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CertCloseStore,
+    CertEnumCertificatesInStore, CertFindCertificateInStore, CertFreeCertificateContext,
+    CertGetNameStringW, CertOpenStore, CryptMsgClose, CryptMsgGetParam, CryptProtectData,
+    CryptQueryObject, CryptUnprotectData, HCERTSTORE, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
 };
 use windows::Win32::Security::WinTrust::{
     DRIVER_ACTION_VERIFY, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA,
@@ -64,6 +83,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::Storage::IscsiDisc::ATA_PASS_THROUGH_EX;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -75,15 +97,16 @@ use windows::Win32::System::Ioctl::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-    PAGE_WRITECOPY, VirtualQueryEx,
+    GlobalLock, GlobalSize, GlobalUnlock, MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
+    PAGE_READWRITE, PAGE_WRITECOPY, VirtualQueryEx,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY,
-    REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
-    RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD,
+    REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
@@ -101,23 +124,25 @@ use windows::core::{GUID, PCWSTR, PWSTR, s, w};
 
 use crate::PlatformBundle;
 use crate::parsers::{
-    WINDOWS_SERVICE_NAME, classify_startup_origin, classify_wintrust_status,
-    decode_windows_cmd_output_strict, defender_ps_param_for_category, defender_tamper_finding_id,
-    extract_executable_path, hosts_tamper_finding_id, is_high_risk_defender_exclusion,
-    parse_ata_smart_return_status, parse_defender_exclusions, parse_hosts_tampering,
-    parse_nvidia_smi_csv, parse_nvme_health_log, parse_powercfg_requests, parse_schtasks_xml,
-    parse_windows_sc_query, remove_hosts_hijack_line, render_windows_service_bin_path,
-    resolve_defender_exclusion_categories, validate_daemon_binary_path,
-    validate_scheduled_task_uri, validate_startup_file_in_roots,
+    MAX_CLIPBOARD_TRANSIENT_BYTES, WINDOWS_SERVICE_NAME, classify_startup_origin,
+    classify_wintrust_status, decode_windows_cmd_output_strict, defender_ps_param_for_category,
+    defender_tamper_finding_id, extract_executable_path, hosts_tamper_finding_id,
+    is_high_risk_defender_exclusion, parse_ata_smart_return_status, parse_defender_exclusions,
+    parse_dns_servers_custom, parse_hosts_tampering, parse_nvidia_smi_csv, parse_nvme_health_log,
+    parse_powercfg_requests, parse_schtasks_xml, parse_user_root_ca_names,
+    parse_windows_capability_media_entries, parse_windows_proxy_setting, parse_windows_sc_query,
+    remove_hosts_hijack_line, render_windows_service_bin_path,
+    resolve_defender_exclusion_categories, truncate_clipboard_transient,
+    validate_daemon_binary_path, validate_scheduled_task_uri, validate_startup_file_in_roots,
 };
 use crate::shared::{
     GuardedTrash, SysinfoProcessState, clamp_memory_limits, list_drives_sysinfo, read_bounded_file,
     resolve_elevate_binary, validate_signature_target_path,
 };
 use crate::traits::{
-    ElevationLauncher, GpuBackend, HardwareBackend, IdleBackend, MemoryBackend, MemoryChunk,
-    PermissionBackend, ProcessBackend, SecretProtectionBackend, ServiceBackend, SignatureBackend,
-    StartupBackend, TamperBackend,
+    AppInventoryBackend, ElevationLauncher, GpuBackend, HardwareBackend, IdleBackend,
+    MemoryBackend, MemoryChunk, NetworkBackend, PermissionBackend, PrivacyBackend, ProcessBackend,
+    SecretProtectionBackend, ServiceBackend, SignatureBackend, StartupBackend, TamperBackend,
 };
 
 const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
@@ -1762,6 +1787,9 @@ pub fn native_platform() -> PlatformBundle {
         gpu: Arc::new(WindowsGpuBackend),
         tamper: Arc::new(WindowsTamperBackend),
         service: Arc::new(WindowsServiceBackend),
+        network: Arc::new(WindowsNetworkBackend),
+        privacy: Arc::new(WindowsPrivacyBackend),
+        apps: Arc::new(WindowsAppInventoryBackend),
     }
 }
 
@@ -2864,5 +2892,974 @@ impl ServiceBackend for WindowsServiceBackend {
             return Err(Self::map_sc_failure(&del_out, "stop_and_uninstall_service"));
         }
         Ok(())
+    }
+}
+
+const CF_UNICODETEXT: u32 = 13;
+const MAX_IP_HELPER_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+const MAX_IP_HELPER_RETRIES: usize = 4;
+const MAX_ADAPTER_HOPS: usize = 256;
+const MAX_DNS_HOPS_PER_ADAPTER: usize = 64;
+const MAX_CERT_ENUM_COUNT: usize = 2048;
+const MAX_REG_SUBKEYS: usize = 8192;
+const INTERNET_SETTINGS_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+const CAPABILITY_WEBCAM_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam";
+const CAPABILITY_MICROPHONE_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+const UNINSTALL_SUBKEYS: &[(HKEY, &str)] = &[
+    (
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+    (
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+    (
+        HKEY_CURRENT_USER,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+];
+
+fn map_win_tcp_state(state: u32) -> ConnectionState {
+    if state == MIB_TCP_STATE_ESTAB.0 as u32 {
+        ConnectionState::Established
+    } else if state == MIB_TCP_STATE_LISTEN.0 as u32 {
+        ConnectionState::Listen
+    } else if state == MIB_TCP_STATE_SYN_SENT.0 as u32 {
+        ConnectionState::SynSent
+    } else if state == MIB_TCP_STATE_TIME_WAIT.0 as u32 {
+        ConnectionState::TimeWait
+    } else if state == MIB_TCP_STATE_CLOSE_WAIT.0 as u32 {
+        ConnectionState::CloseWait
+    } else {
+        ConnectionState::Other
+    }
+}
+
+fn decode_win_port(dw_port: u32) -> u16 {
+    u16::from_be((dw_port & 0xFFFF) as u16)
+}
+
+fn snapshot_process_metadata() -> HashMap<u32, (String, Option<PathBuf>)> {
+    let mut map = HashMap::new();
+    let Ok(mut sys) = System::new() else {
+        return map;
+    };
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+    for (pid, proc_info) in sys.processes() {
+        map.insert(
+            pid.as_u32(),
+            (
+                proc_info.name().to_string_lossy().into_owned(),
+                proc_info.exe().map(Path::to_path_buf),
+            ),
+        );
+    }
+    map
+}
+
+fn enumerate_registry_subkeys(hkey: HKEY) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut index = 0u32;
+    let mut buf = vec![0u16; 512];
+
+    while names.len() < MAX_REG_SUBKEYS {
+        let mut len = buf.len() as u32;
+        // SAFETY: `hkey` is a valid open registry key with KEY_READ and `buf` has length `len`.
+        let status = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                index,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status == ERROR_MORE_DATA && buf.len() < MAX_REG_NAME_UTF16 {
+            buf.resize((buf.len() * 2).min(MAX_REG_NAME_UTF16), 0);
+            continue;
+        }
+        if status.is_err() {
+            break;
+        }
+        let name = String::from_utf16_lossy(buf.get(..len as usize).unwrap_or(&[]));
+        if !name.is_empty() {
+            names.push(name);
+        }
+        index += 1;
+    }
+    names
+}
+
+fn query_reg_dword(hkey: HKEY, value_name: &str) -> Option<u32> {
+    let wide = str_to_wide_null(value_name);
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut data = [0u8; 4];
+    let mut data_len = data.len() as u32;
+    // SAFETY: `hkey` is open with KEY_READ, `wide` is NUL-terminated, and `data` holds 4 bytes.
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(wide.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(data.as_mut_ptr()),
+            Some(&mut data_len),
+        )
+    };
+    if status.is_ok() && value_type == REG_DWORD && data_len == 4 {
+        Some(u32::from_le_bytes(data))
+    } else {
+        None
+    }
+}
+
+fn query_reg_qword(hkey: HKEY, value_name: &str) -> Option<u64> {
+    let wide = str_to_wide_null(value_name);
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut data = [0u8; 8];
+    let mut data_len = data.len() as u32;
+    // SAFETY: `hkey` is open with KEY_READ, `wide` is NUL-terminated, and `data` holds 8 bytes.
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(wide.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(data.as_mut_ptr()),
+            Some(&mut data_len),
+        )
+    };
+    if status.is_ok() && value_type == REG_QWORD && data_len == 8 {
+        Some(u64::from_le_bytes(data))
+    } else {
+        None
+    }
+}
+
+fn query_reg_string(hkey: HKEY, value_name: &str) -> Option<String> {
+    let wide = str_to_wide_null(value_name);
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut needed = 0u32;
+    // SAFETY: `hkey` is open with KEY_READ; passing None retrieves required byte size.
+    let probe = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(wide.as_ptr()),
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut needed),
+        )
+    };
+    if probe.is_err()
+        || needed == 0
+        || needed as usize > MAX_REG_DATA_BYTES
+        || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let mut actual = needed;
+    // SAFETY: `buf` has exact byte capacity `needed` and `hkey` is open with KEY_READ.
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(wide.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut actual),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let decoded = decode_reg_sz_bytes(buf.get(..actual as usize).unwrap_or(&[]));
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+struct WindowsNetworkBackend;
+
+impl WindowsNetworkBackend {
+    fn query_extended_tcp_buffer(family: u32) -> Option<Vec<u8>> {
+        let mut size = 0u32;
+        for _ in 0..MAX_IP_HELPER_RETRIES {
+            let mut buf = vec![0u8; size as usize];
+            let ptr_arg = if size == 0 {
+                None
+            } else {
+                Some(buf.as_mut_ptr().cast::<c_void>())
+            };
+            // SAFETY: When `size == 0`, `ptr_arg` is None so GetExtendedTcpTable writes the
+            // required buffer size into `size`; otherwise `buf` has exact capacity `size`.
+            let rc = unsafe {
+                GetExtendedTcpTable(
+                    ptr_arg,
+                    &mut size,
+                    false,
+                    family,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                )
+            };
+            if rc == 0 {
+                return Some(buf);
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER.0 {
+                if size == 0 || size as usize > MAX_IP_HELPER_BUFFER_BYTES {
+                    return None;
+                }
+                continue;
+            }
+            return None;
+        }
+        None
+    }
+
+    fn query_extended_udp_buffer(family: u32) -> Option<Vec<u8>> {
+        let mut size = 0u32;
+        for _ in 0..MAX_IP_HELPER_RETRIES {
+            let mut buf = vec![0u8; size as usize];
+            let ptr_arg = if size == 0 {
+                None
+            } else {
+                Some(buf.as_mut_ptr().cast::<c_void>())
+            };
+            // SAFETY: When `size == 0`, `ptr_arg` is None so GetExtendedUdpTable writes the
+            // required buffer size into `size`; otherwise `buf` has exact capacity `size`.
+            let rc = unsafe {
+                GetExtendedUdpTable(ptr_arg, &mut size, false, family, UDP_TABLE_OWNER_PID, 0)
+            };
+            if rc == 0 {
+                return Some(buf);
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER.0 {
+                if size == 0 || size as usize > MAX_IP_HELPER_BUFFER_BYTES {
+                    return None;
+                }
+                continue;
+            }
+            return None;
+        }
+        None
+    }
+
+    fn collect_tcp_v4(
+        proc_map: &HashMap<u32, (String, Option<PathBuf>)>,
+        out: &mut Vec<NetworkConnection>,
+    ) {
+        let Some(buf) = Self::query_extended_tcp_buffer(u32::from(AF_INET.0)) else {
+            return;
+        };
+        let rows_offset = offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+        if buf.len() < rows_offset {
+            return;
+        }
+        // SAFETY: `buf.len() >= rows_offset >= size_of::<u32>()`; read_unaligned reads `dwNumEntries`.
+        let count = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+        let Some(rows_bytes) = count.checked_mul(size_of::<MIB_TCPROW_OWNER_PID>()) else {
+            return;
+        };
+        if rows_offset.saturating_add(rows_bytes) > buf.len() {
+            return;
+        }
+        for idx in 0..count {
+            let byte_off = rows_offset + idx * size_of::<MIB_TCPROW_OWNER_PID>();
+            // SAFETY: `byte_off + size_of::<MIB_TCPROW_OWNER_PID>() <= buf.len()` verified above.
+            let row = unsafe {
+                ptr::read_unaligned(buf.as_ptr().add(byte_off).cast::<MIB_TCPROW_OWNER_PID>())
+            };
+            let local_ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+            let local_port = decode_win_port(row.dwLocalPort);
+            let remote_ip = Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
+            let remote_port = decode_win_port(row.dwRemotePort);
+            let state = map_win_tcp_state(row.dwState);
+            let (remote_addr, remote_port_opt) = if matches!(state, ConnectionState::Listen)
+                || (remote_port == 0 && remote_ip.is_unspecified())
+            {
+                (None, None)
+            } else {
+                (Some(remote_ip.to_string()), Some(remote_port))
+            };
+            let (process_name, exe_path) = proc_map
+                .get(&row.dwOwningPid)
+                .cloned()
+                .unwrap_or_else(|| (format!("pid-{}", row.dwOwningPid), None));
+            out.push(NetworkConnection {
+                pid: row.dwOwningPid,
+                process_name,
+                exe_path,
+                protocol: ConnectionProtocol::Tcp,
+                local_addr: local_ip.to_string(),
+                local_port,
+                remote_addr,
+                remote_port: remote_port_opt,
+                state,
+                risk: None,
+                risk_summary: None,
+            });
+        }
+    }
+
+    fn collect_tcp_v6(
+        proc_map: &HashMap<u32, (String, Option<PathBuf>)>,
+        out: &mut Vec<NetworkConnection>,
+    ) {
+        let Some(buf) = Self::query_extended_tcp_buffer(u32::from(AF_INET6.0)) else {
+            return;
+        };
+        let rows_offset = offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+        if buf.len() < rows_offset {
+            return;
+        }
+        // SAFETY: `buf.len() >= rows_offset >= size_of::<u32>()`; read_unaligned reads `dwNumEntries`.
+        let count = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+        let Some(rows_bytes) = count.checked_mul(size_of::<MIB_TCP6ROW_OWNER_PID>()) else {
+            return;
+        };
+        if rows_offset.saturating_add(rows_bytes) > buf.len() {
+            return;
+        }
+        for idx in 0..count {
+            let byte_off = rows_offset + idx * size_of::<MIB_TCP6ROW_OWNER_PID>();
+            // SAFETY: `byte_off + size_of::<MIB_TCP6ROW_OWNER_PID>() <= buf.len()` verified above.
+            let row = unsafe {
+                ptr::read_unaligned(buf.as_ptr().add(byte_off).cast::<MIB_TCP6ROW_OWNER_PID>())
+            };
+            let local_ip = Ipv6Addr::from(row.ucLocalAddr);
+            let local_port = decode_win_port(row.dwLocalPort);
+            let remote_ip = Ipv6Addr::from(row.ucRemoteAddr);
+            let remote_port = decode_win_port(row.dwRemotePort);
+            let state = map_win_tcp_state(row.dwState);
+            let (remote_addr, remote_port_opt) = if matches!(state, ConnectionState::Listen)
+                || (remote_port == 0 && remote_ip.is_unspecified())
+            {
+                (None, None)
+            } else {
+                (Some(remote_ip.to_string()), Some(remote_port))
+            };
+            let (process_name, exe_path) = proc_map
+                .get(&row.dwOwningPid)
+                .cloned()
+                .unwrap_or_else(|| (format!("pid-{}", row.dwOwningPid), None));
+            out.push(NetworkConnection {
+                pid: row.dwOwningPid,
+                process_name,
+                exe_path,
+                protocol: ConnectionProtocol::Tcp,
+                local_addr: local_ip.to_string(),
+                local_port,
+                remote_addr,
+                remote_port: remote_port_opt,
+                state,
+                risk: None,
+                risk_summary: None,
+            });
+        }
+    }
+
+    fn collect_udp_v4(
+        proc_map: &HashMap<u32, (String, Option<PathBuf>)>,
+        out: &mut Vec<NetworkConnection>,
+    ) {
+        let Some(buf) = Self::query_extended_udp_buffer(u32::from(AF_INET.0)) else {
+            return;
+        };
+        let rows_offset = offset_of!(MIB_UDPTABLE_OWNER_PID, table);
+        if buf.len() < rows_offset {
+            return;
+        }
+        // SAFETY: `buf.len() >= rows_offset >= size_of::<u32>()`; read_unaligned reads `dwNumEntries`.
+        let count = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+        let Some(rows_bytes) = count.checked_mul(size_of::<MIB_UDPROW_OWNER_PID>()) else {
+            return;
+        };
+        if rows_offset.saturating_add(rows_bytes) > buf.len() {
+            return;
+        }
+        for idx in 0..count {
+            let byte_off = rows_offset + idx * size_of::<MIB_UDPROW_OWNER_PID>();
+            // SAFETY: `byte_off + size_of::<MIB_UDPROW_OWNER_PID>() <= buf.len()` verified above.
+            let row = unsafe {
+                ptr::read_unaligned(buf.as_ptr().add(byte_off).cast::<MIB_UDPROW_OWNER_PID>())
+            };
+            let local_ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+            let local_port = decode_win_port(row.dwLocalPort);
+            let (process_name, exe_path) = proc_map
+                .get(&row.dwOwningPid)
+                .cloned()
+                .unwrap_or_else(|| (format!("pid-{}", row.dwOwningPid), None));
+            out.push(NetworkConnection {
+                pid: row.dwOwningPid,
+                process_name,
+                exe_path,
+                protocol: ConnectionProtocol::Udp,
+                local_addr: local_ip.to_string(),
+                local_port,
+                remote_addr: None,
+                remote_port: None,
+                state: ConnectionState::Listen,
+                risk: None,
+                risk_summary: None,
+            });
+        }
+    }
+
+    fn collect_udp_v6(
+        proc_map: &HashMap<u32, (String, Option<PathBuf>)>,
+        out: &mut Vec<NetworkConnection>,
+    ) {
+        let Some(buf) = Self::query_extended_udp_buffer(u32::from(AF_INET6.0)) else {
+            return;
+        };
+        let rows_offset = offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
+        if buf.len() < rows_offset {
+            return;
+        }
+        // SAFETY: `buf.len() >= rows_offset >= size_of::<u32>()`; read_unaligned reads `dwNumEntries`.
+        let count = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+        let Some(rows_bytes) = count.checked_mul(size_of::<MIB_UDP6ROW_OWNER_PID>()) else {
+            return;
+        };
+        if rows_offset.saturating_add(rows_bytes) > buf.len() {
+            return;
+        }
+        for idx in 0..count {
+            let byte_off = rows_offset + idx * size_of::<MIB_UDP6ROW_OWNER_PID>();
+            // SAFETY: `byte_off + size_of::<MIB_UDP6ROW_OWNER_PID>() <= buf.len()` verified above.
+            let row = unsafe {
+                ptr::read_unaligned(buf.as_ptr().add(byte_off).cast::<MIB_UDP6ROW_OWNER_PID>())
+            };
+            let local_ip = Ipv6Addr::from(row.ucLocalAddr);
+            let local_port = decode_win_port(row.dwLocalPort);
+            let (process_name, exe_path) = proc_map
+                .get(&row.dwOwningPid)
+                .cloned()
+                .unwrap_or_else(|| (format!("pid-{}", row.dwOwningPid), None));
+            out.push(NetworkConnection {
+                pid: row.dwOwningPid,
+                process_name,
+                exe_path,
+                protocol: ConnectionProtocol::Udp,
+                local_addr: local_ip.to_string(),
+                local_port,
+                remote_addr: None,
+                remote_port: None,
+                state: ConnectionState::Listen,
+                risk: None,
+                risk_summary: None,
+            });
+        }
+    }
+
+    fn read_windows_proxy_finding() -> Option<NetworkAuditFinding> {
+        let subkey = str_to_wide_null(INTERNET_SETTINGS_SUBKEY);
+        let mut hkey = HKEY::default();
+        // SAFETY: `subkey` is NUL-terminated UTF-16; handle is closed by `OwnedRegKey`.
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                None,
+                KEY_READ,
+                &mut hkey,
+            )
+        }
+        .is_err()
+        {
+            return None;
+        }
+        let _guard = OwnedRegKey(hkey);
+        let enable = query_reg_dword(hkey, "ProxyEnable").unwrap_or(0);
+        let server = query_reg_string(hkey, "ProxyServer");
+        parse_windows_proxy_setting(enable, server.as_deref())
+    }
+
+    fn read_windows_dns_servers() -> Vec<String> {
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
+        let mut size = 16_384u32;
+        let mut buf: Option<Vec<u8>> = None;
+
+        for _ in 0..MAX_IP_HELPER_RETRIES {
+            let mut candidate = vec![0u8; size as usize];
+            // SAFETY: `candidate` has exact byte capacity `size`; GetAdaptersAddresses writes
+            // linked adapter records into `candidate` or sets `size` on ERROR_BUFFER_OVERFLOW.
+            let rc = unsafe {
+                GetAdaptersAddresses(
+                    u32::from(AF_UNSPEC.0),
+                    flags,
+                    None,
+                    Some(candidate.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                    &mut size,
+                )
+            };
+            if rc == 0 {
+                buf = Some(candidate);
+                break;
+            }
+            if rc == ERROR_BUFFER_OVERFLOW.0 {
+                if size == 0 || size as usize > MAX_IP_HELPER_BUFFER_BYTES {
+                    return Vec::new();
+                }
+                continue;
+            }
+            return Vec::new();
+        }
+
+        let Some(buf) = buf else {
+            return Vec::new();
+        };
+        if buf.len() < size_of::<IP_ADAPTER_ADDRESSES_LH>() {
+            return Vec::new();
+        }
+
+        let mut servers = Vec::new();
+        let mut cur_ptr = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        let mut adapter_hops = 0usize;
+
+        while !cur_ptr.is_null() && adapter_hops < MAX_ADAPTER_HOPS {
+            adapter_hops += 1;
+            // SAFETY: `cur_ptr` points to a valid `IP_ADAPTER_ADDRESSES_LH` inside live `buf`.
+            let adapter = unsafe { ptr::read_unaligned(cur_ptr) };
+            // OperStatus == 1 corresponds to `IfOperStatusUp`.
+            if adapter.OperStatus.0 == 1 {
+                let mut dns_ptr: *const IP_ADAPTER_DNS_SERVER_ADDRESS_XP =
+                    adapter.FirstDnsServerAddress;
+                let mut dns_hops = 0usize;
+                while !dns_ptr.is_null() && dns_hops < MAX_DNS_HOPS_PER_ADAPTER {
+                    dns_hops += 1;
+                    // SAFETY: `dns_ptr` points to a valid DNS entry inside live `buf`.
+                    let dns_entry = unsafe { ptr::read_unaligned(dns_ptr) };
+                    let sa_ptr = dns_entry.Address.lpSockaddr;
+                    let sa_len = dns_entry.Address.iSockaddrLength as usize;
+                    if !sa_ptr.is_null() && sa_len >= size_of::<u16>() {
+                        // SAFETY: `sa_ptr` is non-null with at least 2 bytes for `sa_family`.
+                        let family = unsafe { (*sa_ptr).sa_family };
+                        if family == AF_INET && sa_len >= size_of::<SOCKADDR_IN>() {
+                            // SAFETY: Verified `sa_len >= size_of::<SOCKADDR_IN>()` and family == AF_INET.
+                            let sa_in =
+                                unsafe { ptr::read_unaligned(sa_ptr.cast::<SOCKADDR_IN>()) };
+                            // SAFETY: `S_un_b` is a valid view of the 4-byte IPv4 address union.
+                            let octets = unsafe {
+                                [
+                                    sa_in.sin_addr.S_un.S_un_b.s_b1,
+                                    sa_in.sin_addr.S_un.S_un_b.s_b2,
+                                    sa_in.sin_addr.S_un.S_un_b.s_b3,
+                                    sa_in.sin_addr.S_un.S_un_b.s_b4,
+                                ]
+                            };
+                            servers.push(Ipv4Addr::from(octets).to_string());
+                        } else if family == AF_INET6 && sa_len >= size_of::<SOCKADDR_IN6>() {
+                            // SAFETY: Verified `sa_len >= size_of::<SOCKADDR_IN6>()` and family == AF_INET6.
+                            let sa_in6 =
+                                unsafe { ptr::read_unaligned(sa_ptr.cast::<SOCKADDR_IN6>()) };
+                            // SAFETY: `Byte` is a valid 16-byte view of the IPv6 address union.
+                            let octets = unsafe { sa_in6.sin6_addr.u.Byte };
+                            servers.push(Ipv6Addr::from(octets).to_string());
+                        }
+                    }
+                    dns_ptr = dns_entry.Next;
+                }
+            }
+            cur_ptr = adapter.Next;
+        }
+
+        servers
+    }
+
+    fn read_user_root_ca_subjects() -> Vec<String> {
+        let store_name = w!("ROOT");
+        let flags = CERT_OPEN_STORE_FLAGS(CERT_SYSTEM_STORE_CURRENT_USER)
+            | CERT_STORE_OPEN_EXISTING_FLAG
+            | CERT_STORE_READONLY_FLAG;
+        // SAFETY: Opening CurrentUser ROOT store read-only; handle is closed by `CertStoreGuard`.
+        let Ok(store) = (unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                None,
+                flags,
+                Some(store_name.as_ptr().cast::<c_void>()),
+            )
+        }) else {
+            return Vec::new();
+        };
+        let _store_guard = CertStoreGuard(store);
+
+        let mut subjects = Vec::new();
+        let mut prev: *const CERT_CONTEXT = ptr::null();
+        let mut count = 0usize;
+
+        while count < MAX_CERT_ENUM_COUNT {
+            // SAFETY: `store` is open; passing `prev` frees the previous context automatically.
+            let ctx = unsafe { CertEnumCertificatesInStore(store, Some(prev)) };
+            if ctx.is_null() {
+                prev = ptr::null();
+                break;
+            }
+            prev = ctx;
+            count += 1;
+
+            // SAFETY: `ctx` is a valid non-null CERT_CONTEXT; passing None queries UTF-16 length.
+            let needed =
+                unsafe { CertGetNameStringW(ctx, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, None, None) };
+            if needed > 1 && needed <= 4096 {
+                let mut name_buf = vec![0u16; needed as usize];
+                // SAFETY: `name_buf` has exact length `needed` and `ctx` is valid.
+                let written = unsafe {
+                    CertGetNameStringW(
+                        ctx,
+                        CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                        0,
+                        None,
+                        Some(&mut name_buf),
+                    )
+                };
+                if written > 1
+                    && let Some(slice) = name_buf.get(..(written as usize).saturating_sub(1))
+                {
+                    let name = String::from_utf16_lossy(slice).trim().to_string();
+                    if !name.is_empty() {
+                        subjects.push(name);
+                    }
+                }
+            }
+        }
+
+        if !prev.is_null() {
+            // Free the last enumerated context when exiting early due to MAX_CERT_ENUM_COUNT.
+            let _free_last = CertContextGuard(prev);
+        }
+
+        subjects
+    }
+}
+
+impl NetworkBackend for WindowsNetworkBackend {
+    fn list_connections(&self) -> KraitResult<Vec<NetworkConnection>> {
+        let proc_map = snapshot_process_metadata();
+        let mut out = Vec::new();
+        Self::collect_tcp_v4(&proc_map, &mut out);
+        Self::collect_tcp_v6(&proc_map, &mut out);
+        Self::collect_udp_v4(&proc_map, &mut out);
+        Self::collect_udp_v6(&proc_map, &mut out);
+        Ok(out)
+    }
+
+    fn audit_network_config(&self) -> KraitResult<Vec<NetworkAuditFinding>> {
+        let mut findings = Vec::new();
+        if let Some(proxy) = Self::read_windows_proxy_finding() {
+            findings.push(proxy);
+        }
+        let dns_servers = Self::read_windows_dns_servers();
+        findings.extend(parse_dns_servers_custom(
+            &dns_servers,
+            "Windows IP Helper DNS",
+        ));
+        let root_subjects = Self::read_user_root_ca_subjects();
+        findings.extend(parse_user_root_ca_names(
+            &root_subjects,
+            "Windows CurrentUser Root Store",
+        ));
+        Ok(findings)
+    }
+}
+
+struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        // SAFETY: `ClipboardGuard` is constructed only immediately after `OpenClipboard` succeeds.
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+struct GlobalLockGuard(HGLOBAL);
+
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: `GlobalLockGuard` is constructed only immediately after `GlobalLock` returns non-null.
+        let _ = unsafe { GlobalUnlock(self.0) };
+    }
+}
+
+struct WindowsPrivacyBackend;
+
+impl WindowsPrivacyBackend {
+    fn read_consent_store(
+        device: MediaDeviceKind,
+        base_subkey: &str,
+        out: &mut Vec<(MediaDeviceKind, String, u64, u64)>,
+    ) {
+        let base_wide = str_to_wide_null(base_subkey);
+        let mut root_hkey = HKEY::default();
+        // SAFETY: `base_wide` is NUL-terminated UTF-16; handle is closed by `OwnedRegKey`.
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(base_wide.as_ptr()),
+                None,
+                KEY_READ,
+                &mut root_hkey,
+            )
+        }
+        .is_err()
+        {
+            return;
+        }
+        let _root_guard = OwnedRegKey(root_hkey);
+
+        for subkey_name in enumerate_registry_subkeys(root_hkey) {
+            if subkey_name.eq_ignore_ascii_case("NonPackaged") {
+                let np_path = format!(r"{base_subkey}\NonPackaged");
+                Self::read_consent_store_children(device, &np_path, out);
+                continue;
+            }
+            let child_wide = str_to_wide_null(&subkey_name);
+            let mut child_hkey = HKEY::default();
+            // SAFETY: `root_hkey` is open with KEY_READ and `child_wide` is NUL-terminated.
+            if unsafe {
+                RegOpenKeyExW(
+                    root_hkey,
+                    PCWSTR(child_wide.as_ptr()),
+                    None,
+                    KEY_READ,
+                    &mut child_hkey,
+                )
+            }
+            .is_ok()
+            {
+                let _child_guard = OwnedRegKey(child_hkey);
+                let start = query_reg_qword(child_hkey, "LastUsedTimeStart").unwrap_or(0);
+                let stop = query_reg_qword(child_hkey, "LastUsedTimeStop").unwrap_or(0);
+                if start > 0 {
+                    out.push((device, subkey_name, start, stop));
+                }
+            }
+        }
+    }
+
+    fn read_consent_store_children(
+        device: MediaDeviceKind,
+        parent_subkey: &str,
+        out: &mut Vec<(MediaDeviceKind, String, u64, u64)>,
+    ) {
+        let parent_wide = str_to_wide_null(parent_subkey);
+        let mut parent_hkey = HKEY::default();
+        // SAFETY: `parent_wide` is NUL-terminated UTF-16; handle is closed by `OwnedRegKey`.
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(parent_wide.as_ptr()),
+                None,
+                KEY_READ,
+                &mut parent_hkey,
+            )
+        }
+        .is_err()
+        {
+            return;
+        }
+        let _parent_guard = OwnedRegKey(parent_hkey);
+
+        for subkey_name in enumerate_registry_subkeys(parent_hkey) {
+            let child_wide = str_to_wide_null(&subkey_name);
+            let mut child_hkey = HKEY::default();
+            // SAFETY: `parent_hkey` is open with KEY_READ and `child_wide` is NUL-terminated.
+            if unsafe {
+                RegOpenKeyExW(
+                    parent_hkey,
+                    PCWSTR(child_wide.as_ptr()),
+                    None,
+                    KEY_READ,
+                    &mut child_hkey,
+                )
+            }
+            .is_ok()
+            {
+                let _child_guard = OwnedRegKey(child_hkey);
+                let start = query_reg_qword(child_hkey, "LastUsedTimeStart").unwrap_or(0);
+                let stop = query_reg_qword(child_hkey, "LastUsedTimeStop").unwrap_or(0);
+                if start > 0 {
+                    out.push((device, subkey_name, start, stop));
+                }
+            }
+        }
+    }
+}
+
+impl PrivacyBackend for WindowsPrivacyBackend {
+    fn list_media_usage(&self) -> KraitResult<Vec<MediaUsageEntry>> {
+        let mut raw_entries = Vec::new();
+        Self::read_consent_store(
+            MediaDeviceKind::Camera,
+            CAPABILITY_WEBCAM_SUBKEY,
+            &mut raw_entries,
+        );
+        Self::read_consent_store(
+            MediaDeviceKind::Microphone,
+            CAPABILITY_MICROPHONE_SUBKEY,
+            &mut raw_entries,
+        );
+        Ok(parse_windows_capability_media_entries(&raw_entries))
+    }
+
+    fn read_clipboard_text_transient(&self) -> KraitResult<Option<String>> {
+        // SAFETY: `IsClipboardFormatAvailable` has no preconditions and checks format availability
+        // without opening or locking the clipboard.
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_err() {
+            return Ok(None);
+        }
+        // SAFETY: Passing `None` associates the clipboard lock with the current task; `ClipboardGuard`
+        // unconditionally calls `CloseClipboard` on drop.
+        if unsafe { OpenClipboard(None) }.is_err() {
+            return Ok(None);
+        }
+        let _clip_guard = ClipboardGuard;
+
+        // SAFETY: Clipboard is currently open; returned HANDLE belongs to the clipboard and must NOT be freed.
+        let Ok(handle) = (unsafe { GetClipboardData(CF_UNICODETEXT) }) else {
+            return Ok(None);
+        };
+        if handle.is_invalid() {
+            return Ok(None);
+        }
+        let hglobal = HGLOBAL(handle.0);
+
+        // SAFETY: `hglobal` is a valid global memory handle returned by `GetClipboardData`.
+        let byte_size = unsafe { GlobalSize(hglobal) };
+        if byte_size < 2 {
+            return Ok(None);
+        }
+
+        // SAFETY: `hglobal` is valid while clipboard is open; `GlobalLockGuard` guarantees `GlobalUnlock`.
+        let locked_ptr = unsafe { GlobalLock(hglobal) };
+        if locked_ptr.is_null() {
+            return Ok(None);
+        }
+        let _lock_guard = GlobalLockGuard(hglobal);
+
+        let max_units = (byte_size / 2).min(MAX_CLIPBOARD_TRANSIENT_BYTES);
+        let mut units = Vec::with_capacity(max_units.min(1024));
+        let base = locked_ptr.cast::<u16>();
+        for idx in 0..max_units {
+            // SAFETY: `idx < byte_size / 2`, so `base.add(idx)` lies within the locked allocation.
+            let unit = unsafe { ptr::read_unaligned(base.add(idx)) };
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+        }
+
+        let decoded = String::from_utf16_lossy(&units);
+        Ok(truncate_clipboard_transient(&decoded))
+    }
+}
+
+struct WindowsAppInventoryBackend;
+
+impl AppInventoryBackend for WindowsAppInventoryBackend {
+    fn list_installed_apps(&self) -> KraitResult<Vec<InstalledAppInfo>> {
+        let mut by_name: HashMap<String, InstalledAppInfo> = HashMap::new();
+
+        for &(hive, subkey_str) in UNINSTALL_SUBKEYS {
+            let subkey_wide = str_to_wide_null(subkey_str);
+            let mut root_hkey = HKEY::default();
+            // SAFETY: `subkey_wide` is NUL-terminated UTF-16; handle is closed by `OwnedRegKey`.
+            if unsafe {
+                RegOpenKeyExW(
+                    hive,
+                    PCWSTR(subkey_wide.as_ptr()),
+                    None,
+                    KEY_READ,
+                    &mut root_hkey,
+                )
+            }
+            .is_err()
+            {
+                continue;
+            }
+            let _root_guard = OwnedRegKey(root_hkey);
+            let hive_tag = if hive == HKEY_LOCAL_MACHINE {
+                "hklm"
+            } else {
+                "hkcu"
+            };
+
+            for child_name in enumerate_registry_subkeys(root_hkey) {
+                let child_wide = str_to_wide_null(&child_name);
+                let mut child_hkey = HKEY::default();
+                // SAFETY: `root_hkey` is open with KEY_READ and `child_wide` is NUL-terminated.
+                if unsafe {
+                    RegOpenKeyExW(
+                        root_hkey,
+                        PCWSTR(child_wide.as_ptr()),
+                        None,
+                        KEY_READ,
+                        &mut child_hkey,
+                    )
+                }
+                .is_err()
+                {
+                    continue;
+                }
+                let _child_guard = OwnedRegKey(child_hkey);
+
+                if query_reg_dword(child_hkey, "SystemComponent") == Some(1) {
+                    continue;
+                }
+                if let Some(release_type) = query_reg_string(child_hkey, "ReleaseType") {
+                    let lower = release_type.to_ascii_lowercase();
+                    if lower.contains("update") || lower.contains("hotfix") {
+                        continue;
+                    }
+                }
+                let Some(display_name) = query_reg_string(child_hkey, "DisplayName") else {
+                    continue;
+                };
+                let publisher = query_reg_string(child_hkey, "Publisher");
+                let install_location =
+                    query_reg_string(child_hkey, "InstallLocation").map(PathBuf::from);
+                let dedup_key = display_name.to_ascii_lowercase();
+                let candidate = InstalledAppInfo {
+                    id: format!("win:{hive_tag}:{child_name}"),
+                    display_name,
+                    publisher,
+                    install_location,
+                    bundle_id: None,
+                };
+                match by_name.get(&dedup_key) {
+                    Some(existing)
+                        if existing.install_location.is_some()
+                            || candidate.install_location.is_none() => {}
+                    _ => {
+                        by_name.insert(dedup_key, candidate);
+                    }
+                }
+            }
+        }
+
+        let mut apps: Vec<InstalledAppInfo> = by_name.into_values().collect();
+        apps.sort_by_cached_key(|a| a.display_name.to_ascii_lowercase());
+        Ok(apps)
     }
 }

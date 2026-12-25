@@ -12,15 +12,20 @@ use krait_common::models::{
     BatteryInfo, DriveInfo, ProcessControlAction, ProcessInfo, SleepBlocker, SmartHealth,
     StartupEntry,
 };
+use krait_common::privacy::{
+    InstalledAppInfo, MediaUsageEntry, NetworkAuditFinding, NetworkConnection,
+};
 use krait_common::safety::{validate_cleanable_path, validate_controllable_process};
 use krait_common::security::SignatureStatus;
 
 use crate::PlatformBundle;
+use crate::parsers::truncate_clipboard_transient;
 use crate::shared::clamp_memory_limits;
 use crate::traits::{
-    ElevationLauncher, GpuBackend, HardwareBackend, IdleBackend, MemoryBackend, MemoryChunk,
-    PermissionBackend, ProcessBackend, SecretProtectionBackend, ServiceBackend, SignatureBackend,
-    StartupBackend, TamperBackend, TrashBackend,
+    AppInventoryBackend, ElevationLauncher, GpuBackend, HardwareBackend, IdleBackend,
+    MemoryBackend, MemoryChunk, NetworkBackend, PermissionBackend, PrivacyBackend, ProcessBackend,
+    SecretProtectionBackend, ServiceBackend, SignatureBackend, StartupBackend, TamperBackend,
+    TrashBackend,
 };
 
 /// Recorded invocation log exposed by [`MockPlatform`].
@@ -60,9 +65,14 @@ pub struct MockState {
     pub service_running: bool,
     pub service_requires_elevation: bool,
     pub service_installed_binary: Option<PathBuf>,
+    pub network_connections: Vec<NetworkConnection>,
+    pub network_audit_findings: Vec<NetworkAuditFinding>,
+    pub media_usage: Vec<MediaUsageEntry>,
+    pub clipboard_text: Option<String>,
+    pub installed_apps: Vec<InstalledAppInfo>,
 }
 
-/// Thread-safe configurable mock implementing all thirteen platform traits.
+/// Thread-safe configurable mock implementing all sixteen platform traits.
 #[derive(Clone, Default)]
 pub struct MockPlatform {
     state: Arc<Mutex<MockState>>,
@@ -111,7 +121,10 @@ impl MockPlatform {
             idle: arc.clone(),
             gpu: arc.clone(),
             tamper: arc.clone(),
-            service: arc,
+            service: arc.clone(),
+            network: arc.clone(),
+            privacy: arc.clone(),
+            apps: arc,
         }
     }
 }
@@ -502,5 +515,54 @@ impl ServiceBackend for MockPlatform {
         guard.service_running = false;
         guard.service_installed_binary = None;
         Ok(())
+    }
+}
+
+impl NetworkBackend for MockPlatform {
+    fn list_connections(&self) -> KraitResult<Vec<NetworkConnection>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        Ok(guard.network_connections.clone())
+    }
+
+    fn audit_network_config(&self) -> KraitResult<Vec<NetworkAuditFinding>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        Ok(guard.network_audit_findings.clone())
+    }
+}
+
+impl PrivacyBackend for MockPlatform {
+    fn list_media_usage(&self) -> KraitResult<Vec<MediaUsageEntry>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        Ok(guard.media_usage.clone())
+    }
+
+    fn read_clipboard_text_transient(&self) -> KraitResult<Option<String>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        Ok(guard
+            .clipboard_text
+            .as_deref()
+            .and_then(truncate_clipboard_transient))
+    }
+}
+
+impl AppInventoryBackend for MockPlatform {
+    fn list_installed_apps(&self) -> KraitResult<Vec<InstalledAppInfo>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        Ok(guard.installed_apps.clone())
     }
 }

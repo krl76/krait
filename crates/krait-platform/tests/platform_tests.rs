@@ -1708,3 +1708,406 @@ fn test_wave3a_auxiliary_parsers_service_manifest_validation_and_native_smoke() 
         .service_status()
         .expect("service_status should not fail");
 }
+
+#[test]
+fn test_proc_net_and_lsof_parsers_handle_ipv4_ipv6_and_malformed_rows() {
+    use krait_common::privacy::{ConnectionProtocol, ConnectionState};
+    use krait_platform::parsers::{parse_lsof_network_output, parse_proc_net_table};
+
+    let proc_tcp_v4 = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:D431 0A01A8C0:0D05 01 00000000:00000000 00:00000000 00000000  1000        0 67890 1 0000000000000000 20 4 0 10 -1
+   2: TRUNCATED_ROW
+   3: ZZZZZZZZ:0050 00000000:0000 0A 00:00 00:00 00 1000 0 99999
+";
+    let tcp_v4 = parse_proc_net_table(proc_tcp_v4, ConnectionProtocol::Tcp, false);
+    assert_eq!(tcp_v4.len(), 2);
+    assert_eq!(tcp_v4[0].0, 12345);
+    assert_eq!(tcp_v4[0].1.protocol, ConnectionProtocol::Tcp);
+    assert_eq!(tcp_v4[0].1.local_addr, "0.0.0.0");
+    assert_eq!(tcp_v4[0].1.local_port, 8080);
+    assert_eq!(tcp_v4[0].1.remote_addr, None);
+    assert_eq!(tcp_v4[0].1.remote_port, None);
+    assert_eq!(tcp_v4[0].1.state, ConnectionState::Listen);
+
+    assert_eq!(tcp_v4[1].0, 67890);
+    assert_eq!(tcp_v4[1].1.local_addr, "127.0.0.1");
+    assert_eq!(tcp_v4[1].1.local_port, 54321);
+    assert_eq!(tcp_v4[1].1.remote_addr.as_deref(), Some("192.168.1.10"));
+    assert_eq!(tcp_v4[1].1.remote_port, Some(3333));
+    assert_eq!(tcp_v4[1].1.state, ConnectionState::Established);
+
+    let proc_tcp_v6 = "\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 55555 1
+   1: 00000000000000000000000001000000:C738 00000000000000000000000001000000:20FB 06 00000000:00000000 00:00000000 00000000  1000        0 55556 1
+   2: 0000:01BB 0000:0000 0A 0:0 0:0 0 0 0 77777
+";
+    let tcp_v6 = parse_proc_net_table(proc_tcp_v6, ConnectionProtocol::Tcp, true);
+    assert_eq!(tcp_v6.len(), 2);
+    assert_eq!(tcp_v6[0].0, 55555);
+    assert_eq!(tcp_v6[0].1.local_addr, "::");
+    assert_eq!(tcp_v6[0].1.local_port, 443);
+    assert_eq!(tcp_v6[0].1.state, ConnectionState::Listen);
+
+    assert_eq!(tcp_v6[1].0, 55556);
+    assert_eq!(tcp_v6[1].1.local_addr, "::1");
+    assert_eq!(tcp_v6[1].1.local_port, 51000);
+    assert_eq!(tcp_v6[1].1.remote_addr.as_deref(), Some("::1"));
+    assert_eq!(tcp_v6[1].1.remote_port, Some(8443));
+    assert_eq!(tcp_v6[1].1.state, ConnectionState::TimeWait);
+
+    let proc_udp_v4 = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+   0: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 88888 2 0000000000000000 0
+";
+    let udp_v4 = parse_proc_net_table(proc_udp_v4, ConnectionProtocol::Udp, false);
+    assert_eq!(udp_v4.len(), 1);
+    assert_eq!(udp_v4[0].0, 88888);
+    assert_eq!(udp_v4[0].1.protocol, ConnectionProtocol::Udp);
+    assert_eq!(udp_v4[0].1.local_addr, "0.0.0.0");
+    assert_eq!(udp_v4[0].1.local_port, 5353);
+    assert_eq!(udp_v4[0].1.state, ConnectionState::Listen);
+
+    let lsof_sample = "\
+COMMAND     PID   USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+rapportd    512  alice    4u  IPv4 0x1234567890abcdef      0t0  TCP *:49152 (LISTEN)
+curl       1234  alice    5u  IPv4 0xabcdef1234567890      0t0  TCP 192.168.1.5:54321->93.184.216.34:443 (ESTABLISHED)
+mDNSRespo   310 _mdnsr   12u  IPv6 0x1122334455667788      0t0  UDP [::]:5353
+ssh        2000  alice    3u  IPv6 0x9988776655443322      0t0  TCP [::1]:51234->[::1]:22 (ESTABLISHED)
+Chrome\\x20H 900  alice   10u  IPv4 0x5544332211009988      0t0  TCP 127.0.0.1:9222 (LISTEN)
+badline    notapid
+short      444  alice    1u  IPv4 0x1 0t0 TCP *:*
+";
+    let lsof_conns = parse_lsof_network_output(lsof_sample);
+    assert_eq!(lsof_conns.len(), 5);
+    assert_eq!(lsof_conns[0].pid, 512);
+    assert_eq!(lsof_conns[0].process_name, "rapportd");
+    assert_eq!(lsof_conns[0].local_addr, "0.0.0.0");
+    assert_eq!(lsof_conns[0].local_port, 49152);
+    assert_eq!(lsof_conns[0].state, ConnectionState::Listen);
+
+    assert_eq!(lsof_conns[1].pid, 1234);
+    assert_eq!(lsof_conns[1].local_addr, "192.168.1.5");
+    assert_eq!(lsof_conns[1].local_port, 54321);
+    assert_eq!(lsof_conns[1].remote_addr.as_deref(), Some("93.184.216.34"));
+    assert_eq!(lsof_conns[1].remote_port, Some(443));
+    assert_eq!(lsof_conns[1].state, ConnectionState::Established);
+
+    assert_eq!(lsof_conns[2].protocol, ConnectionProtocol::Udp);
+    assert_eq!(lsof_conns[2].local_addr, "::");
+    assert_eq!(lsof_conns[2].local_port, 5353);
+    assert_eq!(lsof_conns[2].state, ConnectionState::Listen);
+
+    assert_eq!(lsof_conns[3].local_addr, "::1");
+    assert_eq!(lsof_conns[3].remote_addr.as_deref(), Some("::1"));
+    assert_eq!(lsof_conns[3].remote_port, Some(22));
+
+    assert_eq!(lsof_conns[4].process_name, "Chrome H");
+    assert_eq!(lsof_conns[4].local_addr, "127.0.0.1");
+    assert_eq!(lsof_conns[4].local_port, 9222);
+}
+
+#[test]
+fn test_network_audit_parsers_detect_proxy_custom_dns_and_user_root_ca() {
+    use krait_common::privacy::NetworkAuditKind;
+    use krait_platform::parsers::{
+        parse_resolv_conf_custom_dns, parse_scutil_proxy_and_dns, parse_user_root_ca_names,
+        parse_windows_proxy_setting,
+    };
+
+    assert!(parse_windows_proxy_setting(0, Some("127.0.0.1:8080")).is_none());
+    assert!(parse_windows_proxy_setting(1, Some("   ")).is_none());
+    let win_proxy = parse_windows_proxy_setting(1, Some("127.0.0.1:8888"))
+        .expect("enabled Windows proxy must produce finding");
+    assert_eq!(win_proxy.kind, NetworkAuditKind::SystemProxy);
+    assert_eq!(win_proxy.target, "127.0.0.1:8888");
+    assert_eq!(win_proxy.summary.key, "net_audit.summary_system_proxy");
+    assert_eq!(
+        win_proxy.summary.params.get("proxy").map(String::as_str),
+        Some("127.0.0.1:8888")
+    );
+
+    let scutil_proxy = "\
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 8080
+  HTTPProxy : 10.10.0.5
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : 127.0.0.1
+  ProxyAutoConfigEnable : 1
+  ProxyAutoConfigURLString : http://proxy.invalid/corp.pac
+}
+";
+    let scutil_dns = "\
+DNS configuration
+
+resolver #1
+  nameserver[0] : 192.168.1.1
+  nameserver[1] : 1.1.1.1
+  nameserver[2] : 198.51.100.53
+  nameserver[3] : 127.0.0.1
+";
+    let mac_findings = parse_scutil_proxy_and_dns(Some(scutil_proxy), Some(scutil_dns));
+    let proxy_findings: Vec<_> = mac_findings
+        .iter()
+        .filter(|f| f.kind == NetworkAuditKind::SystemProxy)
+        .collect();
+    assert_eq!(proxy_findings.len(), 3);
+    assert!(
+        proxy_findings
+            .iter()
+            .any(|f| f.target.contains("10.10.0.5:8080"))
+    );
+    assert!(
+        proxy_findings
+            .iter()
+            .any(|f| f.target.contains("127.0.0.1:1080"))
+    );
+    assert!(
+        proxy_findings
+            .iter()
+            .any(|f| f.target.contains("http://proxy.invalid/corp.pac"))
+    );
+
+    let mac_dns: Vec<_> = mac_findings
+        .iter()
+        .filter(|f| f.kind == NetworkAuditKind::CustomDns)
+        .collect();
+    assert_eq!(mac_dns.len(), 1);
+    assert_eq!(mac_dns[0].target, "198.51.100.53");
+    assert_eq!(mac_dns[0].summary.key, "net_audit.summary_custom_dns");
+    assert_eq!(
+        mac_dns[0].summary.params.get("server").map(String::as_str),
+        Some("198.51.100.53")
+    );
+
+    let resolv = "\
+# Generated by systemd-resolved
+nameserver 127.0.0.53
+nameserver 192.168.1.1
+nameserver 10.0.0.1
+nameserver 8.8.8.8
+nameserver 203.0.113.53 # suspicious custom dns
+nameserver 203.0.113.53
+";
+    let linux_dns = parse_resolv_conf_custom_dns(resolv);
+    assert_eq!(linux_dns.len(), 1);
+    assert_eq!(linux_dns[0].kind, NetworkAuditKind::CustomDns);
+    assert_eq!(linux_dns[0].target, "203.0.113.53");
+
+    let ca_subjects = vec![
+        "Microsoft Root Certificate Authority 2011".to_string(),
+        "DO_NOT_TRUST_FiddlerRoot".to_string(),
+        "Rogue MITM Proxy Root".to_string(),
+        "Rogue MITM Proxy Root".to_string(),
+        "   ".to_string(),
+    ];
+    let ca_findings = parse_user_root_ca_names(&ca_subjects, "Windows CurrentUser Root Store");
+    assert_eq!(ca_findings.len(), 2);
+    assert!(ca_findings.iter().all(|f| {
+        f.kind == NetworkAuditKind::UserRootCa
+            && f.severity == TamperSeverity::Critical
+            && f.summary.key == "net_audit.summary_user_root_ca"
+    }));
+    assert_eq!(
+        ca_findings[0]
+            .summary
+            .params
+            .get("subject")
+            .map(String::as_str),
+        Some("DO_NOT_TRUST_FiddlerRoot")
+    );
+}
+
+#[test]
+fn test_media_usage_and_app_inventory_parsers() {
+    use krait_common::privacy::MediaDeviceKind;
+    use krait_platform::parsers::{
+        parse_linux_desktop_app, parse_macos_app_plist_bytes,
+        parse_windows_capability_media_entries,
+    };
+
+    let media_raw = vec![
+        (
+            MediaDeviceKind::Camera,
+            r"C:#Program Files#Zoom#bin#Zoom.exe".to_string(),
+            133_500_000_000_000_000u64,
+            0u64,
+        ),
+        (
+            MediaDeviceKind::Microphone,
+            "Microsoft.WindowsSoundRecorder_8wekyb3d8bbwe".to_string(),
+            133_400_000_000_000_000u64,
+            133_400_005_000_000_000u64,
+        ),
+        (
+            MediaDeviceKind::Camera,
+            "NeverUsed.App_12345".to_string(),
+            0u64,
+            0u64,
+        ),
+    ];
+    let media = parse_windows_capability_media_entries(&media_raw);
+    assert_eq!(media.len(), 2);
+    assert_eq!(media[0].device, MediaDeviceKind::Camera);
+    assert!(media[0].active);
+    assert_eq!(media[0].app_name, "Zoom");
+    assert_eq!(
+        media[0].exe_path.as_deref(),
+        Some(Path::new(r"C:\Program Files\Zoom\bin\Zoom.exe"))
+    );
+    assert_eq!(media[1].device, MediaDeviceKind::Microphone);
+    assert!(!media[1].active);
+    assert_eq!(media[1].app_name, "Microsoft.WindowsSoundRecorder");
+
+    let info_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDisplayName</key>
+  <string>Example Editor</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.example.editor</string>
+</dict>
+</plist>
+"#;
+    let mac_app = parse_macos_app_plist_bytes(info_plist, Path::new("/Applications/Example.app"))
+        .expect("valid macOS Info.plist should parse");
+    assert_eq!(mac_app.display_name, "Example Editor");
+    assert_eq!(mac_app.bundle_id.as_deref(), Some("com.example.editor"));
+    assert_eq!(
+        mac_app.install_location.as_deref(),
+        Some(Path::new("/Applications/Example.app"))
+    );
+    assert!(
+        parse_macos_app_plist_bytes(b"not a plist", Path::new("/Applications/Bad.app")).is_none()
+    );
+
+    let desktop_good = "\
+[Desktop Entry]
+Type=Application
+Name=Obsidian
+Exec=\"/opt/Obsidian/obsidian\" %U
+";
+    let linux_app = parse_linux_desktop_app(
+        desktop_good,
+        Path::new("/usr/share/applications/md.obsidian.Obsidian.desktop"),
+    )
+    .expect("valid .desktop app should parse");
+    assert_eq!(linux_app.display_name, "Obsidian");
+    assert_eq!(linux_app.bundle_id.as_deref(), Some("md.obsidian.Obsidian"));
+    assert_eq!(
+        linux_app.install_location.as_deref(),
+        Some(Path::new("/opt/Obsidian/obsidian"))
+    );
+
+    let desktop_hidden = "[Desktop Entry]\nType=Application\nName=Hidden\nHidden=true\n";
+    assert!(
+        parse_linux_desktop_app(
+            desktop_hidden,
+            Path::new("/usr/share/applications/h.desktop")
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn test_mock_platform_wave3b_backends_roundtrip() {
+    use krait_common::privacy::{
+        ConnectionProtocol, ConnectionState, InstalledAppInfo, MediaDeviceKind, MediaUsageEntry,
+        NetworkAuditFinding, NetworkAuditKind, NetworkConnection,
+    };
+    use krait_platform::parsers::MAX_CLIPBOARD_TRANSIENT_BYTES;
+
+    let mock = MockPlatform::new();
+    let oversized = "A".repeat(MAX_CLIPBOARD_TRANSIENT_BYTES + 512);
+    mock.configure(|s| {
+        s.network_connections.push(NetworkConnection {
+            pid: 4242,
+            process_name: "worker.exe".to_string(),
+            exe_path: None,
+            protocol: ConnectionProtocol::Tcp,
+            local_addr: "192.168.1.5".to_string(),
+            local_port: 51000,
+            remote_addr: Some("198.51.100.20".to_string()),
+            remote_port: Some(3333),
+            state: ConnectionState::Established,
+            risk: None,
+            risk_summary: None,
+        });
+        s.network_audit_findings.push(NetworkAuditFinding {
+            id: "net_audit:proxy:mock".to_string(),
+            kind: NetworkAuditKind::SystemProxy,
+            severity: TamperSeverity::Warning,
+            target: "127.0.0.1:8080".to_string(),
+            summary: LocalizedText::new("net_audit.summary_system_proxy")
+                .with_param("proxy", "127.0.0.1:8080"),
+            technical_detail: "mock proxy".to_string(),
+        });
+        s.media_usage.push(MediaUsageEntry {
+            device: MediaDeviceKind::Camera,
+            pid: Some(4242),
+            app_name: "CameraApp".to_string(),
+            exe_path: None,
+            active: true,
+            detail: "mock active".to_string(),
+        });
+        s.clipboard_text = Some(oversized);
+        s.installed_apps.push(InstalledAppInfo {
+            id: "app:mock".to_string(),
+            display_name: "Mock App".to_string(),
+            publisher: Some("Mock Inc".to_string()),
+            install_location: None,
+            bundle_id: None,
+        });
+    });
+
+    let bundle = mock.into_bundle();
+    assert_eq!(bundle.network.list_connections().expect("conns").len(), 1);
+    assert_eq!(
+        bundle.network.audit_network_config().expect("audit").len(),
+        1
+    );
+    assert_eq!(bundle.privacy.list_media_usage().expect("media").len(), 1);
+
+    let clip = bundle
+        .privacy
+        .read_clipboard_text_transient()
+        .expect("clipboard")
+        .expect("clipboard text present");
+    assert_eq!(clip.len(), MAX_CLIPBOARD_TRANSIENT_BYTES);
+
+    let apps = bundle.apps.list_installed_apps().expect("apps");
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].display_name, "Mock App");
+
+    // Native host smoke checks for Wave 3B backends must never panic.
+    let native = native_platform();
+    let _conns = native
+        .network
+        .list_connections()
+        .expect("native list_connections should succeed");
+    let _net_audit = native
+        .network
+        .audit_network_config()
+        .expect("native audit_network_config should succeed");
+    let _media = native
+        .privacy
+        .list_media_usage()
+        .expect("native list_media_usage should succeed");
+    let _clip = native
+        .privacy
+        .read_clipboard_text_transient()
+        .expect("native read_clipboard_text_transient should succeed");
+    if let Some(ref txt) = _clip {
+        assert!(txt.len() <= MAX_CLIPBOARD_TRANSIENT_BYTES);
+    }
+    let _apps = native
+        .apps
+        .list_installed_apps()
+        .expect("native list_installed_apps should succeed");
+}

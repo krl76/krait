@@ -15,9 +15,10 @@ mod macos;
 mod windows;
 
 use crate::traits::{
-    ElevationLauncher, GpuBackend, HardwareBackend, IdleBackend, MemoryBackend, PermissionBackend,
-    ProcessBackend, SecretProtectionBackend, ServiceBackend, SignatureBackend, StartupBackend,
-    TamperBackend, TrashBackend,
+    AppInventoryBackend, ElevationLauncher, GpuBackend, HardwareBackend, IdleBackend,
+    MemoryBackend, NetworkBackend, PermissionBackend, PrivacyBackend, ProcessBackend,
+    SecretProtectionBackend, ServiceBackend, SignatureBackend, StartupBackend, TamperBackend,
+    TrashBackend,
 };
 
 /// Bundle of trait objects representing all OS backends required by Krait crates.
@@ -36,6 +37,9 @@ pub struct PlatformBundle {
     pub gpu: Arc<dyn GpuBackend>,
     pub tamper: Arc<dyn TamperBackend>,
     pub service: Arc<dyn ServiceBackend>,
+    pub network: Arc<dyn NetworkBackend>,
+    pub privacy: Arc<dyn PrivacyBackend>,
+    pub apps: Arc<dyn AppInventoryBackend>,
 }
 
 /// Constructs the native [`PlatformBundle`] for the host operating system.

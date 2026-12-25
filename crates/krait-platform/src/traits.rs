@@ -9,6 +9,9 @@ use krait_common::models::{
     BatteryInfo, DriveInfo, ProcessControlAction, ProcessInfo, SleepBlocker, SmartHealth,
     StartupEntry,
 };
+use krait_common::privacy::{
+    InstalledAppInfo, MediaUsageEntry, NetworkAuditFinding, NetworkConnection,
+};
 use krait_common::security::SignatureStatus;
 
 /// Bounded readable chunk extracted from a live process address space.
@@ -137,4 +140,31 @@ pub trait ServiceBackend: Send + Sync {
 
     /// Stops and completely uninstalls Krait's fixed-identity OS service.
     fn stop_and_uninstall_service(&self) -> KraitResult<()>;
+}
+
+/// Live per-process network socket enumeration and OS network configuration audit.
+pub trait NetworkBackend: Send + Sync {
+    /// Lists live per-process TCP and UDP connections without requiring elevation.
+    fn list_connections(&self) -> KraitResult<Vec<NetworkConnection>>;
+
+    /// Audits OS-level network configuration for manual proxies, custom DNS,
+    /// and user-installed root CA certificates.
+    fn audit_network_config(&self) -> KraitResult<Vec<NetworkAuditFinding>>;
+}
+
+/// Camera/microphone usage inspection and transient, zero-logging clipboard reads.
+pub trait PrivacyBackend: Send + Sync {
+    /// Lists applications currently or recently accessing camera or microphone hardware.
+    fn list_media_usage(&self) -> KraitResult<Vec<MediaUsageEntry>>;
+
+    /// Performs a transient, in-memory-only read of UTF-8 text currently in the OS clipboard,
+    /// hard-capped at [`crate::parsers::MAX_CLIPBOARD_TRANSIENT_BYTES`] (4096 bytes).
+    /// Returns `Ok(None)` when the clipboard is empty, non-text, or unavailable.
+    fn read_clipboard_text_transient(&self) -> KraitResult<Option<String>>;
+}
+
+/// Installed application inventory used by Clean Uninstaller / App Leftovers.
+pub trait AppInventoryBackend: Send + Sync {
+    /// Lists installed applications discovered from OS registries, app bundles, or desktop manifests.
+    fn list_installed_apps(&self) -> KraitResult<Vec<InstalledAppInfo>>;
 }

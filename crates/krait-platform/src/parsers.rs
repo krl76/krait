@@ -1,8 +1,9 @@
 //! Pure cross-OS parsers for OS command outputs, startup manifests, and hardware telemetry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::net::IpAddr;
+use std::io::Cursor;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 
 use krait_common::error::{KraitError, KraitResult};
@@ -11,6 +12,10 @@ use krait_common::i18n::LocalizedText;
 use krait_common::models::{
     BatteryInfo, SleepBlocker, SmartHealth, StartupEntry, StartupImpact, StartupOrigin,
     StartupScope,
+};
+use krait_common::privacy::{
+    ConnectionProtocol, ConnectionState, InstalledAppInfo, MediaDeviceKind, MediaUsageEntry,
+    NetworkAuditFinding, NetworkAuditKind, NetworkConnection,
 };
 use krait_common::security::SignatureStatus;
 use serde_json::Value as JsonValue;
@@ -2725,4 +2730,803 @@ pub fn render_linux_systemd_unit(daemon_binary: &Path) -> KraitResult<String> {
     Ok(format!(
         "[Unit]\nDescription=Krait Opt-In Background Guard ({LINUX_SYSTEMD_UNIT})\nAfter=local-fs.target\n\n[Service]\nType=simple\nExecStart=\"{raw}\" --service\nRestart=on-failure\nRestartSec=5\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=multi-user.target\n"
     ))
+}
+
+/// Hard upper bound (4 KiB) for transient, in-memory clipboard reads.
+pub const MAX_CLIPBOARD_TRANSIENT_BYTES: usize = 4096;
+
+/// Caps a transient clipboard string at [`MAX_CLIPBOARD_TRANSIENT_BYTES`] on a valid UTF-8
+/// boundary, returning `None` if empty. Never logs or persists input.
+#[must_use]
+pub fn truncate_clipboard_transient(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut end = raw.len().min(MAX_CLIPBOARD_TRANSIENT_BYTES);
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = raw.get(..end)?;
+    if slice.is_empty() {
+        None
+    } else {
+        Some(slice.to_string())
+    }
+}
+
+fn normalize_net_audit_id_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    let mut last_sep = false;
+    for ch in raw.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_sep = false;
+        } else if !last_sep && !out.is_empty() {
+            out.push('_');
+            last_sep = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "item".to_string()
+    } else {
+        out
+    }
+}
+
+fn parse_proc_net_endpoint(token: &str, ipv6: bool) -> Option<(IpAddr, u16)> {
+    let (ip_hex, port_hex) = token.split_once(':')?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    if !ipv6 {
+        if ip_hex.len() != 8 {
+            return None;
+        }
+        let raw = u32::from_str_radix(ip_hex, 16).ok()?;
+        return Some((IpAddr::V4(Ipv4Addr::from(raw.to_le_bytes())), port));
+    }
+
+    if ip_hex.len() != 32 {
+        return None;
+    }
+    let mut octets = [0u8; 16];
+    for word_idx in 0..4 {
+        let start = word_idx * 8;
+        let chunk = ip_hex.get(start..start + 8)?;
+        let word = u32::from_str_radix(chunk, 16).ok()?;
+        let dst = octets.get_mut(word_idx * 4..word_idx * 4 + 4)?;
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    Some((IpAddr::V6(Ipv6Addr::from(octets)), port))
+}
+
+/// Parses Linux `/proc/net/{tcp,tcp6,udp,udp6}` text into `(socket_inode, NetworkConnection)` rows.
+///
+/// Malformed or truncated rows are safely skipped with zero panics.
+#[must_use]
+pub fn parse_proc_net_table(
+    contents: &str,
+    protocol: ConnectionProtocol,
+    ipv6: bool,
+) -> Vec<(u64, NetworkConnection)> {
+    let mut out = Vec::new();
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("sl") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let (Some(&local_tok), Some(&remote_tok), Some(&state_tok), Some(&inode_tok)) =
+            (cols.get(1), cols.get(2), cols.get(3), cols.get(9))
+        else {
+            continue;
+        };
+
+        let Some((local_ip, local_port)) = parse_proc_net_endpoint(local_tok, ipv6) else {
+            continue;
+        };
+        let Some((remote_ip, remote_port)) = parse_proc_net_endpoint(remote_tok, ipv6) else {
+            continue;
+        };
+        let Ok(state_byte) = u8::from_str_radix(state_tok, 16) else {
+            continue;
+        };
+        let Ok(inode) = inode_tok.parse::<u64>() else {
+            continue;
+        };
+
+        let state = match state_byte {
+            0x01 => ConnectionState::Established,
+            0x02 => ConnectionState::SynSent,
+            0x06 => ConnectionState::TimeWait,
+            0x08 => ConnectionState::CloseWait,
+            0x0A => ConnectionState::Listen,
+            0x07 if protocol == ConnectionProtocol::Udp && remote_port == 0 => {
+                ConnectionState::Listen
+            }
+            _ => ConnectionState::Other,
+        };
+
+        let (remote_addr, remote_port_opt) = if remote_port == 0 && remote_ip.is_unspecified() {
+            (None, None)
+        } else {
+            (Some(remote_ip.to_string()), Some(remote_port))
+        };
+
+        out.push((
+            inode,
+            NetworkConnection {
+                pid: 0,
+                process_name: String::new(),
+                exe_path: None,
+                protocol,
+                local_addr: local_ip.to_string(),
+                local_port,
+                remote_addr,
+                remote_port: remote_port_opt,
+                state,
+                risk: None,
+                risk_summary: None,
+            },
+        ));
+    }
+    out
+}
+
+fn unescape_lsof_command(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes.get(idx) == Some(&b'\\')
+            && bytes.get(idx + 1) == Some(&b'x')
+            && let Some(hex_slice) = raw.get(idx + 2..idx + 4)
+            && let Ok(val) = u8::from_str_radix(hex_slice, 16)
+        {
+            out.push(val);
+            idx += 4;
+            continue;
+        }
+        if let Some(&b) = bytes.get(idx) {
+            out.push(b);
+        }
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_lsof_endpoint(raw: &str, ipv6: bool) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (host_raw, port_raw) = trimmed.rsplit_once(':')?;
+    let port = port_raw.parse::<u16>().ok()?;
+    let host_unbracketed = host_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_raw);
+    let host_no_zone = host_unbracketed
+        .split_once('%')
+        .map_or(host_unbracketed, |(h, _)| h);
+    let host = if host_no_zone == "*" {
+        if ipv6 { "::" } else { "0.0.0.0" }.to_string()
+    } else if host_no_zone.is_empty() {
+        return None;
+    } else {
+        host_no_zone.to_string()
+    };
+    Some((host, port))
+}
+
+/// Parses macOS `lsof -nP -iTCP -iUDP` output into [`NetworkConnection`] entries.
+///
+/// Malformed or truncated rows are safely skipped with zero panics.
+#[must_use]
+pub fn parse_lsof_network_output(output: &str) -> Vec<NetworkConnection> {
+    let mut out = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("COMMAND") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let (Some(&cmd_raw), Some(&pid_raw)) = (cols.first(), cols.get(1)) else {
+            continue;
+        };
+        let Ok(pid) = pid_raw.parse::<u32>() else {
+            continue;
+        };
+
+        let is_ipv6 = cols.iter().take(6).any(|c| c.eq_ignore_ascii_case("ipv6"));
+
+        let Some((proto_idx, protocol)) = cols.iter().enumerate().skip(4).find_map(|(i, &tok)| {
+            if tok.eq_ignore_ascii_case("tcp") {
+                Some((i, ConnectionProtocol::Tcp))
+            } else if tok.eq_ignore_ascii_case("udp") {
+                Some((i, ConnectionProtocol::Udp))
+            } else {
+                None
+            }
+        }) else {
+            continue;
+        };
+
+        let Some(&endpoint_tok) = cols.get(proto_idx + 1) else {
+            continue;
+        };
+        let state_tok = cols
+            .get(proto_idx + 2)
+            .copied()
+            .map(|s| s.trim_matches(|c| c == '(' || c == ')'));
+
+        let (local_part, remote_part) = match endpoint_tok.split_once("->") {
+            Some((l, r)) => (l, Some(r)),
+            None => (endpoint_tok, None),
+        };
+        let Some((local_addr, local_port)) = parse_lsof_endpoint(local_part, is_ipv6) else {
+            continue;
+        };
+        let (remote_addr, remote_port) = match remote_part {
+            Some(r) => match parse_lsof_endpoint(r, is_ipv6) {
+                Some((addr, port)) => (Some(addr), Some(port)),
+                None => continue,
+            },
+            None => (None, None),
+        };
+
+        let state = match state_tok {
+            Some(s) if s.eq_ignore_ascii_case("LISTEN") => ConnectionState::Listen,
+            Some(s) if s.eq_ignore_ascii_case("ESTABLISHED") => ConnectionState::Established,
+            Some(s) if s.eq_ignore_ascii_case("SYN_SENT") => ConnectionState::SynSent,
+            Some(s) if s.eq_ignore_ascii_case("TIME_WAIT") => ConnectionState::TimeWait,
+            Some(s) if s.eq_ignore_ascii_case("CLOSE_WAIT") => ConnectionState::CloseWait,
+            None if protocol == ConnectionProtocol::Udp => {
+                if remote_addr.is_none() {
+                    ConnectionState::Listen
+                } else {
+                    ConnectionState::Established
+                }
+            }
+            _ => ConnectionState::Other,
+        };
+
+        out.push(NetworkConnection {
+            pid,
+            process_name: unescape_lsof_command(cmd_raw),
+            exe_path: None,
+            protocol,
+            local_addr,
+            local_port,
+            remote_addr,
+            remote_port,
+            state,
+            risk: None,
+            risk_summary: None,
+        });
+    }
+    out
+}
+
+fn is_expected_or_well_known_dns(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() {
+                return true;
+            }
+            let octets = v4.octets();
+            // RFC 6598 CGNAT / Tailscale MagicDNS (100.64.0.0/10)
+            if octets[0] == 100 && (octets[1] & 0xC0) == 64 {
+                return true;
+            }
+            matches!(
+                octets,
+                [1, 1, 1, 1]
+                    | [1, 0, 0, 1]
+                    | [8, 8, 8, 8]
+                    | [8, 8, 4, 4]
+                    | [9, 9, 9, 9]
+                    | [149, 112, 112, 112]
+                    | [208, 67, 222, 222]
+                    | [208, 67, 220, 220]
+                    | [94, 140, 14, 14]
+                    | [94, 140, 15, 15]
+                    | [76, 76, 2, 0]
+                    | [76, 76, 10, 0]
+            )
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return true;
+            }
+            let segs = v6.segments();
+            // Link-local fe80::/10 or ULA fc00::/7
+            if (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xfe00) == 0xfc00 {
+                return true;
+            }
+            matches!(
+                v6.to_string().as_str(),
+                "2606:4700:4700::1111"
+                    | "2606:4700:4700::1001"
+                    | "2001:4860:4860::8888"
+                    | "2001:4860:4860::8844"
+                    | "2620:fe::fe"
+                    | "2620:fe::9"
+                    | "2620:119:35::35"
+                    | "2620:119:53::53"
+            )
+        }
+    }
+}
+
+/// Evaluates configured DNS server IP strings and flags unrecognized custom DNS servers.
+///
+/// Ignores loopback (`127.0.0.53`, `127.0.0.1`, `::1`), RFC1918/ULA/link-local router DNS,
+/// and well-known public resolvers (Cloudflare, Google, Quad9, OpenDNS, AdGuard, ControlD).
+#[must_use]
+pub fn parse_dns_servers_custom(servers: &[String], source: &str) -> Vec<NetworkAuditFinding> {
+    let mut findings = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in servers {
+        let trimmed = raw
+            .trim()
+            .split_once('%')
+            .map_or(raw.trim(), |(ip_part, _)| ip_part);
+        let Ok(ip) = trimmed.parse::<IpAddr>() else {
+            continue;
+        };
+        if is_expected_or_well_known_dns(ip) {
+            continue;
+        }
+        let canonical = ip.to_string();
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
+        findings.push(NetworkAuditFinding {
+            id: format!("net_audit:dns:{}", normalize_net_audit_id_token(&canonical)),
+            kind: NetworkAuditKind::CustomDns,
+            severity: TamperSeverity::Warning,
+            target: canonical.clone(),
+            summary: LocalizedText::new("net_audit.summary_custom_dns")
+                .with_param("server", &canonical),
+            technical_detail: format!("{source}: {canonical}"),
+        });
+    }
+    findings
+}
+
+/// Evaluates Windows `HKCU\...\Internet Settings` `ProxyEnable` + `ProxyServer` registry values.
+#[must_use]
+pub fn parse_windows_proxy_setting(
+    proxy_enable: u32,
+    proxy_server: Option<&str>,
+) -> Option<NetworkAuditFinding> {
+    if proxy_enable == 0 {
+        return None;
+    }
+    let server = proxy_server?.trim();
+    if server.is_empty() {
+        return None;
+    }
+    Some(NetworkAuditFinding {
+        id: format!("net_audit:proxy:{}", normalize_net_audit_id_token(server)),
+        kind: NetworkAuditKind::SystemProxy,
+        severity: TamperSeverity::Warning,
+        target: server.to_string(),
+        summary: LocalizedText::new("net_audit.summary_system_proxy").with_param("proxy", server),
+        technical_detail: format!(
+            "Windows WinINET ProxyEnable={proxy_enable}, ProxyServer={server}"
+        ),
+    })
+}
+
+/// Parses macOS `scutil --proxy` and `scutil --dns` output into [`NetworkAuditFinding`] items.
+#[must_use]
+pub fn parse_scutil_proxy_and_dns(
+    proxy_out: Option<&str>,
+    dns_out: Option<&str>,
+) -> Vec<NetworkAuditFinding> {
+    let mut findings = Vec::new();
+
+    if let Some(proxy_raw) = proxy_out {
+        let mut kv: BTreeMap<String, String> = BTreeMap::new();
+        for raw_line in proxy_raw.lines() {
+            let line = raw_line.trim();
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if !key.is_empty() && !val.is_empty() && !val.starts_with('<') {
+                    kv.insert(key.to_string(), val.to_string());
+                }
+            }
+        }
+
+        let mut push_proxy = |scheme: &str, host_key: &str, port_key: &str, enable_key: &str| {
+            let enabled = kv
+                .get(enable_key)
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            if enabled == 0 {
+                return;
+            }
+            let Some(host) = kv
+                .get(host_key)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            let proxy_str = match kv
+                .get(port_key)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(port) => format!("{scheme}://{host}:{port}"),
+                None => format!("{scheme}://{host}"),
+            };
+            findings.push(NetworkAuditFinding {
+                id: format!(
+                    "net_audit:proxy:{}",
+                    normalize_net_audit_id_token(&proxy_str)
+                ),
+                kind: NetworkAuditKind::SystemProxy,
+                severity: TamperSeverity::Warning,
+                target: proxy_str.clone(),
+                summary: LocalizedText::new("net_audit.summary_system_proxy")
+                    .with_param("proxy", &proxy_str),
+                technical_detail: format!("macOS scutil --proxy ({enable_key}=1): {proxy_str}"),
+            });
+        };
+
+        push_proxy("http", "HTTPProxy", "HTTPPort", "HTTPEnable");
+        push_proxy("https", "HTTPSProxy", "HTTPSPort", "HTTPSEnable");
+        push_proxy("socks", "SOCKSProxy", "SOCKSPort", "SOCKSEnable");
+
+        let pac_enabled = kv
+            .get("ProxyAutoConfigEnable")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        if pac_enabled != 0
+            && let Some(pac_url) = kv
+                .get("ProxyAutoConfigURLString")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            findings.push(NetworkAuditFinding {
+                id: format!("net_audit:proxy:{}", normalize_net_audit_id_token(pac_url)),
+                kind: NetworkAuditKind::SystemProxy,
+                severity: TamperSeverity::Warning,
+                target: pac_url.to_string(),
+                summary: LocalizedText::new("net_audit.summary_system_proxy")
+                    .with_param("proxy", pac_url),
+                technical_detail: format!(
+                    "macOS scutil --proxy (ProxyAutoConfigEnable=1): {pac_url}"
+                ),
+            });
+        }
+    }
+
+    if let Some(dns_raw) = dns_out {
+        let mut servers = Vec::new();
+        for raw_line in dns_raw.lines() {
+            let line = raw_line.trim();
+            if line.starts_with("nameserver[")
+                && let Some((_, val)) = line.split_once(':')
+            {
+                let ip_str = val.trim();
+                if !ip_str.is_empty() {
+                    servers.push(ip_str.to_string());
+                }
+            }
+        }
+        findings.extend(parse_dns_servers_custom(&servers, "macOS scutil --dns"));
+    }
+
+    findings
+}
+
+/// Parses Linux `/etc/resolv.conf` contents and flags unrecognized custom DNS servers.
+#[must_use]
+pub fn parse_resolv_conf_custom_dns(contents: &str) -> Vec<NetworkAuditFinding> {
+    let mut servers = Vec::new();
+    for raw_line in contents.lines() {
+        let without_comment = raw_line.split(['#', ';']).next().unwrap_or("").trim();
+        let mut parts = without_comment.split_whitespace();
+        if let (Some(key), Some(val)) = (parts.next(), parts.next())
+            && key.eq_ignore_ascii_case("nameserver")
+        {
+            servers.push(val.to_string());
+        }
+    }
+    parse_dns_servers_custom(&servers, "/etc/resolv.conf")
+}
+
+/// Parses HTTP/HTTPS/ALL proxy environment variables on Linux into [`NetworkAuditFinding`] items.
+#[must_use]
+pub fn parse_proxy_env_vars(pairs: &[(&str, String)]) -> Vec<NetworkAuditFinding> {
+    let mut findings = Vec::new();
+    let mut seen = HashSet::new();
+    for (var_name, raw_val) in pairs {
+        let trimmed = raw_val.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_ascii_lowercase()) {
+            continue;
+        }
+        findings.push(NetworkAuditFinding {
+            id: format!("net_audit:proxy:{}", normalize_net_audit_id_token(trimmed)),
+            kind: NetworkAuditKind::SystemProxy,
+            severity: TamperSeverity::Warning,
+            target: trimmed.to_string(),
+            summary: LocalizedText::new("net_audit.summary_system_proxy")
+                .with_param("proxy", trimmed),
+            technical_detail: format!("Environment proxy {var_name}={trimmed}"),
+        });
+    }
+    findings
+}
+
+const STANDARD_OS_ROOT_CA_NAMES: &[&str] = &[
+    "microsoft root certificate authority",
+    "microsoft root certificate authority 2010",
+    "microsoft root certificate authority 2011",
+    "microsoft root authority",
+    "microsoft ecc root certificate authority 2017",
+    "microsoft rsa root certificate authority 2017",
+    "apple root ca",
+    "apple root ca - g2",
+    "apple root ca - g3",
+    "digicert global root ca",
+    "digicert global root g2",
+    "digicert global root g3",
+    "isrg root x1",
+    "isrg root x2",
+    "globalsign root ca",
+    "baltimore cybertrust root",
+    "usertrust rsa certification authority",
+    "sectigo",
+];
+
+/// Evaluates certificate subject names from a user trust store and flags non-standard root CAs.
+#[must_use]
+pub fn parse_user_root_ca_names(
+    cert_subjects: &[String],
+    source: &str,
+) -> Vec<NetworkAuditFinding> {
+    let mut findings = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in cert_subjects {
+        let subject = raw.trim();
+        if subject.is_empty() {
+            continue;
+        }
+        let lower = subject.to_ascii_lowercase();
+        if STANDARD_OS_ROOT_CA_NAMES.contains(&lower.as_str()) {
+            continue;
+        }
+        if !seen.insert(lower) {
+            continue;
+        }
+        findings.push(NetworkAuditFinding {
+            id: format!(
+                "net_audit:user_root_ca:{}",
+                normalize_net_audit_id_token(subject)
+            ),
+            kind: NetworkAuditKind::UserRootCa,
+            severity: TamperSeverity::Critical,
+            target: subject.to_string(),
+            summary: LocalizedText::new("net_audit.summary_user_root_ca")
+                .with_param("subject", subject),
+            technical_detail: format!("{source}: {subject}"),
+        });
+    }
+    findings
+}
+
+/// Extracts certificate subject names from macOS `security dump-trust-settings` stdout.
+#[must_use]
+pub fn parse_macos_trust_settings_subjects(output: &str) -> Vec<String> {
+    let mut subjects = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("Cert ")
+            && let Some((_, name)) = line.split_once(':')
+        {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                subjects.push(trimmed.to_string());
+            }
+        }
+    }
+    subjects
+}
+
+/// Parses a macOS `.app/Contents/Info.plist` (XML or binary plist bytes) into [`InstalledAppInfo`].
+#[must_use]
+pub fn parse_macos_app_plist_bytes(bytes: &[u8], app_path: &Path) -> Option<InstalledAppInfo> {
+    let value = plist::Value::from_reader(Cursor::new(bytes)).ok()?;
+    let dict = value.as_dictionary()?;
+
+    let bundle_id = dict
+        .get("CFBundleIdentifier")
+        .and_then(plist::Value::as_string)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let fallback_name = app_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let display_name = dict
+        .get("CFBundleDisplayName")
+        .or_else(|| dict.get("CFBundleName"))
+        .and_then(plist::Value::as_string)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(fallback_name)?;
+
+    let publisher = dict
+        .get("CFBundlePublisher")
+        .and_then(plist::Value::as_string)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let id = match bundle_id.as_deref() {
+        Some(bid) => format!("macos:{bid}"),
+        None => format!("macos:{}", normalize_net_audit_id_token(&display_name)),
+    };
+
+    Some(InstalledAppInfo {
+        id,
+        display_name,
+        publisher,
+        install_location: Some(app_path.to_path_buf()),
+        bundle_id,
+    })
+}
+
+/// Parses a Linux Freedesktop `.desktop` application manifest into [`InstalledAppInfo`].
+#[must_use]
+pub fn parse_linux_desktop_app(contents: &str, desktop_path: &Path) -> Option<InstalledAppInfo> {
+    let mut in_desktop_entry = false;
+    let mut entry_type: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut exec: Option<String> = None;
+    let mut try_exec: Option<String> = None;
+    let mut hidden = false;
+    let mut no_display = false;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "Type" if entry_type.is_none() => entry_type = Some(val.to_string()),
+            "Name" if name.is_none() => name = Some(val.to_string()),
+            "Exec" if exec.is_none() => exec = Some(val.to_string()),
+            "TryExec" if try_exec.is_none() => try_exec = Some(val.to_string()),
+            "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
+            "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+
+    if hidden || no_display {
+        return None;
+    }
+    if let Some(ref ty) = entry_type
+        && !ty.eq_ignore_ascii_case("Application")
+    {
+        return None;
+    }
+
+    let display_name = name.filter(|s| !s.is_empty())?;
+    let stem = desktop_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| display_name.clone());
+
+    let install_location = exec
+        .as_deref()
+        .and_then(extract_executable_path)
+        .or_else(|| try_exec.as_deref().and_then(extract_executable_path));
+
+    Some(InstalledAppInfo {
+        id: format!("linux:{stem}"),
+        display_name,
+        publisher: None,
+        install_location,
+        bundle_id: Some(stem),
+    })
+}
+
+/// Parses Windows `CapabilityAccessManager\ConsentStore\{webcam,microphone}` subkey entries
+/// `(device, subkey_name, LastUsedTimeStart, LastUsedTimeStop)` into [`MediaUsageEntry`] items.
+///
+/// Active usage is `start > 0 && stop == 0`; recent inactive usage is `start > 0 && stop > 0`;
+/// never-used entries (`start == 0`) are skipped.
+#[must_use]
+pub fn parse_windows_capability_media_entries(
+    entries: &[(MediaDeviceKind, String, u64, u64)],
+) -> Vec<MediaUsageEntry> {
+    let mut sortable: Vec<(bool, u64, MediaUsageEntry)> = Vec::new();
+
+    for (device, raw_key, start, stop) in entries {
+        if *start == 0 {
+            continue;
+        }
+        let key = raw_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let active = *stop == 0;
+        let (app_name, exe_path) = if key.contains('#') {
+            let decoded = key.replace('#', "\\");
+            let path = PathBuf::from(&decoded);
+            let name = decoded
+                .rsplit(['\\', '/'])
+                .next()
+                .map(|file| {
+                    file.strip_suffix(".exe")
+                        .or_else(|| file.strip_suffix(".EXE"))
+                        .unwrap_or(file)
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&decoded)
+                .to_string();
+            (name, Some(path))
+        } else {
+            let clean_name = key
+                .split_once('_')
+                .map_or(key, |(prefix, _)| prefix)
+                .to_string();
+            (clean_name, None)
+        };
+
+        let detail = format!("LastUsedTimeStart={start}, LastUsedTimeStop={stop}");
+        sortable.push((
+            active,
+            *start,
+            MediaUsageEntry {
+                device: *device,
+                pid: None,
+                app_name,
+                exe_path,
+                active,
+                detail,
+            },
+        ));
+    }
+
+    sortable.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.app_name.cmp(&b.2.app_name))
+    });
+
+    sortable.into_iter().map(|(_, _, entry)| entry).collect()
 }

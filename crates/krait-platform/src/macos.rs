@@ -1,6 +1,6 @@
 //! macOS 13+ platform adapter isolating POSIX/macOS calls.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -15,17 +15,23 @@ use krait_common::models::{
     BatteryInfo, DriveInfo, ProcessControlAction, ProcessInfo, SleepBlocker, SmartHealth,
     StartupEntry, StartupScope,
 };
+use krait_common::privacy::{
+    InstalledAppInfo, MediaDeviceKind, MediaUsageEntry, NetworkAuditFinding, NetworkConnection,
+};
 use krait_common::safety::validate_controllable_process;
 use krait_common::security::SignatureStatus;
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::PlatformBundle;
 use crate::parsers::{
-    MACOS_LAUNCHD_LABEL, hosts_tamper_finding_id, launchd_domain_for_entry, parse_btm_dump,
-    parse_codesign_output, parse_hosts_tampering, parse_ioreg_battery_plist,
-    parse_ioreg_hid_idle_secs, parse_launchd_plist, parse_macos_gpu_plist, parse_pmset_assertions,
-    parse_smartctl_json, parse_spctl_and_csrutil, remove_hosts_hijack_line,
-    render_macos_launchd_plist, validate_daemon_binary_path, validate_startup_file_in_roots,
-    validate_startup_label,
+    MACOS_LAUNCHD_LABEL, MAX_CLIPBOARD_TRANSIENT_BYTES, hosts_tamper_finding_id,
+    launchd_domain_for_entry, parse_btm_dump, parse_codesign_output, parse_hosts_tampering,
+    parse_ioreg_battery_plist, parse_ioreg_hid_idle_secs, parse_launchd_plist,
+    parse_lsof_network_output, parse_macos_app_plist_bytes, parse_macos_gpu_plist,
+    parse_macos_trust_settings_subjects, parse_pmset_assertions, parse_scutil_proxy_and_dns,
+    parse_smartctl_json, parse_spctl_and_csrutil, parse_user_root_ca_names,
+    remove_hosts_hijack_line, render_macos_launchd_plist, truncate_clipboard_transient,
+    validate_daemon_binary_path, validate_startup_file_in_roots, validate_startup_label,
 };
 use crate::shared::{
     GuardedTrash, OwnerOnlySecretBackend, SysinfoProcessState, clamp_memory_limits,
@@ -33,9 +39,9 @@ use crate::shared::{
     shell_single_quote, validate_signature_target_path,
 };
 use crate::traits::{
-    ElevationLauncher, GpuBackend, HardwareBackend, IdleBackend, MemoryBackend, MemoryChunk,
-    PermissionBackend, ProcessBackend, ServiceBackend, SignatureBackend, StartupBackend,
-    TamperBackend,
+    AppInventoryBackend, ElevationLauncher, GpuBackend, HardwareBackend, IdleBackend,
+    MemoryBackend, MemoryChunk, NetworkBackend, PermissionBackend, PrivacyBackend, ProcessBackend,
+    ServiceBackend, SignatureBackend, StartupBackend, TamperBackend,
 };
 
 fn is_root() -> bool {
@@ -834,6 +840,203 @@ impl ServiceBackend for MacosServiceBackend {
     }
 }
 
+struct MacosNetworkBackend;
+
+impl MacosNetworkBackend {
+    fn snapshot_process_metadata() -> HashMap<u32, (String, Option<PathBuf>)> {
+        let mut map = HashMap::new();
+        let Ok(mut sys) = System::new() else {
+            return map;
+        };
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+        );
+        for (pid, proc_info) in sys.processes() {
+            map.insert(
+                pid.as_u32(),
+                (
+                    proc_info.name().to_string_lossy().into_owned(),
+                    proc_info.exe().map(Path::to_path_buf),
+                ),
+            );
+        }
+        map
+    }
+}
+
+impl NetworkBackend for MacosNetworkBackend {
+    fn list_connections(&self) -> KraitResult<Vec<NetworkConnection>> {
+        let output = match Command::new("lsof")
+            .args(["-nP", "-iTCP", "-iUDP"])
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(KraitError::Io(err)),
+        };
+        if output.stdout.is_empty() {
+            return Ok(Vec::new());
+        }
+        let proc_map = Self::snapshot_process_metadata();
+        let mut conns = parse_lsof_network_output(&String::from_utf8_lossy(&output.stdout));
+        for conn in &mut conns {
+            if let Some((full_name, exe)) = proc_map.get(&conn.pid) {
+                if !full_name.is_empty() {
+                    conn.process_name = full_name.clone();
+                }
+                conn.exe_path = exe.clone();
+            }
+        }
+        Ok(conns)
+    }
+
+    fn audit_network_config(&self) -> KraitResult<Vec<NetworkAuditFinding>> {
+        let proxy_out = Command::new("scutil")
+            .arg("--proxy")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let dns_out = Command::new("scutil")
+            .arg("--dns")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+
+        let mut findings = parse_scutil_proxy_and_dns(proxy_out.as_deref(), dns_out.as_deref());
+
+        if let Ok(out) = Command::new("security").arg("dump-trust-settings").output()
+            && out.status.success()
+        {
+            let subjects =
+                parse_macos_trust_settings_subjects(&String::from_utf8_lossy(&out.stdout));
+            findings.extend(parse_user_root_ca_names(
+                &subjects,
+                "macOS User Trust Settings",
+            ));
+        }
+
+        Ok(findings)
+    }
+}
+
+struct MacosPrivacyBackend;
+
+impl PrivacyBackend for MacosPrivacyBackend {
+    fn list_media_usage(&self) -> KraitResult<Vec<MediaUsageEntry>> {
+        let output = match Command::new("pmset").args(["-g", "assertions"]).output() {
+            Ok(out) if out.status.success() => out,
+            _ => return Ok(Vec::new()),
+        };
+        let blockers = parse_pmset_assertions(&String::from_utf8_lossy(&output.stdout));
+        let mut entries = Vec::new();
+        for blocker in blockers {
+            let combined = format!(
+                "{} {} {}",
+                blocker.process_or_source, blocker.category, blocker.reason
+            )
+            .to_ascii_lowercase();
+            let device = if combined.contains("camera")
+                || combined.contains("avcapture")
+                || combined.contains("vdcassistant")
+            {
+                Some(MediaDeviceKind::Camera)
+            } else if combined.contains("com.apple.audio")
+                || combined.contains("coreaudio")
+                || combined.contains("microphone")
+            {
+                Some(MediaDeviceKind::Microphone)
+            } else {
+                None
+            };
+            let Some(device) = device else {
+                continue;
+            };
+            let app_name = blocker
+                .process_or_source
+                .split_once(" (pid ")
+                .map_or(blocker.process_or_source.as_str(), |(name, _)| name)
+                .trim()
+                .to_string();
+            let pid = blocker
+                .process_or_source
+                .split_once(" (pid ")
+                .and_then(|(_, rest)| rest.strip_suffix(')'))
+                .and_then(|digits| digits.trim().parse::<u32>().ok());
+            entries.push(MediaUsageEntry {
+                device,
+                pid,
+                app_name,
+                exe_path: None,
+                active: true,
+                detail: format!("{}: {}", blocker.category, blocker.reason),
+            });
+        }
+        Ok(entries)
+    }
+
+    fn read_clipboard_text_transient(&self) -> KraitResult<Option<String>> {
+        let output = match Command::new("pbpaste").output() {
+            Ok(out) if out.status.success() => out,
+            _ => return Ok(None),
+        };
+        let cap = output.stdout.len().min(MAX_CLIPBOARD_TRANSIENT_BYTES + 4);
+        let raw = String::from_utf8_lossy(output.stdout.get(..cap).unwrap_or(&[]));
+        Ok(truncate_clipboard_transient(&raw))
+    }
+}
+
+struct MacosAppInventoryBackend;
+
+impl MacosAppInventoryBackend {
+    fn scan_apps_dir(dir: &Path, seen: &mut HashSet<String>, out: &mut Vec<InstalledAppInfo>) {
+        const MAX_PLIST_BYTES: u64 = 2 * 1024 * 1024;
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for item in entries.flatten() {
+            let path = item.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("app") || !path.is_dir() {
+                continue;
+            }
+            let plist_path = path.join("Contents").join("Info.plist");
+            let Ok(meta) = fs::metadata(&plist_path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_PLIST_BYTES {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&plist_path) else {
+                continue;
+            };
+            if let Some(app) = parse_macos_app_plist_bytes(&bytes, &path)
+                && seen.insert(app.id.clone())
+            {
+                out.push(app);
+            }
+        }
+    }
+}
+
+impl AppInventoryBackend for MacosAppInventoryBackend {
+    fn list_installed_apps(&self) -> KraitResult<Vec<InstalledAppInfo>> {
+        let mut seen = HashSet::new();
+        let mut apps = Vec::new();
+        Self::scan_apps_dir(Path::new("/Applications"), &mut seen, &mut apps);
+        Self::scan_apps_dir(Path::new("/Applications/Utilities"), &mut seen, &mut apps);
+        Self::scan_apps_dir(Path::new("/System/Applications"), &mut seen, &mut apps);
+        if let Some(home) = std::env::var_os("HOME") {
+            let user_apps = PathBuf::from(home).join("Applications");
+            Self::scan_apps_dir(&user_apps, &mut seen, &mut apps);
+        }
+        apps.sort_by_cached_key(|a| a.display_name.to_ascii_lowercase());
+        Ok(apps)
+    }
+}
+
 /// Builds the native macOS [`PlatformBundle`].
 #[must_use]
 pub fn native_platform() -> PlatformBundle {
@@ -851,5 +1054,8 @@ pub fn native_platform() -> PlatformBundle {
         gpu: Arc::new(MacosGpuBackend),
         tamper: Arc::new(MacosTamperBackend),
         service: Arc::new(MacosServiceBackend),
+        network: Arc::new(MacosNetworkBackend),
+        privacy: Arc::new(MacosPrivacyBackend),
+        apps: Arc::new(MacosAppInventoryBackend),
     }
 }
