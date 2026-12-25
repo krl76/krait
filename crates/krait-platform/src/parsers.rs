@@ -1,0 +1,990 @@
+//! Pure cross-OS parsers for OS command outputs, startup manifests, and hardware telemetry.
+
+use std::path::{Path, PathBuf};
+
+use krait_common::error::{KraitError, KraitResult};
+use krait_common::models::{
+    BatteryInfo, SleepBlocker, SmartHealth, StartupEntry, StartupImpact, StartupOrigin,
+    StartupScope,
+};
+use serde_json::Value as JsonValue;
+
+const POWERCFG_DENIED_SUBSTRINGS: &[&str] = &[
+    "requires administrator",
+    "must be executed from an elevated",
+    "must be run from an elevated",
+    "access is denied",
+    "do not have permission",
+    "0x80070005",
+    "требуются права администратора",
+    "необходимы права администратора",
+    "отказано в доступе",
+    "повышенными привилегиями",
+    "privilegios de administrador",
+    "acceso denegado",
+    "privilegios elevados",
+    "需要管理员",
+    "拒绝访问",
+    "提升的命令提示符",
+];
+
+const POWERCFG_NONE_TOKENS: &[&str] = &[
+    "none.", "none", "нет.", "нет", "ninguno.", "ninguno", "ninguna.", "无。", "无",
+];
+
+fn contains_error_code_5(lower: &str) -> bool {
+    for needle in ["error 5", "error: 5", "ошибка 5", "ошибка: 5"] {
+        for (idx, _) in lower.match_indices(needle) {
+            let after = lower.get(idx + needle.len()..).unwrap_or("");
+            if !after.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parses Windows `powercfg /requests` output into structured sleep blockers.
+///
+/// Maps localized administrator/access-denied responses to [`KraitError::ElevationRequired`].
+pub fn parse_powercfg_requests(raw: &str) -> KraitResult<Vec<SleepBlocker>> {
+    let lower = raw.to_lowercase();
+    if POWERCFG_DENIED_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+        || contains_error_code_5(&lower)
+    {
+        return Err(KraitError::ElevationRequired {
+            action: "query_sleep_blockers".to_string(),
+        });
+    }
+
+    let mut blockers = Vec::new();
+    let mut current_category: Option<String> = None;
+    let mut pending_source: Option<String> = None;
+
+    let flush_pending =
+        |category: &Option<String>, pending: &mut Option<String>, out: &mut Vec<SleepBlocker>| {
+            if let (Some(cat), Some(source)) = (category, pending.take()) {
+                out.push(SleepBlocker {
+                    category: cat.clone(),
+                    process_or_source: source,
+                    reason: String::new(),
+                });
+            }
+        };
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            flush_pending(&current_category, &mut pending_source, &mut blockers);
+            continue;
+        }
+
+        if let Some(header) = line.strip_suffix(':')
+            && !header.is_empty()
+            && header
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            flush_pending(&current_category, &mut pending_source, &mut blockers);
+            current_category = Some(header.to_string());
+            continue;
+        }
+
+        let Some(ref category) = current_category else {
+            continue;
+        };
+
+        let line_lower = line.to_lowercase();
+        if POWERCFG_NONE_TOKENS.contains(&line_lower.as_str()) {
+            pending_source = None;
+            continue;
+        }
+
+        if line.starts_with('[') && line.contains(']') {
+            flush_pending(&current_category, &mut pending_source, &mut blockers);
+            pending_source = Some(line.to_string());
+        } else if let Some(source) = pending_source.take() {
+            blockers.push(SleepBlocker {
+                category: category.clone(),
+                process_or_source: source,
+                reason: line.to_string(),
+            });
+        } else {
+            blockers.push(SleepBlocker {
+                category: category.clone(),
+                process_or_source: line.to_string(),
+                reason: String::new(),
+            });
+        }
+    }
+
+    flush_pending(&current_category, &mut pending_source, &mut blockers);
+    Ok(blockers)
+}
+
+/// Parses macOS `pmset -g assertions` output into structured sleep blockers.
+#[must_use]
+pub fn parse_pmset_assertions(raw: &str) -> Vec<SleepBlocker> {
+    let mut blockers = Vec::new();
+    let mut in_owning_section = false;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.eq_ignore_ascii_case("Listed by owning process:") {
+            in_owning_section = true;
+            continue;
+        }
+        if !in_owning_section || line.is_empty() {
+            continue;
+        }
+        if !line.starts_with("pid ") {
+            if line.ends_with(':') {
+                in_owning_section = false;
+            }
+            continue;
+        }
+
+        // Format: pid 412(caffeinate): [0x...] 00:12:34 PreventUserIdleSystemSleep named: "Reason"
+        let Some((pid_part, rest)) = line.split_once("): ") else {
+            continue;
+        };
+        let pid_body = pid_part.strip_prefix("pid ").unwrap_or(pid_part);
+        let process_or_source = match pid_body.split_once('(') {
+            Some((pid_num, proc_name)) => format!("{} (pid {})", proc_name.trim(), pid_num.trim()),
+            None => pid_body.trim().to_string(),
+        };
+
+        let Some((_, after_bracket)) = rest.split_once("] ") else {
+            continue;
+        };
+        let mut tokens = after_bracket.split_whitespace();
+        let _duration = tokens.next();
+        let Some(category) = tokens.next() else {
+            continue;
+        };
+
+        let reason = after_bracket
+            .split_once("named:")
+            .map(|(_, tail)| tail.trim().trim_matches('"').to_string())
+            .unwrap_or_default();
+
+        blockers.push(SleepBlocker {
+            category: category.to_string(),
+            process_or_source,
+            reason,
+        });
+    }
+
+    blockers
+}
+
+/// Parses Linux `systemd-inhibit --list` output into structured sleep blockers.
+#[must_use]
+pub fn parse_systemd_inhibit(raw: &str) -> Vec<SleepBlocker> {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| {
+            let t = line.trim();
+            !t.is_empty() && !t.ends_with("inhibitors listed.") && !t.ends_with("inhibitor listed.")
+        })
+        .collect();
+
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    let Some(&first) = lines.first() else {
+        return Vec::new();
+    };
+    let header_offsets = extract_column_offsets(
+        first,
+        &["WHO", "UID", "USER", "PID", "COMM", "WHAT", "WHY", "MODE"],
+    );
+
+    let data_lines = if header_offsets.is_some() {
+        lines.get(1..).unwrap_or(&[])
+    } else {
+        lines.as_slice()
+    };
+
+    let mut blockers = Vec::new();
+    for line in data_lines {
+        if let Some(ref offsets) = header_offsets {
+            let (Some(&c0), Some(&c1), Some(&c3), Some(&c4), Some(&c5), Some(&c6)) = (
+                offsets.first(),
+                offsets.get(1),
+                offsets.get(3),
+                offsets.get(4),
+                offsets.get(5),
+                offsets.get(6),
+            ) else {
+                continue;
+            };
+            let who = slice_chars(line, c0, Some(c1)).trim();
+            let pid = slice_chars(line, c3, Some(c4)).trim();
+            let comm = slice_chars(line, c4, Some(c5)).trim();
+            let what = slice_chars(line, c5, Some(c6)).trim();
+            let why_and_mode = slice_chars(line, c6, None).trim();
+            // In `systemd-inhibit --list`, long WHY values push the trailing MODE token
+            // past the header column offset, so strip the final MODE token safely.
+            let why = match why_and_mode.rsplit_once(char::is_whitespace) {
+                Some((reason_part, "block" | "delay" | "block-weak" | "block:delay")) => {
+                    reason_part.trim()
+                }
+                _ => match offsets.get(7) {
+                    Some(&c7) => slice_chars(line, c6, Some(c7)).trim(),
+                    None => why_and_mode,
+                },
+            };
+            if what.is_empty() && who.is_empty() {
+                continue;
+            }
+            let process_or_source = format_inhibit_source(who, comm, pid);
+            blockers.push(SleepBlocker {
+                category: what.to_string(),
+                process_or_source,
+                reason: why.to_string(),
+            });
+        } else {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let (Some(&who), Some(&pid), Some(&comm), Some(&what)) =
+                (parts.first(), parts.get(3), parts.get(4), parts.get(5))
+            else {
+                continue;
+            };
+            if parts.len() < 7 {
+                continue;
+            }
+            let why_end = parts.len().saturating_sub(1);
+            let why = parts.get(6..why_end).unwrap_or(&[]).join(" ");
+            blockers.push(SleepBlocker {
+                category: what.to_string(),
+                process_or_source: format_inhibit_source(who, comm, pid),
+                reason: why,
+            });
+        }
+    }
+
+    blockers
+}
+
+fn extract_column_offsets(header: &str, names: &[&str]) -> Option<Vec<usize>> {
+    let mut offsets = Vec::with_capacity(names.len());
+    let mut search_from = 0usize;
+    for name in names {
+        let rest = header.get(search_from..)?;
+        let byte_rel = rest.find(name)?;
+        let byte_abs = search_from + byte_rel;
+        let char_idx = header.get(..byte_abs)?.chars().count();
+        offsets.push(char_idx);
+        search_from = byte_abs + name.len();
+    }
+    Some(offsets)
+}
+
+fn slice_chars(s: &str, start_char: usize, end_char: Option<usize>) -> &str {
+    let start_byte = s
+        .char_indices()
+        .nth(start_char)
+        .map_or(s.len(), |(idx, _)| idx);
+    let end_byte = match end_char {
+        Some(end) => s.char_indices().nth(end).map_or(s.len(), |(idx, _)| idx),
+        None => s.len(),
+    };
+    if start_byte >= end_byte {
+        return "";
+    }
+    s.get(start_byte..end_byte).unwrap_or("")
+}
+
+fn format_inhibit_source(who: &str, comm: &str, pid: &str) -> String {
+    if !who.is_empty() && !pid.is_empty() {
+        format!("{who} (pid {pid})")
+    } else if !who.is_empty() {
+        who.to_string()
+    } else if !comm.is_empty() {
+        comm.to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+/// Parses a Linux XDG `.desktop` autostart entry into a [`StartupEntry`].
+#[must_use]
+pub fn parse_xdg_desktop_entry(
+    path: &Path,
+    scope: StartupScope,
+    content: &str,
+) -> Option<StartupEntry> {
+    let mut in_desktop_entry = false;
+    let mut name: Option<String> = None;
+    let mut exec: Option<String> = None;
+    let mut hidden = false;
+    let mut gnome_enabled = true;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "Name" if name.is_none() => name = Some(value.to_string()),
+            "Exec" => exec = Some(value.to_string()),
+            "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
+            "X-GNOME-Autostart-enabled" => gnome_enabled = !value.eq_ignore_ascii_case("false"),
+            _ => {}
+        }
+    }
+
+    let command = exec.filter(|s| !s.is_empty())?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("entry.desktop");
+    let display_name = name
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| file_name.trim_end_matches(".desktop").to_string());
+    let executable_path = extract_executable_path(&command);
+    let origin = classify_startup_origin(executable_path.as_deref());
+    let scope_tag = scope_tag(scope);
+
+    Some(StartupEntry {
+        id: format!("xdg:{scope_tag}:{file_name}"),
+        name: display_name,
+        command,
+        executable_path,
+        declared_publisher: None,
+        verified_signature: false,
+        impact: estimate_startup_impact(origin),
+        origin,
+        impact_is_estimate: true,
+        scope,
+        source_kind: "xdg_autostart".to_string(),
+        source_location: path.to_string_lossy().into_owned(),
+        enabled: !hidden && gnome_enabled,
+        requires_elevation: matches!(scope, StartupScope::System),
+    })
+}
+
+/// Parses a macOS `launchd` XML `.plist` agent or daemon definition.
+#[must_use]
+pub fn parse_launchd_plist(
+    path: &Path,
+    scope: StartupScope,
+    content: &str,
+) -> Option<StartupEntry> {
+    let value = plist::Value::from_reader_xml(content.as_bytes()).ok()?;
+    let dict = value.as_dictionary()?;
+
+    let label = dict
+        .get("Label")
+        .and_then(plist::Value::as_string)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+
+    let program_args: Vec<String> = dict
+        .get("ProgramArguments")
+        .and_then(plist::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(plist::Value::as_string)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let program = dict
+        .get("Program")
+        .and_then(plist::Value::as_string)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+
+    let executable_path = program_args
+        .first()
+        .cloned()
+        .or_else(|| program.clone())
+        .map(PathBuf::from);
+
+    let command = if !program_args.is_empty() {
+        program_args
+            .iter()
+            .map(|arg| {
+                if arg.contains(' ') {
+                    format!("\"{arg}\"")
+                } else {
+                    arg.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        program?
+    };
+
+    let disabled = dict
+        .get("Disabled")
+        .and_then(plist::Value::as_boolean)
+        .unwrap_or(false);
+
+    let display_name = label.or_else(|| {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+    })?;
+
+    let path_str = path.to_string_lossy();
+    let source_kind = if matches!(scope, StartupScope::System) && path_str.contains("LaunchDaemons")
+    {
+        "launchd_daemon"
+    } else {
+        "launchd_agent"
+    };
+    let origin = classify_startup_origin(executable_path.as_deref());
+
+    Some(StartupEntry {
+        id: format!("launchd:{}:{display_name}", scope_tag(scope)),
+        name: display_name,
+        command,
+        executable_path,
+        declared_publisher: None,
+        verified_signature: false,
+        impact: estimate_startup_impact(origin),
+        origin,
+        impact_is_estimate: true,
+        scope,
+        source_kind: source_kind.to_string(),
+        source_location: path_str.into_owned(),
+        enabled: !disabled,
+        requires_elevation: matches!(scope, StartupScope::System),
+    })
+}
+
+/// Parses macOS 13+ `sfltool dumpbtm` output into startup entries.
+#[must_use]
+pub fn parse_btm_dump(raw: &str) -> Vec<StartupEntry> {
+    let mut entries = Vec::new();
+    let mut current = BtmRecord::default();
+    let mut in_item = false;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('#') && line.ends_with(':') {
+            if in_item && let Some(entry) = current.into_entry() {
+                entries.push(entry);
+            }
+            current = BtmRecord::default();
+            in_item = true;
+            continue;
+        }
+        if !in_item || line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "Name" => current.name = Some(value.to_string()),
+            "Developer Name" if !value.eq_ignore_ascii_case("(null)") && !value.is_empty() => {
+                current.developer = Some(value.to_string());
+            }
+            "Disposition" => current.disposition = Some(value.to_string()),
+            "Identifier" => current.identifier = Some(value.to_string()),
+            "URL" => current.url = Some(value.to_string()),
+            "Executable Path" => current.executable_path = Some(value.to_string()),
+            "Type" => current.item_type = Some(value.to_string()),
+            _ => {}
+        }
+    }
+
+    if in_item && let Some(entry) = current.into_entry() {
+        entries.push(entry);
+    }
+
+    entries
+}
+
+#[derive(Default)]
+struct BtmRecord {
+    name: Option<String>,
+    developer: Option<String>,
+    disposition: Option<String>,
+    identifier: Option<String>,
+    url: Option<String>,
+    executable_path: Option<String>,
+    item_type: Option<String>,
+}
+
+impl BtmRecord {
+    fn into_entry(self) -> Option<StartupEntry> {
+        let name = self.name.filter(|s| !s.is_empty())?;
+        let raw_path = self
+            .executable_path
+            .or_else(|| {
+                self.url
+                    .as_deref()
+                    .map(|u| decode_file_url_path(u.strip_prefix("file://").unwrap_or(u)))
+            })
+            .filter(|s| !s.is_empty());
+
+        let command = raw_path
+            .clone()
+            .or_else(|| self.identifier.clone())
+            .unwrap_or_else(|| name.clone());
+        let executable_path = raw_path.as_deref().map(PathBuf::from);
+        let origin = classify_startup_origin(executable_path.as_deref());
+
+        let enabled = match self.disposition.as_deref() {
+            Some(disp) => {
+                let lower = disp.to_ascii_lowercase();
+                if lower.contains("disabled") {
+                    false
+                } else {
+                    lower.contains("enabled")
+                }
+            }
+            None => true,
+        };
+
+        let is_system_daemon = raw_path
+            .as_deref()
+            .is_some_and(|p| p.starts_with("/Library/LaunchDaemons"))
+            || self
+                .item_type
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("daemon"));
+        let scope = if is_system_daemon {
+            StartupScope::System
+        } else {
+            StartupScope::User
+        };
+
+        let id_key = self.identifier.as_deref().unwrap_or(&name);
+        Some(StartupEntry {
+            id: format!("btm:{}:{id_key}", scope_tag(scope)),
+            name,
+            command,
+            executable_path,
+            declared_publisher: self.developer,
+            verified_signature: false,
+            impact: estimate_startup_impact(origin),
+            origin,
+            impact_is_estimate: true,
+            scope,
+            source_kind: "macos_btm".to_string(),
+            source_location: self.url.or(raw_path).unwrap_or_default(),
+            enabled,
+            requires_elevation: matches!(scope, StartupScope::System),
+        })
+    }
+}
+
+/// Parses Windows `schtasks /query /xml` output and extracts logon/boot-triggered startup tasks.
+#[must_use]
+pub fn parse_schtasks_xml(raw: &str) -> Vec<StartupEntry> {
+    let mut entries = Vec::new();
+    let mut remaining = raw;
+
+    while let Some(task_start) = remaining.find("<Task") {
+        let after_start = remaining.get(task_start..).unwrap_or("");
+        let Some(task_end_rel) = after_start.find("</Task>") else {
+            break;
+        };
+        let block = after_start
+            .get(..task_end_rel + "</Task>".len())
+            .unwrap_or("");
+        remaining = after_start
+            .get(task_end_rel + "</Task>".len()..)
+            .unwrap_or("");
+
+        let is_startup_trigger = block.contains("<LogonTrigger") || block.contains("<BootTrigger");
+        if !is_startup_trigger {
+            continue;
+        }
+
+        let Some(command_raw) = extract_xml_tag_text(block, "Command") else {
+            continue;
+        };
+        let command_raw = decode_xml_entities(command_raw.trim());
+        if command_raw.is_empty() {
+            continue;
+        }
+
+        let arguments = extract_xml_tag_text(block, "Arguments")
+            .map(|a| decode_xml_entities(a.trim()))
+            .unwrap_or_default();
+        let command = if arguments.is_empty() {
+            command_raw.clone()
+        } else {
+            format!("{command_raw} {arguments}")
+        };
+
+        let uri = extract_xml_tag_text(block, "URI")
+            .map(|u| decode_xml_entities(u.trim()))
+            .unwrap_or_default();
+        let display_name = uri
+            .rsplit('\\')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&command_raw)
+            .to_string();
+
+        let enabled = extract_xml_tag_text(block, "Settings")
+            .and_then(|settings| extract_xml_tag_text(settings, "Enabled"))
+            .or_else(|| extract_xml_tag_text(block, "Enabled"))
+            .map(|v| !v.trim().eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let author = extract_xml_tag_text(block, "Author")
+            .map(|a| decode_xml_entities(a.trim()))
+            .filter(|a| !a.is_empty());
+
+        let is_microsoft_system = uri.starts_with("\\Microsoft\\");
+        if is_microsoft_system {
+            continue;
+        }
+
+        let scope = if block.contains("<BootTrigger") {
+            StartupScope::System
+        } else {
+            StartupScope::User
+        };
+        let executable_path = extract_executable_path(&command_raw);
+        let origin = classify_startup_origin(executable_path.as_deref());
+
+        entries.push(StartupEntry {
+            id: format!("schtask:{}:{uri}", scope_tag(scope)),
+            name: display_name,
+            command,
+            executable_path,
+            declared_publisher: author,
+            verified_signature: false,
+            impact: estimate_startup_impact(origin),
+            origin,
+            impact_is_estimate: true,
+            scope,
+            source_kind: "scheduled_task".to_string(),
+            source_location: uri,
+            enabled,
+            requires_elevation: matches!(scope, StartupScope::System),
+        });
+    }
+
+    entries
+}
+
+fn extract_xml_tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start_rel = xml.find(&open)? + open.len();
+    let tail = xml.get(start_rel..)?;
+    let end_rel = tail.find(&close)?;
+    tail.get(..end_rel)
+}
+
+fn decode_file_url_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%'
+            && let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(d1), Some(d2)) = (hex_val(h1), hex_val(h2))
+        {
+            out.push((d1 << 4) | d2);
+            i += 3;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// Parses `smartctl -j` output into S.M.A.R.T. health records.
+#[must_use]
+pub fn parse_smartctl_json(raw: &str) -> Vec<SmartHealth> {
+    let Ok(root) = serde_json::from_str::<JsonValue>(raw) else {
+        return Vec::new();
+    };
+
+    let Some(device_id) = root
+        .get("device")
+        .and_then(|d| d.get("name"))
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+
+    let model = root
+        .get("model_name")
+        .or_else(|| root.get("model_family"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("Unknown drive")
+        .to_string();
+
+    let healthy = root
+        .get("smart_status")
+        .and_then(|s| s.get("passed"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+
+    let temperature_celsius = root
+        .get("temperature")
+        .and_then(|t| t.get("current"))
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| i32::try_from(v).ok());
+
+    let power_on_hours = root
+        .get("power_on_time")
+        .and_then(|p| p.get("hours"))
+        .and_then(JsonValue::as_u64);
+
+    let nvme_log = root.get("nvme_smart_health_information_log");
+    let wear_percent_used = nvme_log
+        .and_then(|l| l.get("percentage_used"))
+        .and_then(JsonValue::as_u64)
+        .and_then(|v| u8::try_from(v).ok());
+    let media_errors = nvme_log
+        .and_then(|l| l.get("media_errors"))
+        .and_then(JsonValue::as_u64);
+
+    vec![SmartHealth {
+        device_id: device_id.to_string(),
+        model,
+        healthy,
+        temperature_celsius,
+        wear_percent_used,
+        power_on_hours,
+        media_errors,
+    }]
+}
+
+/// Parses `ioreg -r -c AppleSmartBattery -a` XML plist output into [`BatteryInfo`].
+#[must_use]
+pub fn parse_ioreg_battery_plist(raw: &str) -> Option<BatteryInfo> {
+    let value = plist::Value::from_reader_xml(raw.as_bytes()).ok()?;
+    let dict = match value {
+        plist::Value::Array(arr) => arr.into_iter().next()?.into_dictionary()?,
+        plist::Value::Dictionary(d) => d,
+        _ => return None,
+    };
+
+    let current = dict
+        .get("CurrentCapacity")
+        .and_then(plist::Value::as_unsigned_integer)?;
+    let max = dict
+        .get("MaxCapacity")
+        .and_then(plist::Value::as_unsigned_integer)
+        .filter(|&v| v > 0)?;
+    let charge_percent = ((current as f64 / max as f64) * 100.0).clamp(0.0, 100.0) as f32;
+    let is_charging = dict
+        .get("IsCharging")
+        .and_then(plist::Value::as_boolean)
+        .unwrap_or(false);
+
+    let cycle_count = dict
+        .get("CycleCount")
+        .and_then(plist::Value::as_unsigned_integer)
+        .and_then(|v| u32::try_from(v).ok());
+
+    let design = dict
+        .get("DesignCapacity")
+        .and_then(plist::Value::as_unsigned_integer)
+        .and_then(|v| u32::try_from(v).ok());
+
+    let full = dict
+        .get("AppleRawMaxCapacity")
+        .or_else(|| dict.get("NominalChargeCapacity"))
+        .and_then(plist::Value::as_unsigned_integer)
+        .and_then(|v| u32::try_from(v).ok());
+
+    let health_percent = match (full, design) {
+        (Some(f), Some(d)) if d > 0 => {
+            Some(((f as f64 / d as f64) * 100.0).clamp(0.0, 100.0) as f32)
+        }
+        _ => None,
+    };
+
+    Some(BatteryInfo {
+        charge_percent,
+        is_charging,
+        health_percent,
+        cycle_count,
+        design_capacity_mwh: design,
+        full_charge_capacity_mwh: full,
+    })
+}
+
+/// Parses Linux `/sys/class/power_supply/BAT*` attribute strings into [`BatteryInfo`].
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn parse_linux_battery_sysfs(
+    capacity: Option<&str>,
+    status: Option<&str>,
+    cycle_count: Option<&str>,
+    energy_full: Option<&str>,
+    energy_full_design: Option<&str>,
+    charge_full: Option<&str>,
+    charge_full_design: Option<&str>,
+    voltage_min_design: Option<&str>,
+) -> Option<BatteryInfo> {
+    let charge_percent = capacity?.trim().parse::<f32>().ok()?.clamp(0.0, 100.0);
+    let is_charging = status
+        .map(|s| s.trim().eq_ignore_ascii_case("charging"))
+        .unwrap_or(false);
+    let cycles = cycle_count
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&c| c > 0);
+
+    let (full_mwh, design_mwh) = if let (Some(ef), Some(ed)) = (
+        energy_full.and_then(|s| s.trim().parse::<u64>().ok()),
+        energy_full_design.and_then(|s| s.trim().parse::<u64>().ok()),
+    ) {
+        (u32::try_from(ef / 1000).ok(), u32::try_from(ed / 1000).ok())
+    } else if let (Some(cf), Some(cd), Some(v)) = (
+        charge_full.and_then(|s| s.trim().parse::<u64>().ok()),
+        charge_full_design.and_then(|s| s.trim().parse::<u64>().ok()),
+        voltage_min_design.and_then(|s| s.trim().parse::<u64>().ok()),
+    ) {
+        let full = cf.saturating_mul(v) / 1_000_000_000;
+        let design = cd.saturating_mul(v) / 1_000_000_000;
+        (u32::try_from(full).ok(), u32::try_from(design).ok())
+    } else {
+        (None, None)
+    };
+
+    let health_percent = match (full_mwh, design_mwh) {
+        (Some(f), Some(d)) if d > 0 => {
+            Some(((f as f64 / d as f64) * 100.0).clamp(0.0, 100.0) as f32)
+        }
+        _ => None,
+    };
+
+    Some(BatteryInfo {
+        charge_percent,
+        is_charging,
+        health_percent,
+        cycle_count: cycles,
+        design_capacity_mwh: design_mwh,
+        full_charge_capacity_mwh: full_mwh,
+    })
+}
+
+/// Classifies a startup executable path into a coarse origin bucket.
+#[must_use]
+pub fn classify_startup_origin(exe_path: Option<&Path>) -> StartupOrigin {
+    let Some(path) = exe_path else {
+        return StartupOrigin::Unknown;
+    };
+    let lower = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+
+    if lower.contains("\\windows\\")
+        || lower.starts_with("\\system\\")
+        || lower.starts_with("\\usr\\")
+        || lower.starts_with("\\bin\\")
+        || lower.starts_with("\\sbin\\")
+        || lower.starts_with("\\library\\")
+    {
+        return StartupOrigin::SystemLocation;
+    }
+
+    if lower.contains("\\temp\\")
+        || lower.contains("\\tmp\\")
+        || lower.contains("\\downloads\\")
+        || lower.contains("\\appdata\\local\\temp\\")
+    {
+        return StartupOrigin::UserTempOrDownloads;
+    }
+
+    if lower.contains("\\program files\\")
+        || lower.contains("\\program files (x86)\\")
+        || lower.starts_with("\\applications\\")
+        || lower.starts_with("\\opt\\")
+    {
+        return StartupOrigin::StandardInstallDir;
+    }
+
+    if lower.contains("\\users\\") || lower.starts_with("\\home\\") || lower.contains("\\appdata\\")
+    {
+        return StartupOrigin::UserProfile;
+    }
+
+    StartupOrigin::Unknown
+}
+
+/// Extracts the leading executable path from a command-line string, supporting quotes.
+#[must_use]
+pub fn extract_executable_path(command: &str) -> Option<PathBuf> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let first = trimmed.chars().next()?;
+    let token = if first == '"' || first == '\'' {
+        let rest = trimmed.get(first.len_utf8()..)?;
+        let end = rest.find(first)?;
+        rest.get(..end)?
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+
+    if token.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(token))
+    }
+}
+
+fn estimate_startup_impact(origin: StartupOrigin) -> StartupImpact {
+    match origin {
+        StartupOrigin::SystemLocation => StartupImpact::Low,
+        StartupOrigin::UserTempOrDownloads | StartupOrigin::Unknown => StartupImpact::High,
+        StartupOrigin::StandardInstallDir | StartupOrigin::UserProfile => StartupImpact::Medium,
+    }
+}
+
+fn scope_tag(scope: StartupScope) -> &'static str {
+    match scope {
+        StartupScope::User => "user",
+        StartupScope::System => "system",
+    }
+}
