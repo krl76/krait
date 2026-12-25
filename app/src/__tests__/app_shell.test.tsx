@@ -11,6 +11,8 @@ const mockApi = vi.hoisted(() => ({
   unfreezeAllAndQuit: vi.fn(),
   forceQuitApp: vi.fn(),
   onConfirmExitFrozen: vi.fn(),
+  getOverviewSummary: vi.fn(),
+  previewSafeCaches: vi.fn(),
 }));
 
 vi.mock("../api/tauri", () => ({
@@ -38,6 +40,20 @@ describe("App shell", () => {
     mockApi.unfreezeAllAndQuit.mockResolvedValue([]);
     mockApi.forceQuitApp.mockResolvedValue(undefined);
     mockApi.onConfirmExitFrozen.mockResolvedValue(() => {});
+    mockApi.getOverviewSummary.mockResolvedValue({
+      reclaimable_cache_bytes: 0,
+      cache_categories_count: 0,
+      active_startup_count: 0,
+      total_processes: 10,
+      resource_hog_count: 0,
+      cpu_usage_percent: 5,
+      memory_used_bytes: 1024,
+      memory_total_bytes: 4096,
+      drives: [],
+      battery: null,
+      has_critical_issue: false,
+    });
+    mockApi.previewSafeCaches.mockResolvedValue([]);
   });
 
   it("renders all 6 nav sections with no locked/Pro tabs and switches across all 4 locales", async () => {

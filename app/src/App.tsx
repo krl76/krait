@@ -5,28 +5,16 @@ import { kraitApi } from "./api/tauri";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { MacOsFdaBanner } from "./components/MacOsFdaBanner";
 import { Sidebar } from "./components/Sidebar";
-import { SUPPORTED_LOCALES, formatLocalizedText, i18n } from "./i18n";
+import { i18n, SUPPORTED_LOCALES } from "./i18n";
+import { OverviewPage } from "./pages/OverviewPage";
+import { StoragePage } from "./pages/StoragePage";
 import type {
-  ApiError,
   AppSettings,
   LocaleCode,
   NavSection,
   ThemeMode,
 } from "./types/krait";
-
-function isApiError(value: unknown): value is ApiError {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "code" in value &&
-    typeof (value as ApiError).code === "string" &&
-    "message" in value &&
-    typeof (value as ApiError).message === "object" &&
-    (value as ApiError).message !== null &&
-    "key" in (value as ApiError).message &&
-    typeof (value as ApiError).message.key === "string"
-  );
-}
+import { formatErrorDetail } from "./utils/format";
 
 const DEFAULT_SETTINGS: AppSettings = {
   locale: "en",
@@ -149,11 +137,7 @@ export function App() {
     try {
       await kraitApi.unfreezeAllAndQuit(allowElevation);
     } catch (err) {
-      const detail = isApiError(err)
-        ? formatLocalizedText(err.message)
-        : err instanceof Error && err.message
-          ? err.message
-          : t("error.unknown");
+      const detail = formatErrorDetail(err, t("error.unknown"));
       setFrozenExitError(t("processes.unfreeze_quit_failed", { detail }));
       setFrozenExitNeedsElevation(true);
     }
@@ -185,7 +169,11 @@ export function App() {
             </p>
           </header>
 
-          {activeSection === "settings" ? (
+          {activeSection === "overview" ? (
+            <OverviewPage onNavigate={setActiveSection} />
+          ) : activeSection === "storage" ? (
+            <StoragePage />
+          ) : activeSection === "settings" ? (
             <section className="space-y-6 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
               <div className="grid gap-6 sm:grid-cols-2">
                 <div>
