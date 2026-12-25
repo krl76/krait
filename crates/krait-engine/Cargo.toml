@@ -8,6 +8,8 @@ description = "Local-first anti-malware engine: YARA-X rules, Bloom+redb hash IO
 
 [dependencies]
 base64.workspace = true
+chacha20poly1305.workspace = true
+ed25519-dalek.workspace = true
 fastbloom.workspace = true
 flate2.workspace = true
 goblin.workspace = true
@@ -15,11 +17,18 @@ hex.workspace = true
 jwalk.workspace = true
 krait-common = { path = "../krait-common" }
 krait-platform = { path = "../krait-platform" }
+notify.workspace = true
+rand.workspace = true
 rayon.workspace = true
 redb.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
+sysinfo.workspace = true
 tar.workspace = true
 yara-x.workspace = true
+zeroize.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
