@@ -210,6 +210,7 @@ fn make_entry(
         executable_path: exe_path.map(PathBuf::from),
         declared_publisher: Some("Declared Co".to_string()),
         verified_signature: true, // poisoned on purpose to ensure auditor resets it to false
+        signature_status: krait_common::security::SignatureStatus::Unknown,
         origin: StartupOrigin::Unknown,
         impact: StartupImpact::Low,
         impact_is_estimate: false, // poisoned on purpose to ensure auditor resets it to true
@@ -415,6 +416,7 @@ fn test_startup_folder_toggle_updates_source_location_and_reenables_cleanly() {
         executable_path: Some(PathBuf::from(original_path)),
         declared_publisher: None,
         verified_signature: false,
+        signature_status: krait_common::security::SignatureStatus::Unknown,
         origin: StartupOrigin::UserProfile,
         impact: StartupImpact::Medium,
         impact_is_estimate: true,

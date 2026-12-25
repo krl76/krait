@@ -146,6 +146,7 @@ fn test_command_core_handlers_with_mock_platform() {
             executable_path: Some(PathBuf::from(r"C:\Apps\demo.exe")),
             declared_publisher: Some("Example Corp".to_string()),
             verified_signature: true,
+            signature_status: krait_common::security::SignatureStatus::Unknown,
             origin: StartupOrigin::Unknown,
             impact: StartupImpact::Low,
             impact_is_estimate: false,

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{LocaleCode, LocalizedText};
+use crate::security::SignatureStatus;
 
 /// Categories of allowlisted regenerable caches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -178,6 +179,8 @@ pub struct StartupEntry {
     pub executable_path: Option<PathBuf>,
     pub declared_publisher: Option<String>,
     pub verified_signature: bool,
+    #[serde(default)]
+    pub signature_status: SignatureStatus,
     pub origin: StartupOrigin,
     pub impact: StartupImpact,
     pub impact_is_estimate: bool,

@@ -600,6 +600,7 @@ fn test_startup_validation_rejects_traversal_symlinks_out_of_root_and_leading_da
             executable_path: Some(out_of_root.clone()),
             declared_publisher: None,
             verified_signature: false,
+            signature_status: krait_common::security::SignatureStatus::Unknown,
             origin: StartupOrigin::Unknown,
             impact: StartupImpact::High,
             impact_is_estimate: true,

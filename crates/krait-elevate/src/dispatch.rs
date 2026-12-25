@@ -91,6 +91,10 @@ pub fn handle_request(req: ElevatedRequest, platform: &PlatformBundle) -> Elevat
                 Err(err) => error_from_krait(err),
             }
         }
+        ElevatedRequest::ScanProcessMemory { .. } => ElevatedResponse::Error {
+            code: "invalid_input".to_string(),
+            message: LocalizedText::new("error.not_implemented"),
+        },
     }
 }
 

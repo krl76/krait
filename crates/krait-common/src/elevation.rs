@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::error::KraitError;
 use crate::i18n::LocalizedText;
 use crate::models::{ProcessControlAction, SleepBlocker, SmartHealth, StartupEntry};
+use crate::security::RamRuleMatch;
 
 /// Request sent to the one-shot privileged helper `krait-elevate`.
 ///
@@ -29,6 +30,12 @@ pub enum ElevatedRequest {
         name: String,
         action: ProcessControlAction,
     },
+    ScanProcessMemory {
+        pid: u32,
+        name: String,
+        max_region_bytes: usize,
+        max_total_bytes: usize,
+    },
 }
 
 #[derive(Deserialize)]
@@ -44,6 +51,15 @@ struct RawControlProcess {
     pid: u32,
     name: String,
     action: ProcessControlAction,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawScanProcessMemory {
+    pid: u32,
+    name: String,
+    max_region_bytes: usize,
+    max_total_bytes: usize,
 }
 
 impl<'de> Deserialize<'de> for ElevatedRequest {
@@ -114,6 +130,19 @@ impl<'de> Deserialize<'de> for ElevatedRequest {
                             action: raw.action,
                         })
                     }
+                    "ScanProcessMemory" => {
+                        let map: serde_json::Map<String, serde_json::Value> =
+                            fields.into_iter().collect();
+                        let raw: RawScanProcessMemory =
+                            serde_json::from_value(serde_json::Value::Object(map))
+                                .map_err(de::Error::custom)?;
+                        Ok(ElevatedRequest::ScanProcessMemory {
+                            pid: raw.pid,
+                            name: raw.name,
+                            max_region_bytes: raw.max_region_bytes,
+                            max_total_bytes: raw.max_total_bytes,
+                        })
+                    }
                     other => Err(de::Error::unknown_variant(
                         other,
                         &[
@@ -121,6 +150,7 @@ impl<'de> Deserialize<'de> for ElevatedRequest {
                             "QuerySleepBlockers",
                             "SetStartupEnabled",
                             "ControlProcess",
+                            "ScanProcessMemory",
                         ],
                     )),
                 }
@@ -146,6 +176,11 @@ pub enum ElevatedResponse {
         undo_payload: String,
     },
     ProcessControlled,
+    ProcessMemoryMatches {
+        matches: Vec<RamRuleMatch>,
+        scanned_bytes: u64,
+        regions_scanned: u32,
+    },
     Error {
         code: String,
         message: LocalizedText,

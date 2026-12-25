@@ -11,6 +11,10 @@ use krait_common::models::{
     AppSettings, CleanupActionMode, CleanupSummary, ProcessControlAction, ThemeMode,
 };
 use krait_common::safety::{validate_cleanable_path, validate_controllable_process};
+use krait_common::security::{
+    AllowlistKind, DetectionLayer, EvidenceItem, QuarantineEntry, RamRuleMatch, RuleDbStatus,
+    SecuritySettings, SignatureStatus, ThreatVerdict, VerdictKind,
+};
 use krait_common::store::LocalStore;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -299,6 +303,23 @@ fn test_elevation_schema_denies_unknown_fields() {
     assert_eq!(resp_roundtrip, resp);
 }
 
+fn extract_template_params(text: &str) -> BTreeSet<String> {
+    let mut params = BTreeSet::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let after_start = &rest[start + 2..];
+        let Some(end) = after_start.find("}}") else {
+            break;
+        };
+        let name = after_start[..end].trim();
+        if !name.is_empty() {
+            params.insert(name.to_string());
+        }
+        rest = &after_start[end + 2..];
+    }
+    params
+}
+
 #[test]
 fn test_all_four_locales_have_identical_keys() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -306,7 +327,10 @@ fn test_all_four_locales_have_identical_keys() {
         .and_then(Path::parent)
         .expect("workspace root");
 
-    let mut baseline: Option<(LocaleCode, BTreeSet<String>)> = None;
+    type LocaleParams = std::collections::BTreeMap<String, BTreeSet<String>>;
+    type LocaleBaseline = (LocaleCode, BTreeSet<String>, LocaleParams);
+
+    let mut baseline: Option<LocaleBaseline> = None;
 
     for locale in LocaleCode::ALL {
         let locale_path = root
@@ -327,6 +351,7 @@ fn test_all_four_locales_have_identical_keys() {
         );
 
         let mut keys = BTreeSet::new();
+        let mut params_by_key = std::collections::BTreeMap::new();
         for (k, v) in obj {
             let text = v
                 .as_str()
@@ -336,10 +361,11 @@ fn test_all_four_locales_have_identical_keys() {
                 "key {k} in {} must not be blank",
                 locale_path.display()
             );
+            params_by_key.insert(k.clone(), extract_template_params(text));
             keys.insert(k.clone());
         }
 
-        if let Some((base_locale, ref base_keys)) = baseline {
+        if let Some((base_locale, ref base_keys, ref base_params)) = baseline {
             assert_eq!(
                 &keys,
                 base_keys,
@@ -347,10 +373,382 @@ fn test_all_four_locales_have_identical_keys() {
                 locale.as_str(),
                 base_locale.as_str()
             );
+            for (k, base_set) in base_params {
+                let got_set = params_by_key.get(k);
+                assert_eq!(
+                    got_set,
+                    Some(base_set),
+                    "locale {} placeholders for key {k} do not match baseline {}",
+                    locale.as_str(),
+                    base_locale.as_str()
+                );
+            }
         } else {
-            baseline = Some((locale, keys));
+            // Confirm key Wave 2 sections exist in baseline locale.
+            for required_key in [
+                "nav.security",
+                "security.tab_scanner",
+                "security.tab_quarantine",
+                "security.tab_allowlist",
+                "security.tab_databases",
+                "security.verdict_clean",
+                "security.verdict_suspicious",
+                "security.verdict_malicious",
+                "signature.verified",
+                "signature.unsigned",
+                "signature.invalid",
+                "signature.unknown",
+                "evidence.hash_ioc_match",
+                "evidence.yara_match",
+                "evidence.trust_verified",
+                "evidence.trust_invalid",
+                "security.guard_toggle_label",
+                "security.cloud_toggle_label",
+                "error.not_implemented",
+            ] {
+                assert!(
+                    keys.contains(required_key),
+                    "missing required Wave 2 locale key: {required_key}"
+                );
+            }
+            baseline = Some((locale, keys, params_by_key));
         }
     }
+}
+
+#[test]
+fn test_threat_verdict_scoring_thresholds_and_trust_override_rules() {
+    let ev = |layer: DetectionLayer, weight: i16| EvidenceItem {
+        layer,
+        weight,
+        summary: LocalizedText::new("evidence.yara_match").with_param("rule", "test_rule"),
+        technical_detail: "detail".to_string(),
+    };
+
+    // Threshold boundaries: 0..=29 Clean, 30..=64 Suspicious, 65..=100 Malicious.
+    assert_eq!(
+        ThreatVerdict::compute_score_and_verdict(&[], false),
+        (0, VerdictKind::Clean)
+    );
+    assert_eq!(
+        ThreatVerdict::compute_score_and_verdict(
+            &[ev(DetectionLayer::StaticHeuristics, 29)],
+            false
+        ),
+        (29, VerdictKind::Clean)
+    );
+    assert_eq!(
+        ThreatVerdict::compute_score_and_verdict(
+            &[ev(DetectionLayer::StaticHeuristics, 30)],
+            false
+        ),
+        (30, VerdictKind::Suspicious)
+    );
+    assert_eq!(
+        ThreatVerdict::compute_score_and_verdict(&[ev(DetectionLayer::ScriptCmdline, 64)], false),
+        (64, VerdictKind::Suspicious)
+    );
+    assert_eq!(
+        ThreatVerdict::compute_score_and_verdict(&[ev(DetectionLayer::YaraX, 65)], false),
+        (65, VerdictKind::Malicious)
+    );
+    assert_eq!(
+        ThreatVerdict::compute_score_and_verdict(
+            &[
+                ev(DetectionLayer::YaraX, 80),
+                ev(DetectionLayer::StaticHeuristics, 45),
+            ],
+            false,
+        ),
+        (100, VerdictKind::Malicious)
+    );
+
+    // Negative trust weight clamps at 0 and lowers heuristic noise (+55 - 50 = 5 -> Clean).
+    assert_eq!(
+        ThreatVerdict::compute_score_and_verdict(
+            &[
+                ev(DetectionLayer::StaticHeuristics, 55),
+                ev(DetectionLayer::TrustGuard, -50),
+            ],
+            false,
+        ),
+        (5, VerdictKind::Clean)
+    );
+    assert_eq!(
+        ThreatVerdict::compute_score_and_verdict(&[ev(DetectionLayer::TrustGuard, -50)], false),
+        (0, VerdictKind::Clean)
+    );
+
+    // TrustGuard NEVER suppresses exact HashIoc (+100).
+    assert_eq!(
+        ThreatVerdict::compute_score_and_verdict(
+            &[
+                ev(DetectionLayer::HashIoc, 100),
+                ev(DetectionLayer::TrustGuard, -50),
+            ],
+            false,
+        ),
+        (100, VerdictKind::Malicious)
+    );
+
+    // Allowlist always overrides to (0, Clean), even on exact HashIoc (+100).
+    assert_eq!(
+        ThreatVerdict::compute_score_and_verdict(
+            &[
+                ev(DetectionLayer::HashIoc, 100),
+                ev(DetectionLayer::YaraX, 90),
+            ],
+            true,
+        ),
+        (0, VerdictKind::Clean)
+    );
+
+    // Extreme i16 weights saturate cleanly without overflow/panic.
+    assert_eq!(
+        ThreatVerdict::compute_score_and_verdict(
+            &[
+                ev(DetectionLayer::StaticHeuristics, i16::MAX),
+                ev(DetectionLayer::ScriptCmdline, i16::MAX),
+            ],
+            false,
+        ),
+        (100, VerdictKind::Malicious)
+    );
+    assert_eq!(
+        ThreatVerdict::compute_score_and_verdict(
+            &[
+                ev(DetectionLayer::TrustGuard, i16::MIN),
+                ev(DetectionLayer::TrustGuard, i16::MIN),
+            ],
+            false,
+        ),
+        (0, VerdictKind::Clean)
+    );
+
+    // SignatureStatus default is Unknown and StartupEntry accepts missing signature_status.
+    assert_eq!(SignatureStatus::default(), SignatureStatus::Unknown);
+    for status in [
+        SignatureStatus::Verified {
+            publisher: Some("Example Corp".to_string()),
+            authority: "DigiCert".to_string(),
+        },
+        SignatureStatus::Unsigned,
+        SignatureStatus::InvalidOrTampered {
+            reason: "hash mismatch".to_string(),
+        },
+        SignatureStatus::Unknown,
+    ] {
+        let encoded = serde_json::to_string(&status).expect("serialize SignatureStatus");
+        let decoded: SignatureStatus =
+            serde_json::from_str(&encoded).expect("deserialize SignatureStatus");
+        assert_eq!(decoded, status);
+    }
+    let legacy_startup_json = r#"{"id":"1","name":"a","command":"b","executable_path":null,"declared_publisher":null,"verified_signature":false,"origin":"Unknown","impact":"Low","impact_is_estimate":true,"scope":"User","source_kind":"run","source_location":"hkcu","enabled":true,"requires_elevation":false}"#;
+    let parsed_entry: krait_common::models::StartupEntry =
+        serde_json::from_str(legacy_startup_json).expect("legacy StartupEntry JSON should parse");
+    assert_eq!(parsed_entry.signature_status, SignatureStatus::Unknown);
+}
+
+#[test]
+fn test_elevated_scan_process_memory_strict_serde() {
+    let req = ElevatedRequest::ScanProcessMemory {
+        pid: 4242,
+        name: "worker.exe".to_string(),
+        max_region_bytes: 8 * 1024 * 1024,
+        max_total_bytes: 64 * 1024 * 1024,
+    };
+    let json = serde_json::to_string(&req).expect("serialize ScanProcessMemory");
+    let roundtrip: ElevatedRequest =
+        serde_json::from_str(&json).expect("deserialize ScanProcessMemory");
+    assert_eq!(roundtrip, req);
+
+    let resp = ElevatedResponse::ProcessMemoryMatches {
+        matches: vec![RamRuleMatch {
+            rule_name: "krait_test_ram_rule".to_string(),
+            severity_weight: 85,
+            region_address: 0x0040_0000,
+            region_size: 4096,
+        }],
+        scanned_bytes: 4096,
+        regions_scanned: 1,
+    };
+    let resp_json = serde_json::to_string(&resp).expect("serialize ProcessMemoryMatches");
+    let resp_roundtrip: ElevatedResponse =
+        serde_json::from_str(&resp_json).expect("deserialize ProcessMemoryMatches");
+    assert_eq!(resp_roundtrip, resp);
+
+    let bad_requests = [
+        // Unknown field.
+        r#"{"type":"ScanProcessMemory","pid":4242,"name":"worker.exe","max_region_bytes":1024,"max_total_bytes":4096,"extra":1}"#,
+        // Duplicate key.
+        r#"{"type":"ScanProcessMemory","pid":4242,"pid":100,"name":"worker.exe","max_region_bytes":1024,"max_total_bytes":4096}"#,
+        // Missing field.
+        r#"{"type":"ScanProcessMemory","pid":4242,"name":"worker.exe","max_region_bytes":1024}"#,
+        // Unknown nested field in SignatureStatus inside SetStartupEnabled.entry.
+        r#"{"type":"SetStartupEnabled","entry":{"id":"1","name":"a","command":"b","executable_path":null,"declared_publisher":null,"verified_signature":false,"signature_status":{"status":"Unsigned","extra":true},"origin":"Unknown","impact":"Low","impact_is_estimate":true,"scope":"User","source_kind":"run","source_location":"hkcu","enabled":true,"requires_elevation":false},"enabled":false}"#,
+    ];
+    for bad in bad_requests {
+        assert!(
+            serde_json::from_str::<ElevatedRequest>(bad).is_err(),
+            "expected invalid elevated request to be rejected: {bad}"
+        );
+    }
+}
+
+#[test]
+fn test_local_store_wave2_security_tables_roundtrip() {
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let db_path = dir.path().join("wave2").join("krait.db");
+
+    let q_entry = QuarantineEntry {
+        id: "q-0001".to_string(),
+        original_path: PathBuf::from(r"C:\Users\alice\Downloads\sample.bin"),
+        sha256: "deadbeef".repeat(8),
+        size_bytes: 2048,
+        score: 92,
+        verdict: VerdictKind::Malicious,
+        summary: LocalizedText::new("evidence.yara_match").with_param("rule", "test_miner"),
+        quarantined_unix_secs: 1_766_666_000,
+    };
+    let db_status = RuleDbStatus {
+        version: "2026.12.25".to_string(),
+        rule_count: 120,
+        hash_count: 45_000,
+        signed_by_key_id: Some("krait-key-01".to_string()),
+        updated_unix_secs: 1_766_666_100,
+        using_bundled_starter: false,
+    };
+    let custom_settings = SecuritySettings {
+        download_usb_guard_enabled: false,
+        cloud_lookup_enabled: true,
+        malwarebazaar_enabled: false,
+        virustotal_api_key_configured: true,
+    };
+    let sha_upper = "AABBCCDD".repeat(8);
+    let sha_lower = "aabbccdd".repeat(8);
+    let win_path = Path::new(r"C:\Users\Alice\Downloads\BenignTool.exe");
+
+    let (path_id, sha_id) = {
+        let store = LocalStore::open(&db_path).expect("open store");
+        let defaults = store.load_security_settings().expect("default settings");
+        assert!(defaults.download_usb_guard_enabled);
+        assert!(!defaults.cloud_lookup_enabled);
+        assert!(defaults.malwarebazaar_enabled);
+        assert!(!defaults.virustotal_api_key_configured);
+        assert_eq!(store.load_rule_db_status().expect("empty db status"), None);
+
+        let path_entry = store
+            .add_allowlist(
+                AllowlistKind::Path,
+                r"C:\Users\Alice\Downloads\BenignTool.exe",
+                Some("trusted tool"),
+            )
+            .expect("add path allowlist");
+        let sha_entry = store
+            .add_allowlist(AllowlistKind::Sha256, &sha_upper, None)
+            .expect("add sha256 allowlist");
+
+        assert!(
+            store
+                .is_allowlisted(Some(win_path), None)
+                .expect("match exact windows path")
+        );
+        assert!(
+            store
+                .is_allowlisted(
+                    Some(Path::new(r"c:/users/alice/downloads/benigntool.exe")),
+                    None
+                )
+                .expect("match case-insensitive windows path with forward slashes")
+        );
+        assert!(
+            store
+                .is_allowlisted(None, Some(&sha_lower))
+                .expect("match case-insensitive sha256")
+        );
+        assert!(
+            !store
+                .is_allowlisted(
+                    Some(Path::new(r"C:\Users\Alice\Downloads\Other.exe")),
+                    Some(&"00".repeat(32))
+                )
+                .expect("non-matching item")
+        );
+
+        store
+            .insert_quarantine_entry(&q_entry)
+            .expect("insert quarantine entry");
+        store
+            .save_rule_db_status(&db_status)
+            .expect("save rule db status");
+        store
+            .save_security_settings(&custom_settings)
+            .expect("save security settings");
+
+        (path_entry.id, sha_entry.id)
+    };
+
+    let reopened = LocalStore::open(&db_path).expect("reopen store");
+    let allowlist = reopened.list_allowlist().expect("list allowlist");
+    assert_eq!(allowlist.len(), 2);
+    assert!(
+        reopened
+            .is_allowlisted(None, Some(&sha_lower))
+            .expect("reopened sha allowlisted")
+    );
+    reopened
+        .remove_allowlist(sha_id)
+        .expect("remove sha allowlist");
+    assert!(
+        !reopened
+            .is_allowlisted(None, Some(&sha_upper))
+            .expect("removed sha no longer allowlisted")
+    );
+    assert!(
+        reopened
+            .is_allowlisted(Some(win_path), None)
+            .expect("path still allowlisted")
+    );
+    reopened
+        .remove_allowlist(path_id)
+        .expect("remove path allowlist");
+    assert!(
+        reopened
+            .list_allowlist()
+            .expect("empty allowlist")
+            .is_empty()
+    );
+
+    let listed_q = reopened
+        .list_quarantine_entries()
+        .expect("list quarantine entries");
+    assert_eq!(listed_q, vec![q_entry.clone()]);
+    assert_eq!(
+        reopened
+            .get_quarantine_entry("q-0001")
+            .expect("get quarantine entry"),
+        Some(q_entry)
+    );
+    reopened
+        .delete_quarantine_entry("q-0001")
+        .expect("delete quarantine entry");
+    assert_eq!(
+        reopened
+            .get_quarantine_entry("q-0001")
+            .expect("get deleted quarantine entry"),
+        None
+    );
+
+    assert_eq!(
+        reopened.load_rule_db_status().expect("reload db status"),
+        Some(db_status)
+    );
+    assert_eq!(
+        reopened
+            .load_security_settings()
+            .expect("reload security settings"),
+        custom_settings
+    );
 }
 
 #[test]

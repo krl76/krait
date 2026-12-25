@@ -203,6 +203,7 @@ impl LinuxStartupBackend {
                 executable_path: None,
                 declared_publisher: None,
                 verified_signature: false,
+                signature_status: krait_common::security::SignatureStatus::Unknown,
                 origin: StartupOrigin::SystemLocation,
                 impact: krait_common::models::StartupImpact::Low,
                 impact_is_estimate: true,

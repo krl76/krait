@@ -58,6 +58,7 @@ fn sample_registry_entry(
         executable_path: Some(PathBuf::from(r"C:\Program Files\Example\example.exe")),
         declared_publisher: Some("Example Corp".to_string()),
         verified_signature: true, // Helper MUST force this back to false.
+        signature_status: krait_common::security::SignatureStatus::Unknown,
         origin: StartupOrigin::StandardInstallDir,
         impact: StartupImpact::Low,
         impact_is_estimate: false, // Helper MUST force this back to true.
@@ -543,6 +544,7 @@ fn test_elevate_updates_startup_folder_source_location_from_undo_payload() {
         executable_path: Some(PathBuf::from(&orig)),
         declared_publisher: None,
         verified_signature: false,
+        signature_status: krait_common::security::SignatureStatus::Unknown,
         origin: StartupOrigin::UserProfile,
         impact: StartupImpact::Medium,
         impact_is_estimate: true,
