@@ -1,8 +1,10 @@
 //! Windows 10/11 platform adapter isolating all `unsafe` Win32/NT FFI calls.
 
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::mem::{MaybeUninit, offset_of, size_of};
 use std::os::windows::ffi::OsStrExt;
@@ -10,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
 use krait_common::error::{KraitError, KraitResult};
@@ -19,9 +22,11 @@ use krait_common::models::{
 };
 use krait_common::safety::validate_controllable_process;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
+    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
+    WAIT_OBJECT_0,
 };
+use windows::Win32::Globalization::{CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -30,9 +35,10 @@ use windows::Win32::Security::{
     TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows::Win32::Storage::IscsiDisc::ATA_PASS_THROUGH_EX;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
     IDEREGS, IOCTL_STORAGE_QUERY_PROPERTY, NVMeDataTypeLogPage, PropertyStandardQuery,
@@ -45,8 +51,8 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY,
-    REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegEnumValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+    RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetExitCodeProcess, NORMAL_PRIORITY_CLASS,
@@ -61,7 +67,9 @@ use windows::core::{PCWSTR, PWSTR, s, w};
 
 use crate::PlatformBundle;
 use crate::parsers::{
-    classify_startup_origin, extract_executable_path, parse_powercfg_requests, parse_schtasks_xml,
+    classify_startup_origin, decode_windows_cmd_output_strict, extract_executable_path,
+    parse_nvme_health_log, parse_powercfg_requests, parse_schtasks_xml,
+    validate_scheduled_task_uri, validate_startup_file_in_roots,
 };
 use crate::shared::{
     GuardedTrash, SysinfoProcessState, list_drives_sysinfo, read_bounded_file,
@@ -73,12 +81,19 @@ use crate::traits::{
 
 const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 const NVME_LOG_PAGE_HEALTH_INFO: u32 = 2;
+const IOCTL_ATA_PASS_THROUGH: u32 = 0x0004_D02C;
+const ATA_FLAGS_DRDY_REQUIRED: u16 = 0x01;
 const ELEVATE_TIMEOUT_MS: u32 = 60_000;
+const MAX_REG_NAME_UTF16: usize = 32_768;
+const MAX_REG_DATA_BYTES: usize = 1024 * 1024;
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_ONCE_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
 const RUN_WOW64_SUBKEY: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_APPROVED_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const STARTUP_APPROVED_RUN32_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32";
+const DISABLED_RUN_ONCE_SUBKEY: &str = r"Software\Krait\DisabledRunOnce";
 const DISABLED_SUFFIX: &str = ".krait-disabled";
 
 struct OwnedHandle(HANDLE);
@@ -207,9 +222,46 @@ fn current_user_sid_string() -> KraitResult<String> {
     Ok(sid_str)
 }
 
+struct OwnedTempDir(PathBuf);
+
+impl Drop for OwnedTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn decode_windows_output_with_oem(bytes: &[u8]) -> String {
+    if let Some(decoded) = decode_windows_cmd_output_strict(bytes) {
+        return decoded;
+    }
+    if bytes.is_empty() || bytes.len() > i32::MAX as usize {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    // SAFETY: `bytes.len() <= i32::MAX`; passing `None` queries required UTF-16 length.
+    let needed =
+        unsafe { MultiByteToWideChar(CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None) };
+    if needed <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: `wide` has exact capacity `needed` and `bytes.len() <= i32::MAX`.
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+            bytes,
+            Some(&mut wide),
+        )
+    };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(wide.get(..written as usize).unwrap_or(&[]))
+}
+
 fn create_secure_windows_temp_pair(
     request_json: &[u8],
-) -> KraitResult<(tempfile::TempDir, PathBuf, PathBuf)> {
+) -> KraitResult<(OwnedTempDir, PathBuf, PathBuf)> {
     let user_sid = current_user_sid_string()?;
     let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})");
     let sddl_wide = str_to_wide_null(&sddl);
@@ -233,11 +285,37 @@ fn create_secure_windows_temp_pair(
         bInheritHandle: false.into(),
     };
 
-    let dir = tempfile::Builder::new()
-        .prefix("krait-elevate-")
-        .tempdir()?;
-    let req_path = dir.path().join("request.json");
-    let resp_path = dir.path().join("response.json");
+    let base_temp = std::env::temp_dir();
+    let pid = std::process::id();
+    let mut dir_path = None;
+    for attempt in 0u32..16 {
+        let mut hasher = RandomState::new().build_hasher();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        hasher.write_u128(nanos);
+        hasher.write_u32(pid);
+        hasher.write_u32(attempt);
+        let candidate = base_temp.join(format!("krait-elevate-{:016x}", hasher.finish()));
+        let wide = to_wide_null(candidate.as_os_str());
+        // SAFETY: `wide` is NUL-terminated and `sa` references live descriptor `_sd_mem`
+        // so the directory itself is created atomically with the restrictive DACL.
+        match unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(&sa)) } {
+            Ok(()) => {
+                dir_path = Some(candidate);
+                break;
+            }
+            Err(err) if err.code() == ERROR_ALREADY_EXISTS.to_hresult() => continue,
+            Err(err) => return Err(win32_err_to_krait(&err, "create_secure_temp_dir")),
+        }
+    }
+
+    let dir_path = dir_path
+        .ok_or_else(|| KraitError::Io(std::io::Error::other("failed to allocate temp dir")))?;
+    let dir = OwnedTempDir(dir_path);
+    let req_path = dir.0.join("request.json");
+    let resp_path = dir.0.join("response.json");
 
     let create_with_acl = |path: &Path| -> KraitResult<std::fs::File> {
         let wide = to_wide_null(path.as_os_str());
@@ -414,12 +492,117 @@ impl ProcessBackend for WindowsProcessBackend {
     }
 }
 
+struct RawRegValue {
+    name: String,
+    value_type: u32,
+    data: Vec<u8>,
+}
+
+fn enumerate_registry_values(hkey: HKEY) -> Vec<RawRegValue> {
+    let mut values = Vec::new();
+    let mut index = 0u32;
+    let mut name_cap = 512usize;
+    let mut data_cap = 4096usize;
+
+    loop {
+        let mut name_buf = vec![0u16; name_cap];
+        let mut name_len = name_buf.len() as u32;
+        let mut value_type = 0u32;
+        let mut data_buf = vec![0u8; data_cap];
+        let mut data_len = data_buf.len() as u32;
+        // SAFETY: Buffers and lengths match; key handle is open with KEY_READ.
+        let status = unsafe {
+            RegEnumValueW(
+                hkey,
+                index,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                None,
+                Some(&mut value_type),
+                Some(data_buf.as_mut_ptr()),
+                Some(&mut data_len),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status == ERROR_MORE_DATA {
+            let needed_data = (data_len as usize).max(data_cap.saturating_mul(2));
+            let need_more_name =
+                (name_len as usize) + 1 >= name_cap || data_len as usize <= data_cap;
+            let mut grew = false;
+            if needed_data > data_cap && needed_data <= MAX_REG_DATA_BYTES {
+                data_cap = needed_data;
+                grew = true;
+            }
+            if need_more_name && name_cap < MAX_REG_NAME_UTF16 {
+                name_cap = name_cap.saturating_mul(2).min(MAX_REG_NAME_UTF16);
+                grew = true;
+            }
+            if grew {
+                continue;
+            }
+            // Value exceeds safety cap; skip it rather than stopping enumeration.
+            index += 1;
+            continue;
+        }
+        if status.is_err() {
+            index += 1;
+            continue;
+        }
+
+        let name = String::from_utf16_lossy(name_buf.get(..name_len as usize).unwrap_or(&[]));
+        let data = data_buf.get(..data_len as usize).unwrap_or(&[]).to_vec();
+        values.push(RawRegValue {
+            name,
+            value_type,
+            data,
+        });
+        index += 1;
+    }
+
+    values
+}
+
+fn decode_reg_sz_bytes(raw_bytes: &[u8]) -> String {
+    let mut utf16 = Vec::with_capacity(raw_bytes.len() / 2);
+    for &[lo, hi] in raw_bytes.as_chunks::<2>().0 {
+        utf16.push(u16::from_le_bytes([lo, hi]));
+    }
+    while utf16.last() == Some(&0) {
+        utf16.pop();
+    }
+    String::from_utf16_lossy(&utf16)
+}
+
 struct WindowsStartupBackend;
 
 impl WindowsStartupBackend {
-    fn read_approved_map(root: HKEY) -> HashMap<String, Vec<u8>> {
+    fn user_startup_folder() -> Option<PathBuf> {
+        std::env::var_os("APPDATA").map(|appdata| {
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup")
+        })
+    }
+
+    fn common_startup_folder() -> Option<PathBuf> {
+        std::env::var_os("PROGRAMDATA").map(|program_data| {
+            PathBuf::from(program_data)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup")
+        })
+    }
+
+    fn read_approved_map(root: HKEY, subkey_str: &str) -> HashMap<String, Vec<u8>> {
         let mut map = HashMap::new();
-        let subkey = str_to_wide_null(STARTUP_APPROVED_SUBKEY);
+        let subkey = str_to_wide_null(subkey_str);
         let mut hkey = HKEY::default();
         // SAFETY: `subkey` is NUL-terminated UTF-16; key closed by OwnedRegKey on success.
         if unsafe { RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), None, KEY_READ, &mut hkey) }
@@ -429,36 +612,10 @@ impl WindowsStartupBackend {
         }
         let _guard = OwnedRegKey(hkey);
 
-        let mut index = 0u32;
-        loop {
-            let mut name_buf = vec![0u16; 512];
-            let mut name_len = name_buf.len() as u32;
-            let mut value_type = 0u32;
-            let mut data_buf = vec![0u8; 64];
-            let mut data_len = data_buf.len() as u32;
-            // SAFETY: Buffers and lengths match; key handle is open with KEY_READ.
-            let status = unsafe {
-                RegEnumValueW(
-                    hkey,
-                    index,
-                    Some(PWSTR(name_buf.as_mut_ptr())),
-                    &mut name_len,
-                    None,
-                    Some(&mut value_type),
-                    Some(data_buf.as_mut_ptr()),
-                    Some(&mut data_len),
-                )
-            };
-            if status == ERROR_NO_MORE_ITEMS || status.is_err() {
-                break;
+        for value in enumerate_registry_values(hkey) {
+            if value.value_type == REG_BINARY.0 {
+                map.insert(value.name.to_ascii_lowercase(), value.data);
             }
-            if value_type == REG_BINARY.0 {
-                let name =
-                    String::from_utf16_lossy(name_buf.get(..name_len as usize).unwrap_or(&[]));
-                let data = data_buf.get(..data_len as usize).unwrap_or(&[]).to_vec();
-                map.insert(name.to_ascii_lowercase(), data);
-            }
-            index += 1;
         }
         map
     }
@@ -468,6 +625,7 @@ impl WindowsStartupBackend {
         subkey_str: &str,
         scope: StartupScope,
         source_kind: &str,
+        enabled_default: Option<bool>,
         approved: &HashMap<String, Vec<u8>>,
         out: &mut Vec<StartupEntry>,
     ) {
@@ -492,52 +650,21 @@ impl WindowsStartupBackend {
             "user"
         };
 
-        let mut index = 0u32;
-        loop {
-            let mut name_buf = vec![0u16; 512];
-            let mut name_len = name_buf.len() as u32;
-            let mut value_type = 0u32;
-            let mut data_buf = vec![0u8; 4096];
-            let mut data_len = data_buf.len() as u32;
-            // SAFETY: Buffers and lengths match; key handle is open with KEY_READ.
-            let status = unsafe {
-                RegEnumValueW(
-                    hkey,
-                    index,
-                    Some(PWSTR(name_buf.as_mut_ptr())),
-                    &mut name_len,
-                    None,
-                    Some(&mut value_type),
-                    Some(data_buf.as_mut_ptr()),
-                    Some(&mut data_len),
-                )
-            };
-            if status == ERROR_NO_MORE_ITEMS || status.is_err() {
-                break;
-            }
-            index += 1;
-            if value_type != REG_SZ.0 && value_type != REG_EXPAND_SZ.0 {
+        for value in enumerate_registry_values(hkey) {
+            if value.value_type != REG_SZ.0 && value.value_type != REG_EXPAND_SZ.0 {
                 continue;
             }
-
-            let name = String::from_utf16_lossy(name_buf.get(..name_len as usize).unwrap_or(&[]));
-            let raw_bytes = data_buf.get(..data_len as usize).unwrap_or(&[]);
-            let mut utf16 = Vec::with_capacity(raw_bytes.len() / 2);
-            for &[lo, hi] in raw_bytes.as_chunks::<2>().0 {
-                utf16.push(u16::from_le_bytes([lo, hi]));
-            }
-            while utf16.last() == Some(&0) {
-                utf16.pop();
-            }
-            let command = String::from_utf16_lossy(&utf16);
+            let command = decode_reg_sz_bytes(&value.data);
             if command.trim().is_empty() {
                 continue;
             }
 
-            let enabled = approved
-                .get(&name.to_ascii_lowercase())
-                .and_then(|bytes| bytes.first())
-                .is_none_or(|b| b % 2 == 0);
+            let enabled = enabled_default.unwrap_or_else(|| {
+                approved
+                    .get(&value.name.to_ascii_lowercase())
+                    .and_then(|bytes| bytes.first())
+                    .is_none_or(|b| b % 2 == 0)
+            });
             let executable_path = extract_executable_path(&command);
             let origin = classify_startup_origin(executable_path.as_deref());
             let impact = match origin {
@@ -549,8 +676,8 @@ impl WindowsStartupBackend {
             };
 
             out.push(StartupEntry {
-                id: format!("reg:{scope_tag}:{hive_label}:{source_kind}:{name}"),
-                name,
+                id: format!("reg:{scope_tag}:{hive_label}:{source_kind}:{}", value.name),
+                name: value.name,
                 command,
                 executable_path,
                 declared_publisher: None,
@@ -616,16 +743,17 @@ impl WindowsStartupBackend {
         if !output.status.success() {
             return;
         }
-        let xml = String::from_utf8_lossy(&output.stdout);
+        let xml = decode_windows_output_with_oem(&output.stdout);
         out.extend(parse_schtasks_xml(&xml));
     }
 
     fn write_startup_approved(
         root: HKEY,
+        approved_subkey: &str,
         name: &str,
         enabled: bool,
     ) -> KraitResult<Option<Vec<u8>>> {
-        let subkey = str_to_wide_null(STARTUP_APPROVED_SUBKEY);
+        let subkey = str_to_wide_null(approved_subkey);
         let value_name = str_to_wide_null(name);
         let mut hkey = HKEY::default();
         // SAFETY: `subkey` is NUL-terminated UTF-16; returned handle closed by OwnedRegKey.
@@ -635,7 +763,7 @@ impl WindowsStartupBackend {
                 PCWSTR(subkey.as_ptr()),
                 None,
                 None,
-                windows::Win32::System::Registry::REG_OPTION_NON_VOLATILE,
+                REG_OPTION_NON_VOLATILE,
                 KEY_READ | KEY_SET_VALUE,
                 None,
                 &mut hkey,
@@ -698,19 +826,147 @@ impl WindowsStartupBackend {
         }
         Ok(previous_bytes)
     }
+
+    fn move_run_once_value(root: HKEY, name: &str, enable: bool) -> KraitResult<(u32, Vec<u8>)> {
+        let (src_subkey, dst_subkey) = if enable {
+            (DISABLED_RUN_ONCE_SUBKEY, RUN_ONCE_SUBKEY)
+        } else {
+            (RUN_ONCE_SUBKEY, DISABLED_RUN_ONCE_SUBKEY)
+        };
+        let src_wide = str_to_wide_null(src_subkey);
+        let dst_wide = str_to_wide_null(dst_subkey);
+        let val_wide = str_to_wide_null(name);
+
+        let mut src_key = HKEY::default();
+        // SAFETY: `src_wide` is NUL-terminated UTF-16; handle closed by OwnedRegKey.
+        let open_src = unsafe {
+            RegOpenKeyExW(
+                root,
+                PCWSTR(src_wide.as_ptr()),
+                None,
+                KEY_READ | KEY_SET_VALUE,
+                &mut src_key,
+            )
+        };
+        if open_src == ERROR_ACCESS_DENIED {
+            return Err(KraitError::ElevationRequired {
+                action: "set_startup_enabled".to_string(),
+            });
+        }
+        if open_src.is_err() {
+            return Err(KraitError::NotFound(format!(
+                "RunOnce value not found: {name}"
+            )));
+        }
+        let _src_guard = OwnedRegKey(src_key);
+
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut needed = 0u32;
+        // SAFETY: Passing `None` queries the exact required byte length.
+        let size_status = unsafe {
+            RegQueryValueExW(
+                src_key,
+                PCWSTR(val_wide.as_ptr()),
+                None,
+                Some(&mut val_type),
+                None,
+                Some(&mut needed),
+            )
+        };
+        if size_status.is_err() || needed as usize > MAX_REG_DATA_BYTES {
+            return Err(KraitError::NotFound(format!(
+                "RunOnce value unavailable: {name}"
+            )));
+        }
+        let mut data = vec![0u8; needed as usize];
+        // SAFETY: `data` has exact capacity `needed`.
+        let read_status = unsafe {
+            RegQueryValueExW(
+                src_key,
+                PCWSTR(val_wide.as_ptr()),
+                None,
+                Some(&mut val_type),
+                Some(data.as_mut_ptr()),
+                Some(&mut needed),
+            )
+        };
+        if read_status.is_err() {
+            return Err(KraitError::Io(std::io::Error::other(format!(
+                "failed to read RunOnce value: {read_status:?}"
+            ))));
+        }
+        data.truncate(needed as usize);
+
+        let mut dst_key = HKEY::default();
+        // SAFETY: `dst_wide` is NUL-terminated UTF-16; handle closed by OwnedRegKey.
+        let open_dst = unsafe {
+            RegCreateKeyExW(
+                root,
+                PCWSTR(dst_wide.as_ptr()),
+                None,
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut dst_key,
+                None,
+            )
+        };
+        if open_dst == ERROR_ACCESS_DENIED {
+            return Err(KraitError::ElevationRequired {
+                action: "set_startup_enabled".to_string(),
+            });
+        }
+        if open_dst.is_err() {
+            return Err(KraitError::Io(std::io::Error::other(format!(
+                "failed to open RunOnce destination key: {open_dst:?}"
+            ))));
+        }
+        let _dst_guard = OwnedRegKey(dst_key);
+
+        // SAFETY: `val_wide` is NUL-terminated and `data` is a live byte slice.
+        let write_status = unsafe {
+            RegSetValueExW(
+                dst_key,
+                PCWSTR(val_wide.as_ptr()),
+                None,
+                val_type,
+                Some(&data),
+            )
+        };
+        if write_status.is_err() {
+            return Err(KraitError::Io(std::io::Error::other(format!(
+                "failed to write RunOnce destination value: {write_status:?}"
+            ))));
+        }
+
+        // SAFETY: `val_wide` is NUL-terminated; `src_key` is open with KEY_SET_VALUE.
+        let del_status = unsafe { RegDeleteValueW(src_key, PCWSTR(val_wide.as_ptr())) };
+        if del_status.is_err() {
+            return Err(KraitError::Io(std::io::Error::other(format!(
+                "failed to remove original RunOnce value: {del_status:?}"
+            ))));
+        }
+
+        Ok((val_type.0, data))
+    }
 }
 
 impl StartupBackend for WindowsStartupBackend {
     fn list_startup_entries(&self) -> KraitResult<Vec<StartupEntry>> {
         let mut out = Vec::new();
-        let hkcu_approved = Self::read_approved_map(HKEY_CURRENT_USER);
-        let hklm_approved = Self::read_approved_map(HKEY_LOCAL_MACHINE);
+        let hkcu_approved = Self::read_approved_map(HKEY_CURRENT_USER, STARTUP_APPROVED_SUBKEY);
+        let hklm_approved = Self::read_approved_map(HKEY_LOCAL_MACHINE, STARTUP_APPROVED_SUBKEY);
+        let hklm_approved_32 =
+            Self::read_approved_map(HKEY_LOCAL_MACHINE, STARTUP_APPROVED_RUN32_SUBKEY);
+        let empty = HashMap::new();
 
         Self::read_registry_run(
             HKEY_CURRENT_USER,
             RUN_SUBKEY,
             StartupScope::User,
             "registry_run",
+            None,
             &hkcu_approved,
             &mut out,
         );
@@ -719,7 +975,17 @@ impl StartupBackend for WindowsStartupBackend {
             RUN_ONCE_SUBKEY,
             StartupScope::User,
             "registry_run_once",
-            &hkcu_approved,
+            Some(true),
+            &empty,
+            &mut out,
+        );
+        Self::read_registry_run(
+            HKEY_CURRENT_USER,
+            DISABLED_RUN_ONCE_SUBKEY,
+            StartupScope::User,
+            "registry_run_once",
+            Some(false),
+            &empty,
             &mut out,
         );
         Self::read_registry_run(
@@ -727,6 +993,7 @@ impl StartupBackend for WindowsStartupBackend {
             RUN_SUBKEY,
             StartupScope::System,
             "registry_run",
+            None,
             &hklm_approved,
             &mut out,
         );
@@ -735,7 +1002,8 @@ impl StartupBackend for WindowsStartupBackend {
             RUN_WOW64_SUBKEY,
             StartupScope::System,
             "registry_run_wow64",
-            &hklm_approved,
+            None,
+            &hklm_approved_32,
             &mut out,
         );
         Self::read_registry_run(
@@ -743,26 +1011,24 @@ impl StartupBackend for WindowsStartupBackend {
             RUN_ONCE_SUBKEY,
             StartupScope::System,
             "registry_run_once",
-            &hklm_approved,
+            Some(true),
+            &empty,
+            &mut out,
+        );
+        Self::read_registry_run(
+            HKEY_LOCAL_MACHINE,
+            DISABLED_RUN_ONCE_SUBKEY,
+            StartupScope::System,
+            "registry_run_once",
+            Some(false),
+            &empty,
             &mut out,
         );
 
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            let user_dir = PathBuf::from(appdata)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs")
-                .join("Startup");
+        if let Some(user_dir) = Self::user_startup_folder() {
             Self::read_startup_folder(&user_dir, StartupScope::User, &mut out);
         }
-        if let Some(program_data) = std::env::var_os("PROGRAMDATA") {
-            let common_dir = PathBuf::from(program_data)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs")
-                .join("Startup");
+        if let Some(common_dir) = Self::common_startup_folder() {
             Self::read_startup_folder(&common_dir, StartupScope::System, &mut out);
         }
 
@@ -779,6 +1045,11 @@ impl StartupBackend for WindowsStartupBackend {
 
         match entry.source_kind.as_str() {
             "registry_run" | "registry_run_wow64" => {
+                if entry.name.trim().is_empty() || entry.name.contains('\0') {
+                    return Err(KraitError::InvalidInput(
+                        "invalid registry value name".into(),
+                    ));
+                }
                 let root = if matches!(entry.scope, StartupScope::System) {
                     HKEY_LOCAL_MACHINE
                 } else {
@@ -789,30 +1060,90 @@ impl StartupBackend for WindowsStartupBackend {
                 } else {
                     "HKCU"
                 };
-                let previous_bytes = Self::write_startup_approved(root, &entry.name, enabled)?;
+                let approved_subkey = if entry.source_kind == "registry_run_wow64" {
+                    STARTUP_APPROVED_RUN32_SUBKEY
+                } else {
+                    STARTUP_APPROVED_SUBKEY
+                };
+                let previous_bytes =
+                    Self::write_startup_approved(root, approved_subkey, &entry.name, enabled)?;
                 Ok(serde_json::json!({
                     "kind": "registry_approved",
                     "hive": hive,
+                    "subkey": approved_subkey,
                     "name": entry.name,
                     "previous_bytes": previous_bytes,
                 })
                 .to_string())
             }
+            "registry_run_once" => {
+                if entry.name.trim().is_empty() || entry.name.contains('\0') {
+                    return Err(KraitError::InvalidInput(
+                        "invalid registry value name".into(),
+                    ));
+                }
+                let root = if matches!(entry.scope, StartupScope::System) {
+                    HKEY_LOCAL_MACHINE
+                } else {
+                    HKEY_CURRENT_USER
+                };
+                let hive = if matches!(entry.scope, StartupScope::System) {
+                    "HKLM"
+                } else {
+                    "HKCU"
+                };
+                let (value_type, data) = Self::move_run_once_value(root, &entry.name, enabled)?;
+                Ok(serde_json::json!({
+                    "kind": "registry_run_once",
+                    "hive": hive,
+                    "name": entry.name,
+                    "value_type": value_type,
+                    "previous_bytes": data,
+                    "previous_enabled": !enabled,
+                })
+                .to_string())
+            }
             "startup_folder" => {
-                let current_path = PathBuf::from(&entry.source_location);
+                let allowed_root = if matches!(entry.scope, StartupScope::System) {
+                    Self::common_startup_folder()
+                } else {
+                    Self::user_startup_folder()
+                }
+                .ok_or_else(|| {
+                    KraitError::NotFound("Windows startup folder path is unavailable".into())
+                })?;
+
+                let current_path = validate_startup_file_in_roots(
+                    Path::new(&entry.source_location),
+                    &[allowed_root.as_path()],
+                    None,
+                    true,
+                    true,
+                )?;
                 let file_name = current_path
                     .file_name()
                     .and_then(OsStr::to_str)
                     .ok_or_else(|| {
                         KraitError::InvalidInput("invalid startup folder path".into())
                     })?;
+                if file_name.eq_ignore_ascii_case("desktop.ini") {
+                    return Err(KraitError::InvalidInput(
+                        "desktop.ini cannot be modified".into(),
+                    ));
+                }
                 let base_name = file_name.strip_suffix(DISABLED_SUFFIX).unwrap_or(file_name);
                 let target_name = if enabled {
                     base_name.to_string()
                 } else {
                     format!("{base_name}{DISABLED_SUFFIX}")
                 };
-                let target_path = current_path.with_file_name(target_name);
+                let target_path = validate_startup_file_in_roots(
+                    &current_path.with_file_name(target_name),
+                    &[allowed_root.as_path()],
+                    None,
+                    true,
+                    true,
+                )?;
                 if current_path != target_path {
                     fs::rename(&current_path, &target_path)?;
                 }
@@ -824,12 +1155,13 @@ impl StartupBackend for WindowsStartupBackend {
                 .to_string())
             }
             "scheduled_task" => {
+                validate_scheduled_task_uri(&entry.source_location)?;
                 let flag = if enabled { "/enable" } else { "/disable" };
                 let output = Command::new("schtasks")
                     .args(["/change", "/tn", &entry.source_location, flag])
                     .output()?;
                 if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let stderr = decode_windows_output_with_oem(&output.stderr);
                     if stderr.to_lowercase().contains("access is denied")
                         || output.status.code() == Some(5)
                     {
@@ -837,7 +1169,7 @@ impl StartupBackend for WindowsStartupBackend {
                             action: "set_startup_enabled".to_string(),
                         });
                     }
-                    return Err(KraitError::Io(std::io::Error::other(stderr.into_owned())));
+                    return Err(KraitError::Io(std::io::Error::other(stderr)));
                 }
                 Ok(serde_json::json!({
                     "kind": "scheduled_task",
@@ -1010,45 +1342,67 @@ impl WindowsHardwareBackend {
                 None,
             )
         };
-        if ok.is_err() || (returned as usize) < header_size + 168 {
+        if ok.is_err() || (returned as usize) < header_size {
             return None;
         }
-        let log = buf.get(header_size..header_size + LOG_SIZE)?;
-        let critical_warning = *log.first()?;
-        let temp_kelvin = u16::from_le_bytes([*log.get(1)?, *log.get(2)?]);
-        let temp_c = if temp_kelvin > 200 {
-            Some(i32::from(temp_kelvin) - 273)
-        } else {
-            None
+        let valid = buf.get(..returned as usize)?;
+        let proto_bytes =
+            valid.get(proto_offset..proto_offset + size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>())?;
+        // SAFETY: Bounds checked above; `read_unaligned` handles arbitrary byte alignment.
+        let returned_proto = unsafe {
+            ptr::read_unaligned(
+                proto_bytes
+                    .as_ptr()
+                    .cast::<STORAGE_PROTOCOL_SPECIFIC_DATA>(),
+            )
         };
-        let wear = Some(*log.get(5)?);
-        let power_on_hours = Some(u64::from_le_bytes([
-            *log.get(128)?,
-            *log.get(129)?,
-            *log.get(130)?,
-            *log.get(131)?,
-            *log.get(132)?,
-            *log.get(133)?,
-            *log.get(134)?,
-            *log.get(135)?,
-        ]));
-        let media_errors = Some(u64::from_le_bytes([
-            *log.get(160)?,
-            *log.get(161)?,
-            *log.get(162)?,
-            *log.get(163)?,
-            *log.get(164)?,
-            *log.get(165)?,
-            *log.get(166)?,
-            *log.get(167)?,
-        ]));
+        if returned_proto.ProtocolDataLength < 168 {
+            return None;
+        }
+        let log_start = proto_offset.checked_add(returned_proto.ProtocolDataOffset as usize)?;
+        let log_end = log_start.checked_add(returned_proto.ProtocolDataLength as usize)?;
+        let log = valid.get(log_start..log_end)?;
+        let parsed = parse_nvme_health_log(log)?;
         Some(NvmeHealth {
-            healthy: critical_warning == 0,
-            temperature_celsius: temp_c,
-            wear_percent_used: wear,
-            power_on_hours,
-            media_errors,
+            healthy: parsed.healthy,
+            temperature_celsius: parsed.temperature_celsius,
+            wear_percent_used: parsed.wear_percent_used,
+            power_on_hours: parsed.power_on_hours,
+            media_errors: parsed.media_errors,
         })
+    }
+
+    fn query_ata_smart_return_status(handle: HANDLE) -> Option<bool> {
+        let mut cmd = ATA_PASS_THROUGH_EX {
+            Length: size_of::<ATA_PASS_THROUGH_EX>() as u16,
+            AtaFlags: ATA_FLAGS_DRDY_REQUIRED,
+            TimeOutValue: 5,
+            CurrentTaskFile: [0xDA, 0, 0, 0x4F, 0xC2, 0, 0xB0, 0],
+            ..Default::default()
+        };
+        let mut returned = 0u32;
+        // SAFETY: `handle` is open with read/write access; `cmd` matches exact struct size.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_ATA_PASS_THROUGH,
+                Some((&cmd as *const ATA_PASS_THROUGH_EX).cast::<c_void>()),
+                size_of::<ATA_PASS_THROUGH_EX>() as u32,
+                Some((&mut cmd as *mut ATA_PASS_THROUGH_EX).cast::<c_void>()),
+                size_of::<ATA_PASS_THROUGH_EX>() as u32,
+                Some(&mut returned),
+                None,
+            )
+        };
+        if ok.is_err() || (returned as usize) < size_of::<ATA_PASS_THROUGH_EX>() {
+            return None;
+        }
+        let &[_, _, _, cyl_low, cyl_high, _, _, _] = &cmd.CurrentTaskFile;
+        match (cyl_low, cyl_high) {
+            (0x4F, 0xC2) => Some(true),
+            (0xF4, 0x2C) => Some(false),
+            _ => None,
+        }
     }
 
     fn query_ata_smart_attributes(
@@ -1182,13 +1536,13 @@ impl HardwareBackend for WindowsHardwareBackend {
                     power_on_hours: nvme.power_on_hours,
                     media_errors: nvme.media_errors,
                 });
-            } else if let Some((ata_temp, ata_poh)) =
-                Self::query_ata_smart_attributes(handle.0, idx)
-            {
+            } else if let Some(healthy) = Self::query_ata_smart_return_status(handle.0) {
+                let (ata_temp, ata_poh) =
+                    Self::query_ata_smart_attributes(handle.0, idx).unwrap_or((None, None));
                 items.push(SmartHealth {
                     device_id: dev_path,
                     model,
-                    healthy: true,
+                    healthy,
                     temperature_celsius: ata_temp
                         .or_else(|| Self::query_drive_temperature(handle.0)),
                     wear_percent_used: None,
@@ -1221,7 +1575,7 @@ impl HardwareBackend for WindowsHardwareBackend {
 
         Ok(Some(BatteryInfo {
             charge_percent: f32::from(s.BatteryLifePercent),
-            is_charging: s.ACLineStatus == 1 || (s.BatteryFlag & 8) != 0,
+            is_charging: (s.BatteryFlag & 8) != 0,
             health_percent: None,
             cycle_count: None,
             design_capacity_mwh: None,
@@ -1231,10 +1585,10 @@ impl HardwareBackend for WindowsHardwareBackend {
 
     fn query_sleep_blockers(&self) -> KraitResult<Vec<SleepBlocker>> {
         let output = Command::new("powercfg").arg("/requests").output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = decode_windows_output_with_oem(&output.stdout);
+        let stderr = decode_windows_output_with_oem(&output.stderr);
         let combined = if stdout.trim().is_empty() {
-            stderr.into_owned()
+            stderr
         } else {
             format!("{stdout}\n{stderr}")
         };

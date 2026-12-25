@@ -1,6 +1,8 @@
 //! Pure cross-OS parsers for OS command outputs, startup manifests, and hardware telemetry.
 
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 use krait_common::error::{KraitError, KraitResult};
 use krait_common::models::{
@@ -313,6 +315,10 @@ fn format_inhibit_source(who: &str, comm: &str, pid: &str) -> String {
 }
 
 /// Parses a Linux XDG `.desktop` autostart entry into a [`StartupEntry`].
+///
+/// Minimal user override files that omit `Exec=` (for example `[Desktop Entry]\nHidden=true\n`)
+/// are preserved with an empty `command` so [`merge_xdg_desktop_entries`] can apply them over
+/// matching `/etc/xdg/autostart/*.desktop` entries.
 #[must_use]
 pub fn parse_xdg_desktop_entry(
     path: &Path,
@@ -324,6 +330,8 @@ pub fn parse_xdg_desktop_entry(
     let mut exec: Option<String> = None;
     let mut hidden = false;
     let mut gnome_enabled = true;
+    let mut saw_hidden = false;
+    let mut saw_gnome_enabled = false;
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -345,13 +353,23 @@ pub fn parse_xdg_desktop_entry(
         match key {
             "Name" if name.is_none() => name = Some(value.to_string()),
             "Exec" => exec = Some(value.to_string()),
-            "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
-            "X-GNOME-Autostart-enabled" => gnome_enabled = !value.eq_ignore_ascii_case("false"),
+            "Hidden" => {
+                saw_hidden = true;
+                hidden = value.eq_ignore_ascii_case("true");
+            }
+            "X-GNOME-Autostart-enabled" => {
+                saw_gnome_enabled = true;
+                gnome_enabled = !value.eq_ignore_ascii_case("false");
+            }
             _ => {}
         }
     }
 
-    let command = exec.filter(|s| !s.is_empty())?;
+    let command = exec.filter(|s| !s.is_empty()).unwrap_or_default();
+    if command.is_empty() && !saw_hidden && !saw_gnome_enabled {
+        return None;
+    }
+
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -359,7 +377,11 @@ pub fn parse_xdg_desktop_entry(
     let display_name = name
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| file_name.trim_end_matches(".desktop").to_string());
-    let executable_path = extract_executable_path(&command);
+    let executable_path = if command.is_empty() {
+        None
+    } else {
+        extract_executable_path(&command)
+    };
     let origin = classify_startup_origin(executable_path.as_deref());
     let scope_tag = scope_tag(scope);
 
@@ -377,8 +399,106 @@ pub fn parse_xdg_desktop_entry(
         source_kind: "xdg_autostart".to_string(),
         source_location: path.to_string_lossy().into_owned(),
         enabled: !hidden && gnome_enabled,
-        requires_elevation: matches!(scope, StartupScope::System),
+        requires_elevation: false,
     })
+}
+
+/// Merges system (`/etc/xdg/autostart`) and user (`$XDG_CONFIG_HOME/autostart`) XDG entries.
+///
+/// Minimal user overrides (`command.is_empty()`) shadow the matching system entry's `enabled`
+/// state while preserving the system entry's display metadata.
+#[must_use]
+pub fn merge_xdg_desktop_entries(
+    system_entries: Vec<StartupEntry>,
+    user_entries: Vec<StartupEntry>,
+) -> Vec<StartupEntry> {
+    let mut by_name: BTreeMap<String, StartupEntry> = BTreeMap::new();
+    for mut sys_entry in system_entries {
+        if let Some(file_name) = Path::new(&sys_entry.source_location)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+        {
+            sys_entry.requires_elevation = false;
+            by_name.insert(file_name, sys_entry);
+        }
+    }
+
+    for user_entry in user_entries {
+        let Some(file_name) = Path::new(&user_entry.source_location)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+
+        if user_entry.command.is_empty() {
+            if let Some(existing) = by_name.get_mut(&file_name) {
+                existing.enabled = user_entry.enabled;
+                existing.requires_elevation = false;
+            }
+            continue;
+        }
+        by_name.insert(file_name, user_entry);
+    }
+
+    by_name.into_values().collect()
+}
+
+/// Updates an XDG `.desktop` entry's `Hidden` and `X-GNOME-Autostart-enabled` flags.
+///
+/// Handles arbitrary whitespace around `=` and clears `X-GNOME-Autostart-enabled=false` when
+/// re-enabling an entry.
+#[must_use]
+pub fn update_xdg_desktop_enabled(content: &str, enabled: bool) -> String {
+    let mut out = Vec::new();
+    let mut in_desktop_entry = false;
+    let mut wrote_hidden = false;
+    let hidden_line = format!("Hidden={}", !enabled);
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_desktop_entry && !wrote_hidden {
+                out.push(hidden_line.clone());
+                wrote_hidden = true;
+            }
+            in_desktop_entry = trimmed == "[Desktop Entry]";
+            out.push(line.to_string());
+            continue;
+        }
+        if in_desktop_entry && let Some((key, value)) = trimmed.split_once('=') {
+            let key_trimmed = key.trim();
+            if key_trimmed == "Hidden" {
+                if !wrote_hidden {
+                    out.push(hidden_line.clone());
+                    wrote_hidden = true;
+                }
+                continue;
+            }
+            if key_trimmed == "X-GNOME-Autostart-enabled" {
+                if enabled && value.trim().eq_ignore_ascii_case("false") {
+                    out.push("X-GNOME-Autostart-enabled=true".to_string());
+                } else {
+                    out.push(line.to_string());
+                }
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+
+    if in_desktop_entry && !wrote_hidden {
+        out.push(hidden_line);
+    } else if !wrote_hidden {
+        out.push("[Desktop Entry]".to_string());
+        out.push(hidden_line);
+    }
+
+    let mut joined = out.join("\n");
+    joined.push('\n');
+    joined
 }
 
 /// Parses a macOS `launchd` XML `.plist` agent or daemon definition.
@@ -757,11 +877,13 @@ pub fn parse_smartctl_json(raw: &str) -> Vec<SmartHealth> {
         .unwrap_or("Unknown drive")
         .to_string();
 
-    let healthy = root
+    let Some(healthy) = root
         .get("smart_status")
         .and_then(|s| s.get("passed"))
         .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
+    else {
+        return Vec::new();
+    };
 
     let temperature_celsius = root
         .get("temperature")
@@ -987,4 +1109,261 @@ fn scope_tag(scope: StartupScope) -> &'static str {
         StartupScope::User => "user",
         StartupScope::System => "system",
     }
+}
+
+/// Parsed fields extracted from an NVMe Health Information Log page (at least 168 bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvmeHealthLog {
+    pub healthy: bool,
+    pub temperature_celsius: Option<i32>,
+    pub wear_percent_used: Option<u8>,
+    pub power_on_hours: Option<u64>,
+    pub media_errors: Option<u64>,
+}
+
+/// Parses a raw NVMe Health Information Log buffer (log page `0x02`).
+///
+/// Returns `None` when `log` is shorter than the 168 bytes required for media error counters.
+#[must_use]
+pub fn parse_nvme_health_log(log: &[u8]) -> Option<NvmeHealthLog> {
+    if log.len() < 168 {
+        return None;
+    }
+    let critical_warning = *log.first()?;
+    let temp_kelvin = u16::from_le_bytes([*log.get(1)?, *log.get(2)?]);
+    let temperature_celsius = if temp_kelvin > 200 {
+        Some(i32::from(temp_kelvin) - 273)
+    } else {
+        None
+    };
+    let wear_percent_used = Some(*log.get(5)?);
+    let power_on_hours = Some(u64::from_le_bytes([
+        *log.get(128)?,
+        *log.get(129)?,
+        *log.get(130)?,
+        *log.get(131)?,
+        *log.get(132)?,
+        *log.get(133)?,
+        *log.get(134)?,
+        *log.get(135)?,
+    ]));
+    let media_errors = Some(u64::from_le_bytes([
+        *log.get(160)?,
+        *log.get(161)?,
+        *log.get(162)?,
+        *log.get(163)?,
+        *log.get(164)?,
+        *log.get(165)?,
+        *log.get(166)?,
+        *log.get(167)?,
+    ]));
+    Some(NvmeHealthLog {
+        healthy: critical_warning == 0,
+        temperature_celsius,
+        wear_percent_used,
+        power_on_hours,
+        media_errors,
+    })
+}
+
+/// Decodes Windows CLI command bytes handling UTF-16LE/BE BOM, UTF-8 BOM, valid UTF-8,
+/// and BOM-less NUL-interleaved UTF-16LE. Returns `None` when bytes are non-UTF-8 OEM text.
+#[must_use]
+pub fn decode_windows_cmd_output_strict(bytes: &[u8]) -> Option<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[hi, lo]| u16::from_be_bytes([hi, lo]))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest).ok().map(str::to_string);
+    }
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
+        let pairs = bytes.as_chunks::<2>().0;
+        let odd_zeros = pairs.iter().filter(|&&[_, hi]| hi == 0).count();
+        let even_nonzero = pairs.iter().filter(|&&[lo, _]| lo != 0).count();
+        if odd_zeros * 4 >= pairs.len() && even_nonzero * 2 >= pairs.len() {
+            let units: Vec<u16> = pairs
+                .iter()
+                .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+                .collect();
+            return Some(String::from_utf16_lossy(&units));
+        }
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_string)
+}
+
+/// Decodes Windows CLI command bytes, falling back to lossy UTF-8 for unrecognized codepages.
+#[must_use]
+pub fn decode_windows_cmd_output(bytes: &[u8]) -> String {
+    decode_windows_cmd_output_strict(bytes)
+        .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Validates that `path` is a direct child file inside one of `allowed_roots`, rejecting
+/// relative paths, traversal (`..`), control characters, leading `-`, wrong extensions,
+/// symlinks, and Windows reparse points.
+pub fn validate_startup_file_in_roots(
+    path: &Path,
+    allowed_roots: &[&Path],
+    required_ext: Option<&str>,
+    reject_leading_dash: bool,
+    case_insensitive: bool,
+) -> KraitResult<PathBuf> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| KraitError::InvalidInput("startup path is not valid UTF-8".into()))?;
+    if raw.trim().is_empty() || raw.contains(['\0', '\r', '\n']) {
+        return Err(KraitError::InvalidInput(
+            "startup path is empty or contains control characters".into(),
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(KraitError::InvalidInput(format!(
+            "startup path must be absolute: {raw}"
+        )));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(KraitError::InvalidInput(format!(
+            "startup path traversal rejected: {raw}"
+        )));
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| KraitError::InvalidInput(format!("invalid startup filename: {raw}")))?;
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains(['/', '\\'])
+    {
+        return Err(KraitError::InvalidInput(format!(
+            "invalid startup filename: {raw}"
+        )));
+    }
+    if reject_leading_dash && file_name.starts_with('-') {
+        return Err(KraitError::InvalidInput(format!(
+            "startup filename must not start with '-': {file_name}"
+        )));
+    }
+
+    if let Some(ext) = required_ext {
+        let matches_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+        if !matches_ext {
+            return Err(KraitError::InvalidInput(format!(
+                "startup file must have .{ext} extension: {file_name}"
+            )));
+        }
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| KraitError::InvalidInput(format!("startup path has no parent: {raw}")))?;
+    let normalize_dir = |p: &Path| -> String {
+        let s = p.to_string_lossy();
+        let trimmed = s.trim_end_matches(['/', '\\']);
+        if case_insensitive {
+            trimmed.replace('/', "\\").to_ascii_lowercase()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let parent_norm = normalize_dir(parent);
+    let in_allowed_root = allowed_roots.iter().any(|root| {
+        if normalize_dir(root) == parent_norm {
+            return true;
+        }
+        if let (Ok(cp), Ok(cr)) = (fs::canonicalize(parent), fs::canonicalize(root)) {
+            return normalize_dir(&cp) == normalize_dir(&cr);
+        }
+        false
+    });
+    if !in_allowed_root {
+        return Err(KraitError::InvalidInput(format!(
+            "startup path is outside allowed startup directory: {raw}"
+        )));
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(KraitError::InvalidInput(format!(
+                "startup target must be a regular non-symlink file: {raw}"
+            )));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(KraitError::InvalidInput(format!(
+                    "startup target must not be a reparse point: {raw}"
+                )));
+            }
+        }
+    }
+
+    Ok(path.to_path_buf())
+}
+
+/// Rejects startup labels (e.g. `launchd` labels) that could inject CLI flags or path traversal.
+pub fn validate_startup_label(label: &str) -> KraitResult<()> {
+    if label.trim().is_empty()
+        || label.starts_with('-')
+        || label.contains(['/', '\\', '\0', '\r', '\n'])
+        || label.contains("..")
+        || label.chars().any(char::is_control)
+    {
+        return Err(KraitError::InvalidInput(format!(
+            "invalid startup label: {label}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a Linux `systemd` unit name passed to `systemctl enable|disable`.
+pub fn validate_systemd_unit_name(unit: &str) -> KraitResult<()> {
+    if unit.is_empty()
+        || unit.starts_with('-')
+        || unit.contains(['/', '\\', '\0', '\r', '\n'])
+        || unit.contains("..")
+        || unit.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !(unit.ends_with(".service") || unit.ends_with(".timer"))
+    {
+        return Err(KraitError::InvalidInput(format!(
+            "invalid systemd unit name: {unit}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a Windows Task Scheduler URI passed to `schtasks /change /tn`.
+pub fn validate_scheduled_task_uri(uri: &str) -> KraitResult<()> {
+    if uri.len() < 2
+        || !uri.starts_with('\\')
+        || uri.contains(['\0', '\r', '\n', '/'])
+        || uri.contains("..")
+        || uri.chars().any(char::is_control)
+    {
+        return Err(KraitError::InvalidInput(format!(
+            "invalid scheduled task URI: {uri}"
+        )));
+    }
+    Ok(())
 }

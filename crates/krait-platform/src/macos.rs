@@ -18,7 +18,7 @@ use krait_common::safety::validate_controllable_process;
 use crate::PlatformBundle;
 use crate::parsers::{
     parse_btm_dump, parse_ioreg_battery_plist, parse_launchd_plist, parse_pmset_assertions,
-    parse_smartctl_json,
+    parse_smartctl_json, validate_startup_file_in_roots, validate_startup_label,
 };
 use crate::shared::{
     GuardedTrash, SysinfoProcessState, create_secure_unix_temp_pair, list_drives_sysinfo,
@@ -212,6 +212,27 @@ impl StartupBackend for MacosStartupBackend {
 
         match entry.source_kind.as_str() {
             "launchd_agent" | "launchd_daemon" => {
+                validate_startup_label(&entry.name)?;
+                let mut allowed_roots = Vec::new();
+                let user_agents = std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join("Library").join("LaunchAgents"));
+                if matches!(entry.scope, StartupScope::System) {
+                    allowed_roots.push(Path::new("/Library/LaunchAgents"));
+                    allowed_roots.push(Path::new("/Library/LaunchDaemons"));
+                } else if let Some(ref ua) = user_agents {
+                    allowed_roots.push(ua.as_path());
+                } else {
+                    return Err(KraitError::NotFound("HOME directory is unavailable".into()));
+                }
+                let plist_path = validate_startup_file_in_roots(
+                    Path::new(&entry.source_location),
+                    &allowed_roots,
+                    Some("plist"),
+                    true,
+                    false,
+                )?;
+                let plist_str = plist_path.to_string_lossy();
+
                 let domain = if matches!(entry.scope, StartupScope::System) {
                     "system".to_string()
                 } else {
@@ -236,14 +257,14 @@ impl StartupBackend for MacosStartupBackend {
 
                 let session_op = if enabled { "bootstrap" } else { "bootout" };
                 let _ = Command::new("launchctl")
-                    .args([session_op, &domain, &entry.source_location])
+                    .args([session_op, &domain, plist_str.as_ref()])
                     .output();
 
                 Ok(serde_json::json!({
                     "kind": "launchd",
                     "domain": domain,
                     "label": entry.name,
-                    "plist_path": entry.source_location,
+                    "plist_path": plist_str,
                     "previous_enabled": entry.enabled,
                 })
                 .to_string())

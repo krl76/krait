@@ -2,14 +2,18 @@ use std::path::Path;
 
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
 use krait_common::error::KraitError;
-use krait_common::models::{ProcessControlAction, StartupOrigin, StartupScope};
+use krait_common::models::{
+    ProcessControlAction, StartupEntry, StartupImpact, StartupOrigin, StartupScope,
+};
 use krait_platform::mock::MockPlatform;
 use krait_platform::native_platform;
 use krait_platform::parsers::{
-    classify_startup_origin, extract_executable_path, parse_btm_dump, parse_ioreg_battery_plist,
-    parse_launchd_plist, parse_linux_battery_sysfs, parse_pmset_assertions,
+    classify_startup_origin, decode_windows_cmd_output, extract_executable_path,
+    merge_xdg_desktop_entries, parse_btm_dump, parse_ioreg_battery_plist, parse_launchd_plist,
+    parse_linux_battery_sysfs, parse_nvme_health_log, parse_pmset_assertions,
     parse_powercfg_requests, parse_schtasks_xml, parse_smartctl_json, parse_systemd_inhibit,
-    parse_xdg_desktop_entry,
+    parse_xdg_desktop_entry, update_xdg_desktop_enabled, validate_scheduled_task_uri,
+    validate_startup_file_in_roots, validate_startup_label, validate_systemd_unit_name,
 };
 
 #[test]
@@ -145,7 +149,7 @@ X-GNOME-Autostart-enabled=true
     )
     .expect("enabled desktop entry should parse");
     assert!(xdg_on.enabled);
-    assert!(xdg_on.requires_elevation);
+    assert!(!xdg_on.requires_elevation);
     assert!(!xdg_on.verified_signature);
     assert!(xdg_on.impact_is_estimate);
 
@@ -475,4 +479,239 @@ fn test_native_hardware_battery_and_permissions_do_not_panic() {
         Ok(_) | Err(KraitError::ElevationRequired { .. }) => {}
         Err(other) => panic!("unexpected sleep blocker error: {other:?}"),
     }
+}
+
+#[test]
+fn test_startup_validation_rejects_traversal_symlinks_out_of_root_and_leading_dash() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("autostart");
+    let outside = dir.path().join("outside");
+    let nested = root.join("nested");
+    std::fs::create_dir_all(&nested).expect("create nested");
+    std::fs::create_dir_all(&outside).expect("create outside");
+
+    let good = root.join("app.desktop");
+    std::fs::write(&good, "[Desktop Entry]\nHidden=true\n").expect("write good");
+    assert!(
+        validate_startup_file_in_roots(
+            &good,
+            &[root.as_path()],
+            Some("desktop"),
+            true,
+            cfg!(windows)
+        )
+        .is_ok()
+    );
+
+    let traversal = root.join("..").join("outside").join("app.desktop");
+    assert!(
+        validate_startup_file_in_roots(
+            &traversal,
+            &[root.as_path()],
+            Some("desktop"),
+            true,
+            cfg!(windows)
+        )
+        .is_err()
+    );
+
+    let out_of_root = outside.join("app.desktop");
+    std::fs::write(&out_of_root, "x").expect("write outside");
+    assert!(
+        validate_startup_file_in_roots(
+            &out_of_root,
+            &[root.as_path()],
+            Some("desktop"),
+            true,
+            cfg!(windows)
+        )
+        .is_err()
+    );
+
+    let nested_file = nested.join("app.desktop");
+    assert!(
+        validate_startup_file_in_roots(
+            &nested_file,
+            &[root.as_path()],
+            Some("desktop"),
+            true,
+            cfg!(windows)
+        )
+        .is_err()
+    );
+
+    let dash_file = root.join("-evil.desktop");
+    assert!(
+        validate_startup_file_in_roots(
+            &dash_file,
+            &[root.as_path()],
+            Some("desktop"),
+            true,
+            cfg!(windows)
+        )
+        .is_err()
+    );
+
+    let wrong_ext = root.join("app.plist");
+    assert!(
+        validate_startup_file_in_roots(
+            &wrong_ext,
+            &[root.as_path()],
+            Some("desktop"),
+            true,
+            cfg!(windows)
+        )
+        .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+        let link = root.join("link.desktop");
+        std::os::unix::fs::symlink(&out_of_root, &link).expect("create symlink");
+        assert!(
+            validate_startup_file_in_roots(&link, &[root.as_path()], Some("desktop"), true, false)
+                .is_err()
+        );
+    }
+
+    assert!(validate_startup_label("com.example.agent").is_ok());
+    assert!(validate_startup_label("-force").is_err());
+    assert!(validate_startup_label("../escape").is_err());
+    assert!(validate_startup_label("bad/name").is_err());
+
+    assert!(validate_systemd_unit_name("backup.service").is_ok());
+    assert!(validate_systemd_unit_name("backup.timer").is_ok());
+    assert!(validate_systemd_unit_name("--root").is_err());
+    assert!(validate_systemd_unit_name("foo/bar.service").is_err());
+    assert!(validate_systemd_unit_name("not-a-unit").is_err());
+
+    assert!(validate_scheduled_task_uri(r"\Vendor\Updater").is_ok());
+    assert!(validate_scheduled_task_uri("-delete").is_err());
+    assert!(validate_scheduled_task_uri(r"\..\evil").is_err());
+    assert!(validate_scheduled_task_uri("relative").is_err());
+
+    // Ensure native startup backend rejects out-of-root startup_folder mutation on Windows.
+    if cfg!(windows) {
+        let bad_entry = StartupEntry {
+            id: "folder:user:evil".to_string(),
+            name: "evil.lnk".to_string(),
+            command: out_of_root.to_string_lossy().into_owned(),
+            executable_path: Some(out_of_root.clone()),
+            declared_publisher: None,
+            verified_signature: false,
+            origin: StartupOrigin::Unknown,
+            impact: StartupImpact::High,
+            impact_is_estimate: true,
+            scope: StartupScope::User,
+            source_kind: "startup_folder".to_string(),
+            source_location: out_of_root.to_string_lossy().into_owned(),
+            enabled: true,
+            requires_elevation: false,
+        };
+        assert!(matches!(
+            native_platform()
+                .startup
+                .set_startup_enabled(&bad_entry, false),
+            Err(KraitError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn test_xdg_minimal_override_shadows_system_entry_and_reenable_clears_gnome_flag() {
+    let sys_raw = "\
+[Desktop Entry]
+Type=Application
+Name=System Helper
+Exec=/usr/bin/sys-helper
+";
+    let user_override_raw = "\
+[Desktop Entry]
+Hidden = true
+";
+    let sys_entry = parse_xdg_desktop_entry(
+        Path::new("/etc/xdg/autostart/sys-helper.desktop"),
+        StartupScope::System,
+        sys_raw,
+    )
+    .expect("system entry parses");
+    let user_override = parse_xdg_desktop_entry(
+        Path::new("/home/alice/.config/autostart/sys-helper.desktop"),
+        StartupScope::User,
+        user_override_raw,
+    )
+    .expect("minimal Hidden=true override must not be dropped");
+    assert!(!user_override.enabled);
+
+    let merged = merge_xdg_desktop_entries(vec![sys_entry], vec![user_override]);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].name, "System Helper");
+    assert_eq!(merged[0].command, "/usr/bin/sys-helper");
+    assert!(!merged[0].enabled);
+    assert!(!merged[0].requires_elevation);
+
+    let disabled_gnome = "\
+[Desktop Entry]
+Name=Gnome Tool
+Exec=/usr/bin/gnome-tool
+Hidden = true
+X-GNOME-Autostart-enabled = false
+";
+    let reenabled = update_xdg_desktop_enabled(disabled_gnome, true);
+    let reparsed = parse_xdg_desktop_entry(
+        Path::new("/home/alice/.config/autostart/gnome-tool.desktop"),
+        StartupScope::User,
+        &reenabled,
+    )
+    .expect("reenabled entry parses");
+    assert!(reparsed.enabled);
+    assert!(reenabled.contains("Hidden=false"));
+    assert!(reenabled.contains("X-GNOME-Autostart-enabled=true"));
+}
+
+#[test]
+fn test_honest_smart_and_nvme_and_windows_cmd_decoding() {
+    let missing_status_json = r#"{
+  "device": { "name": "/dev/sda", "type": "sat" },
+  "model_name": "USB Bridge Drive",
+  "temperature": { "current": 33 }
+}"#;
+    assert!(
+        parse_smartctl_json(missing_status_json).is_empty(),
+        "missing smart_status.passed must not report healthy: false"
+    );
+
+    assert!(parse_nvme_health_log(&[]).is_none());
+    assert!(parse_nvme_health_log(&[0u8; 100]).is_none());
+
+    let mut nvme_buf = vec![0u8; 168];
+    nvme_buf[0] = 0; // no critical warning
+    nvme_buf[1] = 0x39; // 313 K = 40 C
+    nvme_buf[2] = 0x01;
+    nvme_buf[5] = 12; // 12% used
+    nvme_buf[128] = 100; // 100 power-on hours
+    nvme_buf[160] = 2; // 2 media errors
+    let parsed_nvme = parse_nvme_health_log(&nvme_buf).expect("valid 168-byte NVMe log");
+    assert!(parsed_nvme.healthy);
+    assert_eq!(parsed_nvme.temperature_celsius, Some(40));
+    assert_eq!(parsed_nvme.wear_percent_used, Some(12));
+    assert_eq!(parsed_nvme.power_on_hours, Some(100));
+    assert_eq!(parsed_nvme.media_errors, Some(2));
+
+    let sample_xml = "<Tasks><Task/></Tasks>";
+    let mut utf16le_bom = vec![0xFF, 0xFE];
+    for unit in sample_xml.encode_utf16() {
+        utf16le_bom.extend_from_slice(&unit.to_le_bytes());
+    }
+    assert_eq!(decode_windows_cmd_output(&utf16le_bom), sample_xml);
+
+    let mut utf16le_nobom = Vec::new();
+    for unit in sample_xml.encode_utf16() {
+        utf16le_nobom.extend_from_slice(&unit.to_le_bytes());
+    }
+    assert_eq!(decode_windows_cmd_output(&utf16le_nobom), sample_xml);
+
+    let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+    utf8_bom.extend_from_slice(sample_xml.as_bytes());
+    assert_eq!(decode_windows_cmd_output(&utf8_bom), sample_xml);
 }

@@ -1,6 +1,5 @@
 //! Linux platform adapter isolating POSIX/Linux calls.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -17,7 +16,9 @@ use krait_common::safety::validate_controllable_process;
 
 use crate::PlatformBundle;
 use crate::parsers::{
-    parse_linux_battery_sysfs, parse_smartctl_json, parse_systemd_inhibit, parse_xdg_desktop_entry,
+    merge_xdg_desktop_entries, parse_linux_battery_sysfs, parse_smartctl_json,
+    parse_systemd_inhibit, parse_xdg_desktop_entry, update_xdg_desktop_enabled,
+    validate_startup_file_in_roots, validate_systemd_unit_name,
 };
 use crate::shared::{
     GuardedTrash, SysinfoProcessState, create_secure_unix_temp_pair, list_drives_sysinfo,
@@ -52,7 +53,7 @@ fn send_signal(pid: u32, signal: libc::c_int) -> KraitResult<()> {
 
 fn set_nice(pid: u32, nice: libc::c_int) -> KraitResult<()> {
     // SAFETY: Caller already validated `(pid, name)`; `setpriority` modifies scheduling nice value only.
-    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::id_t::from(pid), nice) };
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid, nice) };
     if rc == 0 {
         return Ok(());
     }
@@ -140,11 +141,7 @@ impl LinuxStartupBackend {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("autostart"))
     }
 
-    fn scan_desktop_dir(
-        dir: &Path,
-        scope: StartupScope,
-        by_name: &mut BTreeMap<String, StartupEntry>,
-    ) {
+    fn scan_desktop_dir(dir: &Path, scope: StartupScope, out: &mut Vec<StartupEntry>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -153,14 +150,11 @@ impl LinuxStartupBackend {
             if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
             }
-            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
             let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
             if let Some(entry) = parse_xdg_desktop_entry(&path, scope, &content) {
-                by_name.insert(file_name.to_string(), entry);
+                out.push(entry);
             }
         }
     }
@@ -220,92 +214,84 @@ impl LinuxStartupBackend {
             });
         }
     }
-
-    fn set_desktop_hidden(content: &str, hidden: bool) -> String {
-        let mut out = Vec::new();
-        let mut in_desktop_entry = false;
-        let mut wrote_hidden = false;
-        let hidden_line = format!("Hidden={hidden}");
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                if in_desktop_entry && !wrote_hidden {
-                    out.push(hidden_line.clone());
-                    wrote_hidden = true;
-                }
-                in_desktop_entry = trimmed == "[Desktop Entry]";
-                out.push(line.to_string());
-                continue;
-            }
-            if in_desktop_entry && trimmed.starts_with("Hidden=") {
-                if !wrote_hidden {
-                    out.push(hidden_line.clone());
-                    wrote_hidden = true;
-                }
-                continue;
-            }
-            out.push(line.to_string());
-        }
-
-        if in_desktop_entry && !wrote_hidden {
-            out.push(hidden_line);
-        } else if !wrote_hidden {
-            out.push("[Desktop Entry]".to_string());
-            out.push(hidden_line);
-        }
-
-        let mut joined = out.join("\n");
-        joined.push('\n');
-        joined
-    }
 }
 
 impl StartupBackend for LinuxStartupBackend {
     fn list_startup_entries(&self) -> KraitResult<Vec<StartupEntry>> {
-        let mut desktop_by_name = BTreeMap::new();
+        let mut system_desktop = Vec::new();
+        let mut user_desktop = Vec::new();
         Self::scan_desktop_dir(
             Path::new("/etc/xdg/autostart"),
             StartupScope::System,
-            &mut desktop_by_name,
+            &mut system_desktop,
         );
         if let Some(user_dir) = Self::user_autostart_dir() {
-            Self::scan_desktop_dir(&user_dir, StartupScope::User, &mut desktop_by_name);
+            Self::scan_desktop_dir(&user_dir, StartupScope::User, &mut user_desktop);
         }
 
-        let mut out: Vec<StartupEntry> = desktop_by_name.into_values().collect();
+        let mut out = merge_xdg_desktop_entries(system_desktop, user_desktop);
         Self::scan_systemd_units(true, &mut out);
         Self::scan_systemd_units(false, &mut out);
         Ok(out)
     }
 
     fn set_startup_enabled(&self, entry: &StartupEntry, enabled: bool) -> KraitResult<String> {
-        if matches!(entry.scope, StartupScope::System) && !is_root() {
-            return Err(KraitError::ElevationRequired {
-                action: "set_startup_enabled".to_string(),
-            });
-        }
-
         match entry.source_kind.as_str() {
             "xdg_autostart" => {
-                let target_path = PathBuf::from(&entry.source_location);
-                let previous_content = fs::read_to_string(&target_path).ok();
-                let updated = Self::set_desktop_hidden(
-                    previous_content.as_deref().unwrap_or("[Desktop Entry]\n"),
-                    !enabled,
-                );
-                if let Some(parent) = target_path.parent() {
-                    fs::create_dir_all(parent)?;
+                let user_dir = Self::user_autostart_dir().ok_or_else(|| {
+                    KraitError::NotFound("XDG autostart directory is unavailable".into())
+                })?;
+                let sys_dir = Path::new("/etc/xdg/autostart");
+                let validated_src = validate_startup_file_in_roots(
+                    Path::new(&entry.source_location),
+                    &[user_dir.as_path(), sys_dir],
+                    Some("desktop"),
+                    true,
+                    false,
+                )?;
+                let file_name = validated_src
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| KraitError::InvalidInput("invalid .desktop filename".into()))?;
+
+                // Always write reversible overrides into user autostart so disabling
+                // `/etc/xdg/autostart/*.desktop` never requires root or mutates system files.
+                if let Ok(meta) = fs::symlink_metadata(&user_dir)
+                    && (meta.file_type().is_symlink() || !meta.is_dir())
+                {
+                    return Err(KraitError::InvalidInput(
+                        "user autostart directory must not be a symlink".into(),
+                    ));
                 }
+                let target_path = validate_startup_file_in_roots(
+                    &user_dir.join(file_name),
+                    &[user_dir.as_path()],
+                    Some("desktop"),
+                    true,
+                    false,
+                )?;
+                let previous_content = fs::read_to_string(&target_path).ok();
+                let updated = update_xdg_desktop_enabled(
+                    previous_content.as_deref().unwrap_or("[Desktop Entry]\n"),
+                    enabled,
+                );
+                fs::create_dir_all(&user_dir)?;
                 fs::write(&target_path, updated)?;
                 Ok(serde_json::json!({
                     "kind": "xdg_autostart",
                     "path": target_path,
+                    "existed": previous_content.is_some(),
                     "previous_content": previous_content,
                 })
                 .to_string())
             }
             "systemd_unit" => {
+                if matches!(entry.scope, StartupScope::System) && !is_root() {
+                    return Err(KraitError::ElevationRequired {
+                        action: "set_startup_enabled".to_string(),
+                    });
+                }
+                validate_systemd_unit_name(&entry.source_location)?;
                 let mut cmd = Command::new("systemctl");
                 if matches!(entry.scope, StartupScope::User) {
                     cmd.arg("--user");
