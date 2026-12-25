@@ -905,4 +905,180 @@ describe("Wave 3A Background Guard, 24h Timeline, Tamper Audit & Atomic Remediat
       ).not.toBeInTheDocument();
     });
   });
+
+  it("test_settings_allows_starting_stopped_session_daemon_and_validates_idle_trap_strictly", async () => {
+    const { SettingsPage } = await import("../pages/SettingsPage");
+
+    const stoppedSessionStatus: DaemonStatus = {
+      ...DEFAULT_DAEMON_STATUS,
+      mode: "Session",
+      running: false,
+      service_installed: false,
+      pid: null,
+      profile: "Standard",
+    };
+    mockApi.getGuardSettings.mockResolvedValueOnce({
+      ...DEFAULT_GUARD_SETTINGS,
+      daemon_mode: "Session",
+    });
+    mockApi.setDaemonMode.mockResolvedValueOnce({
+      ...stoppedSessionStatus,
+      running: true,
+      pid: 4321,
+    });
+
+    const onDaemonStatusChange = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <SettingsPage
+        settings={{
+          locale: "en",
+          theme: "System",
+          stale_days_threshold: 30,
+          large_file_min_mb: 100,
+          duplicate_min_mb: 1,
+        }}
+        macosFdaStatus={null}
+        daemonStatus={stoppedSessionStatus}
+        onSettingsChange={vi.fn()}
+        onOpenMacosFdaSettings={vi.fn()}
+        onDaemonStatusChange={onDaemonStatusChange}
+      />,
+    );
+
+    const startBtn = await screen.findByRole("button", {
+      name: "Start Session Guard",
+    });
+    await user.click(startBtn);
+    await waitFor(() => {
+      expect(mockApi.setDaemonMode).toHaveBeenCalledWith("Session");
+      expect(onDaemonStatusChange).toHaveBeenCalledWith(
+        expect.objectContaining({ mode: "Session", running: true, pid: 4321 }),
+      );
+    });
+
+    // Strict Idle-Trap numeric validation: reject fractional seconds and trailing garbage
+    const idleSecsInput = screen.getByLabelText(
+      "Idle threshold before monitoring (seconds)",
+    );
+    const idleCpuInput = screen.getByLabelText("CPU spike threshold (%)");
+    const idleGpuInput = screen.getByLabelText("GPU spike threshold (%)");
+    const saveGuardBtn = screen.getByRole("button", {
+      name: "Save Guard settings",
+    });
+
+    // Fractional seconds ("120.5") and scientific notation ("120e1") must be rejected
+    fireEvent.change(idleSecsInput, { target: { value: "120.5" } });
+    await user.click(saveGuardBtn);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Enter valid Idle-Trap thresholds (10–86400 seconds and 1–100%).",
+    );
+    expect(mockApi.saveGuardSettings).not.toHaveBeenCalled();
+
+    fireEvent.change(idleSecsInput, { target: { value: "120e1" } });
+    await user.click(saveGuardBtn);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Enter valid Idle-Trap thresholds (10–86400 seconds and 1–100%).",
+    );
+    expect(mockApi.saveGuardSettings).not.toHaveBeenCalled();
+
+    // Negative / out-of-range GPU % must be rejected
+    fireEvent.change(idleSecsInput, { target: { value: "120" } });
+    fireEvent.change(idleGpuInput, { target: { value: "105" } });
+    await user.click(saveGuardBtn);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Enter valid Idle-Trap thresholds (10–86400 seconds and 1–100%).",
+    );
+    expect(mockApi.saveGuardSettings).not.toHaveBeenCalled();
+
+    // Non-numeric suffix on CPU % (using input type bypass via fireEvent) must be rejected
+    fireEvent.change(idleGpuInput, { target: { value: "50" } });
+    // Note: type="number" inputs coerce non-numeric strings in DOM to ""; verify empty/non-numeric is rejected
+    fireEvent.change(idleCpuInput, { target: { value: "-5" } });
+    await user.click(saveGuardBtn);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Enter valid Idle-Trap thresholds (10–86400 seconds and 1–100%).",
+    );
+    expect(mockApi.saveGuardSettings).not.toHaveBeenCalled();
+
+    // Valid integer seconds + finite decimal percent succeeds
+    fireEvent.change(idleSecsInput, { target: { value: "90" } });
+    fireEvent.change(idleCpuInput, { target: { value: "62.5" } });
+    fireEvent.change(idleGpuInput, { target: { value: "48" } });
+    await user.click(saveGuardBtn);
+    await waitFor(() => {
+      expect(mockApi.saveGuardSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          idle_threshold_secs: 90,
+          idle_cpu_threshold: 62.5,
+          idle_gpu_threshold: 48,
+        }),
+      );
+    });
+  });
+
+  it("test_security_page_disables_all_tamper_repair_buttons_while_repair_is_in_flight", async () => {
+    const twoRepairableFindings: TamperFinding[] = [
+      SAMPLE_TAMPER_FINDINGS[0]!,
+      {
+        id: "hosts-hijack-2",
+        kind: "HostsHijack",
+        severity: "Critical",
+        target: "127.0.0.1 malwarebytes.com",
+        repairable: true,
+        summary: {
+          key: "tamper.hosts_hijack",
+          params: { domain: "malwarebytes.com", ip: "127.0.0.1" },
+        },
+        technical_detail: "C:\\Windows\\System32\\drivers\\etc\\hosts line 25",
+      },
+    ];
+    mockApi.auditSystemTampering.mockResolvedValue(twoRepairableFindings);
+
+    let resolveRepair!: (res: {
+      finding_id: string;
+      repaired: boolean;
+      detail: { key: string };
+    }) => void;
+    mockApi.repairTamperingFinding.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRepair = resolve;
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<SecurityPage />);
+
+    await user.click(
+      await screen.findByRole("tab", { name: "System Tamper Audit" }),
+    );
+    const repairButtons = await screen.findAllByRole("button", {
+      name: "Repair Safely",
+    });
+    expect(repairButtons).toHaveLength(2);
+    expect(repairButtons[0]).toBeEnabled();
+    expect(repairButtons[1]).toBeEnabled();
+
+    // Click first repair button -> BOTH repair buttons must be disabled while in flight
+    await user.click(repairButtons[0]!);
+    expect(repairButtons[0]).toBeDisabled();
+    expect(repairButtons[1]).toBeDisabled();
+
+    // Resolve repair -> buttons re-enable after audit refresh
+    await act(async () => {
+      resolveRepair({
+        finding_id: "hosts-hijack-1",
+        repaired: true,
+        detail: { key: "tamper.repaired_hosts_line" },
+      });
+    });
+
+    await waitFor(() => {
+      const updatedButtons = screen.getAllByRole("button", {
+        name: "Repair Safely",
+      });
+      expect(updatedButtons[0]).toBeEnabled();
+      expect(updatedButtons[1]).toBeEnabled();
+    });
+  });
 });

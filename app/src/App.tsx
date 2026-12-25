@@ -102,6 +102,7 @@ export function App() {
     DEFAULT_DAEMON_STATUS,
   );
   const [profileBusy, setProfileBusy] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
 
   const committedSettingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
   const settingsSaveSeqRef = useRef(0);
@@ -291,11 +292,16 @@ export function App() {
 
   const handleSelectProfile = async (profile: SmartProfile) => {
     setProfileBusy(true);
+    setProfileError(null);
     try {
       const updated = await kraitApi.setSmartProfile(profile);
       setDaemonStatus(updated);
-    } catch {
-      // Best-effort profile switch; SettingsPage surfaces detailed daemon errors.
+    } catch (err) {
+      setProfileError(
+        t("guard.action_failed", {
+          detail: formatErrorDetail(err, t("error.unknown")),
+        }),
+      );
     } finally {
       setProfileBusy(false);
     }
@@ -335,6 +341,22 @@ export function App() {
               onOpenGuardSettings={() => setActiveSection("settings")}
             />
           </header>
+
+          {profileError ? (
+            <div
+              role="alert"
+              className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-100"
+            >
+              <span>{profileError}</span>
+              <button
+                type="button"
+                onClick={() => setProfileError(null)}
+                className="text-xs font-medium underline hover:no-underline"
+              >
+                {t("common.dismiss")}
+              </button>
+            </div>
+          ) : null}
 
           {activeSection === "overview" ? (
             <OverviewPage

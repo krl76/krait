@@ -1703,14 +1703,21 @@ fn sync_privacy_watchers_unlocked(
             .name("krait-clipper-guard".to_owned())
             .spawn(move || {
                 let mut detector = ClipperDetector::new();
+                let mut last_seq: Option<u64> = None;
                 while !stop_thread.load(Ordering::Acquire) {
-                    if let Ok(text) = privacy_backend.read_clipboard_text_transient()
-                        && let Some(alert) = detector.observe_owned(text, unix_now_ms())
-                    {
-                        if let Ok(mut buf) = alerts_buf.lock() {
-                            buf.push_clipper(alert.clone());
+                    let seq = privacy_backend.clipboard_sequence_number();
+                    let unchanged =
+                        matches!((seq, last_seq), (Some(cur), Some(prev)) if cur == prev);
+                    if !unchanged {
+                        last_seq = seq;
+                        if let Ok(text) = privacy_backend.read_clipboard_text_transient()
+                            && let Some(alert) = detector.observe_owned(text, unix_now_ms())
+                        {
+                            if let Ok(mut buf) = alerts_buf.lock() {
+                                buf.push_clipper(alert.clone());
+                            }
+                            event_cb(PrivacyAlertEvent::Clipper(alert));
                         }
-                        event_cb(PrivacyAlertEvent::Clipper(alert));
                     }
 
                     for _ in 0..CLIPPER_POLL_STEPS_PER_TICK {
@@ -1723,13 +1730,24 @@ fn sync_privacy_watchers_unlocked(
             })
             .map_err(KraitError::Io)?;
 
-        {
-            let mut slot = lock_mutex(&state.clipper_stop, "clipper_stop")?;
-            *slot = Some(stop);
+        match lock_mutex(&state.clipper_stop, "clipper_stop") {
+            Ok(mut slot) => *slot = Some(Arc::clone(&stop)),
+            Err(err) => {
+                stop.store(true, Ordering::Release);
+                let _ = handle.join();
+                return Err(err);
+            }
         }
-        {
-            let mut slot = lock_mutex(&state.clipper_thread, "clipper_thread")?;
-            *slot = Some(handle);
+        match lock_mutex(&state.clipper_thread, "clipper_thread") {
+            Ok(mut slot) => *slot = Some(handle),
+            Err(err) => {
+                stop.store(true, Ordering::Release);
+                if let Ok(mut slot) = state.clipper_stop.lock() {
+                    let _ = slot.take();
+                }
+                let _ = handle.join();
+                return Err(err);
+            }
         }
         state.clipper_running.store(true, Ordering::Release);
     }
@@ -1745,12 +1763,19 @@ fn sync_privacy_watchers_unlocked(
         }) {
             Ok(watcher) => {
                 if watcher.is_active() {
-                    let mut slot =
-                        lock_mutex(&state.sensitive_folder_watcher, "sensitive_folder_watcher")?;
-                    *slot = Some(watcher);
-                    state
-                        .sensitive_folder_running
-                        .store(true, Ordering::Release);
+                    match lock_mutex(&state.sensitive_folder_watcher, "sensitive_folder_watcher") {
+                        Ok(mut slot) => {
+                            *slot = Some(watcher);
+                            state
+                                .sensitive_folder_running
+                                .store(true, Ordering::Release);
+                        }
+                        Err(err) => {
+                            watcher.stop();
+                            state.stop_privacy_watchers_unlocked();
+                            return Err(err);
+                        }
+                    }
                 }
             }
             Err(err) => {
@@ -1838,14 +1863,15 @@ where
     let sanitized = sanitize_privacy_settings(settings)?;
     let _lifecycle = lock_mutex(&state.privacy_lifecycle_lock, "privacy_lifecycle_lock")?;
 
-    let previous = {
+    let (previous, persisted) = {
         let store = lock_mutex(&state.store, "store")?;
         let prev = store.load_privacy_settings()?;
         store.save_privacy_settings(&sanitized)?;
-        prev
+        let loaded = store.load_privacy_settings()?;
+        (prev, loaded)
     };
 
-    if let Err(err) = sync_new(state, &sanitized, Arc::clone(&on_event)) {
+    if let Err(err) = sync_new(state, &persisted, Arc::clone(&on_event)) {
         if let Ok(store) = state.store.lock() {
             let _ = store.save_privacy_settings(&previous);
         }
@@ -1853,7 +1879,7 @@ where
         return Err(err);
     }
 
-    Ok(sanitized)
+    Ok(persisted)
 }
 
 pub fn save_privacy_settings_core<F>(

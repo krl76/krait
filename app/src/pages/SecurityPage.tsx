@@ -1871,7 +1871,7 @@ export function SecurityPage({
                         {finding.repairable ? (
                           <button
                             type="button"
-                            disabled={repairBusyId === finding.id}
+                            disabled={repairBusyId !== null}
                             onClick={() =>
                               void handleRepairTamper(finding, false)
                             }

@@ -500,4 +500,23 @@ describe("App shell", () => {
     ).toHaveTextContent("1");
     expect(mockApi.getOverviewSummary).toHaveBeenCalledTimes(1);
   });
+
+  it("surfaces a dismissible error notice when switching smart profile rejects", async () => {
+    mockApi.setSmartProfile.mockRejectedValueOnce({
+      code: "io",
+      message: { key: "error.io", params: { detail: "ipc unavailable" } },
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const afkBtn = await screen.findByRole("button", { name: "AFK Guard" });
+    await user.click(afkBtn);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("ipc unavailable");
+
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
 });

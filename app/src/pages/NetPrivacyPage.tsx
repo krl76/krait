@@ -102,7 +102,8 @@ export function NetPrivacyPage({
   // Connections (NetWatch) state
   const [connections, setConnections] = useState<NetworkConnection[]>([]);
   const [connLoading, setConnLoading] = useState(true);
-  const [connError, setConnError] = useState<string | null>(null);
+  const [connLoadError, setConnLoadError] = useState<string | null>(null);
+  const [connActionError, setConnActionError] = useState<string | null>(null);
   const [connNotice, setConnNotice] = useState<string | null>(null);
   const [connFilter, setConnFilter] = useState<ConnectionFilter>("all");
   const [connSearch, setConnSearch] = useState("");
@@ -165,19 +166,20 @@ export function NetPrivacyPage({
       const seq = ++connReqSeqRef.current;
       if (!silent) {
         setConnLoading(true);
+        setConnLoadError(null);
       }
-      setConnError(null);
       try {
         const items = await kraitApi.listNetworkConnections();
         if (!mountedRef.current || seq !== connReqSeqRef.current) {
           return;
         }
         setConnections(items);
+        setConnLoadError(null);
       } catch (err) {
         if (!mountedRef.current || seq !== connReqSeqRef.current) {
           return;
         }
-        setConnError(
+        setConnLoadError(
           t("netwatch.load_failed", {
             detail: formatErrorDetail(err, t("error.unknown")),
           }),
@@ -325,11 +327,11 @@ export function NetPrivacyPage({
   }, [connections, connFilter, connSearch]);
 
   const handleRevealConnection = async (exePath: string) => {
-    setConnError(null);
+    setConnActionError(null);
     try {
       await kraitApi.revealPath(exePath);
     } catch (err) {
-      setConnError(
+      setConnActionError(
         t("netwatch.action_failed", {
           detail: formatErrorDetail(err, t("error.unknown")),
         }),
@@ -338,7 +340,7 @@ export function NetPrivacyPage({
   };
 
   const handleFreezeConnection = async (conn: NetworkConnection) => {
-    setConnError(null);
+    setConnActionError(null);
     setConnNotice(null);
     try {
       await kraitApi.controlProcess(conn.pid, conn.process_name, "Freeze", false);
@@ -349,7 +351,7 @@ export function NetPrivacyPage({
         }),
       );
     } catch (err) {
-      setConnError(
+      setConnActionError(
         t("netwatch.action_failed", {
           detail: formatErrorDetail(err, t("error.unknown")),
         }),
@@ -568,12 +570,28 @@ export function NetPrivacyPage({
             ) : null}
           </div>
 
-          {connError ? (
+          {connLoadError ? (
             <div
               role="alert"
               className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-100"
             >
-              {connError}
+              {connLoadError}
+            </div>
+          ) : null}
+
+          {connActionError ? (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-100"
+            >
+              <span>{connActionError}</span>
+              <button
+                type="button"
+                onClick={() => setConnActionError(null)}
+                className="text-xs font-medium underline hover:no-underline"
+              >
+                {t("common.dismiss")}
+              </button>
             </div>
           ) : null}
 
@@ -590,7 +608,7 @@ export function NetPrivacyPage({
             <div className="rounded-2xl border border-slate-200 bg-white p-6 text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
               {t("netwatch.loading")}
             </div>
-          ) : !connError && filteredConnections.length === 0 ? (
+          ) : !connLoadError && filteredConnections.length === 0 ? (
             <div className="rounded-2xl border border-slate-200 bg-white p-6 text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
               {t("netwatch.empty")}
             </div>

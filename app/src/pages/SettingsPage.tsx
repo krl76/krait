@@ -44,13 +44,33 @@ const DEFAULT_GUARD_SETTINGS: GuardSettings = {
 const MAX_STALE_DAYS = 36_500;
 const MAX_FILE_MIN_MB = 1_000_000;
 
-function parsePositiveInt(raw: string, max: number): number | null {
+function parseIntInRange(raw: string, min: number, max: number): number | null {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) {
     return null;
   }
   const value = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(value) || value < 1 || value > max) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    return null;
+  }
+  return value;
+}
+
+function parsePositiveInt(raw: string, max: number): number | null {
+  return parseIntInRange(raw, 1, max);
+}
+
+function parseFinitePercent(
+  raw: string,
+  min = 1,
+  max = 100,
+): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    return null;
+  }
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value < min || value > max) {
     return null;
   }
   return value;
@@ -352,20 +372,10 @@ export function SettingsPage({
     event.preventDefault();
     setGuardError(null);
     setGuardNotice(null);
-    const idleSecs = Number.parseInt(idleSecsInput.trim(), 10);
-    const cpuThr = Number.parseFloat(idleCpuInput.trim());
-    const gpuThr = Number.parseFloat(idleGpuInput.trim());
-    if (
-      !Number.isSafeInteger(idleSecs) ||
-      idleSecs < 10 ||
-      idleSecs > 86_400 ||
-      !Number.isFinite(cpuThr) ||
-      cpuThr < 1 ||
-      cpuThr > 100 ||
-      !Number.isFinite(gpuThr) ||
-      gpuThr < 1 ||
-      gpuThr > 100
-    ) {
+    const idleSecs = parseIntInRange(idleSecsInput, 10, 86_400);
+    const cpuThr = parseFinitePercent(idleCpuInput, 1, 100);
+    const gpuThr = parseFinitePercent(idleGpuInput, 1, 100);
+    if (idleSecs === null || cpuThr === null || gpuThr === null) {
       setGuardError(t("guard.validation_error"));
       return;
     }
@@ -543,6 +553,17 @@ export function SettingsPage({
                 ? t("guard.service_installed")
                 : t("guard.service_not_installed")}
             </span>
+            {guardSettings.daemon_mode === "Session" &&
+            daemonStatus?.running === false ? (
+              <button
+                type="button"
+                disabled={guardBusy}
+                onClick={() => void handleSelectDaemonMode("Session")}
+                className="rounded-lg border border-brand-300 bg-brand-50 px-2.5 py-1 text-xs font-medium text-brand-800 transition-colors hover:bg-brand-100 disabled:opacity-50 dark:border-brand-700 dark:bg-brand-900/30 dark:text-brand-200 dark:hover:bg-brand-900/50"
+              >
+                {t("guard.restart_session")}
+              </button>
+            ) : null}
           </div>
         </div>
 
@@ -636,6 +657,7 @@ export function SettingsPage({
                 type="number"
                 min={10}
                 max={86400}
+                step={1}
                 value={idleSecsInput}
                 onChange={(event) => setIdleSecsInput(event.target.value)}
                 className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"

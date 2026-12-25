@@ -805,4 +805,120 @@ describe("Wave 3B: NetPrivacyPage & App Leftovers", () => {
       screen.getAllByText(/0x1111…aaaa → 0x9999…evil/),
     ).toHaveLength(1);
   });
+
+  it("test_netwatch_silent_poll_preserves_action_error_banner", async () => {
+    vi.useFakeTimers();
+    try {
+      mockApi.controlProcess.mockRejectedValueOnce({
+        code: "permission_denied",
+        message: {
+          key: "error.permission_denied",
+          params: { target: "PID 5150", macos_fda_hint: "false" },
+        },
+      });
+
+      render(<NetPrivacyPage />);
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByText("hidden-miner.exe")).toBeInTheDocument();
+
+      // Trigger a Freeze action error
+      const freezeButtons = screen.getAllByRole("button", { name: "Freeze" });
+      await act(async () => {
+        freezeButtons[0]!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent("PID 5150");
+
+      // Advance 5s so silent background poll fires and succeeds
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(mockApi.listNetworkConnections).toHaveBeenCalledTimes(2);
+      // Action error banner must NOT be wiped by silent polling
+      expect(screen.getByRole("alert")).toHaveTextContent("PID 5150");
+
+      // Dismissing manually clears the action error banner
+      await act(async () => {
+        screen.getByRole("button", { name: "Dismiss" }).click();
+      });
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("test_leftovers_scan_ignores_stale_overlapping_response", async () => {
+    let resolveFirst!: (report: LeftoverScanReport) => void;
+    let resolveSecond!: (report: LeftoverScanReport) => void;
+    const firstScan = new Promise<LeftoverScanReport>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const secondScan = new Promise<LeftoverScanReport>((resolve) => {
+      resolveSecond = resolve;
+    });
+    mockApi.scanOrphanedLeftovers
+      .mockReturnValueOnce(firstScan)
+      .mockReturnValueOnce(secondScan);
+
+    const user = userEvent.setup();
+    render(<StoragePage />);
+
+    await user.click(screen.getByRole("tab", { name: "App Leftovers" }));
+
+    // Trigger two overlapping scans in the same render batch (Scan button + Footprint tab switch)
+    const scanBtn = screen.getByRole("button", { name: "Scan for Leftovers" });
+    const footprintBtn = screen.getByRole("button", {
+      name: "Installed App Footprint Inspector",
+    });
+    act(() => {
+      scanBtn.click();
+      footprintBtn.click();
+    });
+    expect(mockApi.scanOrphanedLeftovers).toHaveBeenCalledTimes(2);
+
+    // Switch back to orphaned view so we can observe the rendered list
+    await user.click(
+      screen.getByRole("button", { name: "Orphaned App Leftovers" }),
+    );
+
+    // Resolve the newer scan (#2) first with a distinct report
+    const newerReport: LeftoverScanReport = {
+      ...SAMPLE_LEFTOVER_REPORT,
+      orphaned_items: [
+        {
+          id: "leftover-newer",
+          app_name: "NewerScanApp",
+          kind: "OrphanedAppData",
+          path: "C:\\Users\\alice\\AppData\\Roaming\\NewerScanApp",
+          size_bytes: 8 * MIB,
+          orphaned: true,
+          summary: {
+            key: "leftovers.orphaned_summary",
+            params: { name: "NewerScanApp", size: "8.0 MB" },
+          },
+        },
+      ],
+      total_orphaned_bytes: 8 * MIB,
+    };
+    await act(async () => {
+      resolveSecond(newerReport);
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByText("NewerScanApp")).toBeInTheDocument();
+    });
+
+    // Stale scan (#1) resolving late must NOT overwrite scan (#2)'s results
+    await act(async () => {
+      resolveFirst(SAMPLE_LEFTOVER_REPORT);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("NewerScanApp")).toBeInTheDocument();
+    expect(screen.queryByText("OldUninstalledTool")).not.toBeInTheDocument();
+  });
 });

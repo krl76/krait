@@ -1471,3 +1471,154 @@ fn test_wave3b_netwatch_privacy_and_leftovers_handlers() {
     let history = list_cleanup_history_core(&state, Some(10)).expect("cleanup history");
     assert!(history.iter().any(|h| h.kind == "app_leftovers"));
 }
+
+#[test]
+fn test_clipper_sequence_gating_canonical_privacy_dedup_and_poisoned_lock_no_leak() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    use krait_app_lib::commands::{
+        get_privacy_settings_core, list_privacy_alerts_core, save_privacy_settings_core,
+        sync_privacy_watchers,
+    };
+    use krait_common::error::KraitResult;
+    use krait_common::privacy::{MediaUsageEntry, PrivacySettings};
+    use krait_platform::traits::PrivacyBackend;
+
+    struct CountingSeqPrivacyBackend {
+        seq: Arc<AtomicU64>,
+        read_calls: Arc<AtomicUsize>,
+        text: Arc<Mutex<Option<String>>>,
+    }
+
+    impl PrivacyBackend for CountingSeqPrivacyBackend {
+        fn list_media_usage(&self) -> KraitResult<Vec<MediaUsageEntry>> {
+            Ok(Vec::new())
+        }
+
+        fn clipboard_sequence_number(&self) -> Option<u64> {
+            let v = self.seq.load(Ordering::Acquire);
+            (v != 0).then_some(v)
+        }
+
+        fn read_clipboard_text_transient(&self) -> KraitResult<Option<String>> {
+            self.read_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(self.text.lock().ok().and_then(|g| g.clone()))
+        }
+    }
+
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let store_path = tmp.path().join("krait-clipper-seq").join("krait.db");
+
+    let seq = Arc::new(AtomicU64::new(100));
+    let read_calls = Arc::new(AtomicUsize::new(0));
+    let orig_btc = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+    let evil_btc = "bc1q9vza2e8x572nky63000000000000000000e2m9";
+    let text = Arc::new(Mutex::new(Some(orig_btc.to_string())));
+
+    let mut bundle = MockPlatform::new().into_bundle();
+    bundle.privacy = Arc::new(CountingSeqPrivacyBackend {
+        seq: Arc::clone(&seq),
+        read_calls: Arc::clone(&read_calls),
+        text: Arc::clone(&text),
+    });
+
+    let state = AppState::new_with_platform(bundle, &store_path).expect("build AppState");
+
+    // 1. Canonicalized deduplication: submitting Windows path variants must return the single
+    // deduplicated entry persisted in SQLite.
+    let dedup_input = PrivacySettings {
+        clipper_guard_enabled: false,
+        sensitive_folder_watch_enabled: false,
+        watched_folders: vec![PathBuf::from(r"C:\foo"), PathBuf::from("c:/foo")],
+    };
+    let saved_dedup =
+        save_privacy_settings_core(&state, dedup_input, |_| {}).expect("save deduped privacy");
+    let reloaded_dedup = get_privacy_settings_core(&state).expect("reload deduped privacy");
+    assert_eq!(saved_dedup.watched_folders.len(), 1);
+    assert_eq!(saved_dedup, reloaded_dedup);
+    assert_eq!(saved_dedup.watched_folders, vec![PathBuf::from(r"C:\foo")]);
+
+    // 2. Clipboard sequence gating: while seq remains 100, read_clipboard_text_transient must be
+    // called ONLY ONCE across multiple polling ticks.
+    save_privacy_settings_core(
+        &state,
+        PrivacySettings {
+            clipper_guard_enabled: true,
+            sensitive_folder_watch_enabled: false,
+            watched_folders: Vec::new(),
+        },
+        |_| {},
+    )
+    .expect("enable clipper guard");
+
+    for _ in 0..20 {
+        if read_calls.load(Ordering::Acquire) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(read_calls.load(Ordering::Acquire), 1);
+
+    // Wait >2 full polling ticks (each tick = 350ms) with unchanged sequence number.
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(
+        read_calls.load(Ordering::Acquire),
+        1,
+        "unchanged clipboard sequence number must skip read_clipboard_text_transient"
+    );
+
+    // Advance sequence number and swap wallet address -> triggers second read and ClipperAlert.
+    *text.lock().expect("text lock") = Some(evil_btc.to_string());
+    seq.store(101, Ordering::Release);
+
+    let mut alert_received = false;
+    for _ in 0..20 {
+        if !list_privacy_alerts_core(&state)
+            .expect("list alerts")
+            .clipper_alerts
+            .is_empty()
+        {
+            alert_received = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(alert_received, "sequence bump must trigger read & alert");
+    assert_eq!(read_calls.load(Ordering::Acquire), 2);
+
+    state.stop_privacy_watchers();
+    assert!(!state.is_clipper_guard_running());
+
+    // 3. Poisoning clipper_thread lock after thread spawn must stop & join the thread (no leak).
+    let state_arc = Arc::new(state);
+    let poison_target = Arc::clone(&state_arc);
+    let _ = std::thread::spawn(move || {
+        let _guard = poison_target.clipper_thread.lock().expect("lock to poison");
+        panic!("intentional poison for clipper_thread leak test");
+    })
+    .join();
+
+    let calls_before = read_calls.load(Ordering::Acquire);
+    seq.store(0, Ordering::Release); // force None so any leaked thread would keep reading every tick
+    let err = sync_privacy_watchers(
+        &state_arc,
+        &PrivacySettings {
+            clipper_guard_enabled: true,
+            sensitive_folder_watch_enabled: false,
+            watched_folders: Vec::new(),
+        },
+        |_| {},
+    )
+    .expect_err("poisoned clipper_thread lock must return Err");
+    assert_eq!(err.code, "io");
+    assert!(!state_arc.is_clipper_guard_running());
+
+    let calls_after_err = read_calls.load(Ordering::Acquire);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        read_calls.load(Ordering::Acquire),
+        calls_after_err,
+        "clipper thread must be stopped & joined on lock failure, never leaked (before={calls_before}, after_err={calls_after_err})"
+    );
+}

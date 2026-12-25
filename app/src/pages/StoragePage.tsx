@@ -265,6 +265,7 @@ export function StoragePage() {
     null,
   );
   const mountedRef = useRef(true);
+  const leftoversScanSeqRef = useRef(0);
   const footprintReqSeqRef = useRef(0);
 
   useEffect(() => {
@@ -734,6 +735,7 @@ export function StoragePage() {
   }, [dupGroups, selectedDupPaths]);
 
   const handleScanLeftovers = async () => {
+    const seq = ++leftoversScanSeqRef.current;
     setLeftoverScanning(true);
     setLeftoverError(null);
     setLeftoverSummary(null);
@@ -741,15 +743,23 @@ export function StoragePage() {
     setSelectedLeftoverPaths(new Set());
     try {
       const report = await kraitApi.scanOrphanedLeftovers();
+      if (!mountedRef.current || seq !== leftoversScanSeqRef.current) {
+        return;
+      }
       setLeftoverReport(report);
     } catch (err) {
+      if (!mountedRef.current || seq !== leftoversScanSeqRef.current) {
+        return;
+      }
       setLeftoverError(
         t("leftovers.scan_failed", {
           detail: formatErrorDetail(err, t("error.unknown")),
         }),
       );
     } finally {
-      setLeftoverScanning(false);
+      if (mountedRef.current && seq === leftoversScanSeqRef.current) {
+        setLeftoverScanning(false);
+      }
     }
   };
 
