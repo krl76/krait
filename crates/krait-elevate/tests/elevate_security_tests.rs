@@ -317,30 +317,57 @@ fn test_elevate_dispatches_valid_requests_via_mock_platform_and_file_exchange() 
     // Directory path must be rejected.
     assert!(run_file_exchange(dir.path(), &resp_path, &bundle).is_err());
 
+    // Mismatched parent directories must be rejected without touching response file.
+    let other_dir = test_tempdir();
+    let other_resp = other_dir.path().join("response.json");
+    write_secure_file(&other_resp, &[]);
+    assert!(run_file_exchange(&req_path, &other_resp, &bundle).is_err());
+    assert!(fs::read(&other_resp).expect("read other resp").is_empty());
+
+    // Missing (non-precreated) response file must be rejected without creating it.
+    let missing_resp = dir.path().join("missing_response.json");
+    assert!(run_file_exchange(&req_path, &missing_resp, &bundle).is_err());
+    assert!(!missing_resp.exists());
+
+    // Symlinked parent directory must be rejected (always on Unix; when symlink privilege exists on Windows).
+    let link_dir = other_dir.path().join("linked_dir");
+    #[cfg(unix)]
+    let dir_symlink_created = {
+        std::os::unix::fs::symlink(dir.path(), &link_dir).expect("symlink dir");
+        true
+    };
+    #[cfg(windows)]
+    let dir_symlink_created = std::os::windows::fs::symlink_dir(dir.path(), &link_dir).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let dir_symlink_created = false;
+    if dir_symlink_created {
+        let link_dir_req = link_dir.join("request.json");
+        let link_dir_resp = link_dir.join("response.json");
+        assert!(run_file_exchange(&link_dir_req, &link_dir_resp, &bundle).is_err());
+        assert!(run_file_exchange(&link_dir_req, &resp_path, &bundle).is_err());
+        assert!(run_file_exchange(&req_path, &link_dir_resp, &bundle).is_err());
+    }
+
     // Symlink request/response files must be rejected (always on Unix; when symlink privilege exists on Windows).
     let link_req = dir.path().join("link_request.json");
     let link_resp = dir.path().join("link_response.json");
-    let mut symlink_created = false;
     #[cfg(unix)]
-    {
+    let symlink_created = {
         std::os::unix::fs::symlink(&req_path, &link_req).expect("symlink req");
         std::os::unix::fs::symlink(&resp_path, &link_resp).expect("symlink resp");
-        symlink_created = true;
-    }
+        true
+    };
     #[cfg(windows)]
-    {
-        if std::os::windows::fs::symlink_file(&req_path, &link_req).is_ok()
-            && std::os::windows::fs::symlink_file(&resp_path, &link_resp).is_ok()
-        {
-            symlink_created = true;
-        }
-    }
+    let symlink_created = std::os::windows::fs::symlink_file(&req_path, &link_req).is_ok()
+        && std::os::windows::fs::symlink_file(&resp_path, &link_resp).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let symlink_created = false;
     if symlink_created {
         assert!(run_file_exchange(&link_req, &resp_path, &bundle).is_err());
         assert!(run_file_exchange(&req_path, &link_resp, &bundle).is_err());
     }
 
-    // On Unix, reject group/world-accessible request or response files.
+    // On Unix, reject group/world-accessible parent directories and files.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -353,6 +380,15 @@ fn test_elevate_dispatches_valid_requests_via_mock_platform_and_file_exchange() 
         fs::write(&loose_resp, &[]).expect("write loose resp");
         fs::set_permissions(&loose_resp, fs::Permissions::from_mode(0o660)).expect("chmod 0660");
         assert!(run_file_exchange(&req_path, &loose_resp, &bundle).is_err());
+
+        let loose_dir = test_tempdir();
+        let loose_dir_req = loose_dir.path().join("request.json");
+        let loose_dir_resp = loose_dir.path().join("response.json");
+        write_secure_file(&loose_dir_req, &req_bytes);
+        write_secure_file(&loose_dir_resp, &[]);
+        fs::set_permissions(loose_dir.path(), fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+        assert!(run_file_exchange(&loose_dir_req, &loose_dir_resp, &bundle).is_err());
     }
 }
 

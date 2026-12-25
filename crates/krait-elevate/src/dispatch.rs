@@ -92,18 +92,23 @@ pub fn handle_request(req: ElevatedRequest, platform: &PlatformBundle) -> Elevat
 /// Reads a bounded request JSON file, validates and dispatches it, and writes the
 /// JSON [`ElevatedResponse`] without following symlinks or widening file permissions.
 ///
-/// Both `request_path` and `response_path` are validated before dispatching or writing.
-/// On Unix, existing files must have no group/other permissions (`mode & 0o077 == 0`)
-/// and a single hardlink (`nlink == 1`). On Windows, NTFS reparse points/symlinks are
-/// rejected using `FILE_FLAG_OPEN_REPARSE_POINT` and metadata verification.
+/// Both `request_path` and `response_path` must already exist as regular non-symlink
+/// files inside the same non-symlink parent directory before dispatching or writing.
+/// On Unix, files must have no group/other permissions (`mode & 0o077 == 0`), a single
+/// hardlink (`nlink == 1`), a parent directory with no group/other access
+/// (`mode & 0o077 == 0`), and matching owner UID across parent, request, and response;
+/// opens use `O_NOFOLLOW | O_NONBLOCK` so a swapped FIFO cannot hang the helper.
+/// On Windows, NTFS reparse points/symlinks are rejected using
+/// `FILE_FLAG_OPEN_REPARSE_POINT` and metadata verification.
 pub fn run_file_exchange(
     request_path: &Path,
     response_path: &Path,
     platform: &PlatformBundle,
 ) -> anyhow::Result<()> {
-    let req_file = open_secure_request_file(request_path)
+    let parent_meta = validate_shared_parent_dir(request_path, response_path)?;
+    let req_file = open_secure_request_file(request_path, &parent_meta)
         .with_context(|| format!("invalid request file: {}", request_path.display()))?;
-    let mut resp_file = open_secure_response_file(response_path, &req_file)
+    let mut resp_file = open_secure_response_file(response_path, &req_file, &parent_meta)
         .with_context(|| format!("invalid response file: {}", response_path.display()))?;
 
     let mut req_bytes = Vec::new();
@@ -131,9 +136,85 @@ pub fn run_file_exchange(
     resp_file.sync_all().context("failed to sync response file")
 }
 
-fn open_secure_request_file(path: &Path) -> anyhow::Result<File> {
+fn validate_shared_parent_dir(
+    request_path: &Path,
+    response_path: &Path,
+) -> anyhow::Result<Metadata> {
+    let req_parent = request_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("request file must reside inside an explicit parent directory")?;
+    let resp_parent = response_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .context("response file must reside inside an explicit parent directory")?;
+
+    let req_parent_meta = fs::symlink_metadata(req_parent)
+        .with_context(|| format!("invalid request parent directory: {}", req_parent.display()))?;
+    validate_parent_dir_metadata(&req_parent_meta, "request")?;
+
+    let resp_parent_meta = fs::symlink_metadata(resp_parent).with_context(|| {
+        format!(
+            "invalid response parent directory: {}",
+            resp_parent.display()
+        )
+    })?;
+    validate_parent_dir_metadata(&resp_parent_meta, "response")?;
+
+    let req_canon =
+        fs::canonicalize(req_parent).context("failed to canonicalize request parent")?;
+    let resp_canon =
+        fs::canonicalize(resp_parent).context("failed to canonicalize response parent")?;
+    if req_canon != resp_canon {
+        bail!("request and response files must share the same parent directory");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if req_parent_meta.dev() != resp_parent_meta.dev()
+            || req_parent_meta.ino() != resp_parent_meta.ino()
+        {
+            bail!("request and response files must share the same parent directory");
+        }
+    }
+    if !same_file::is_same_file(req_parent, resp_parent)
+        .context("failed to compare request and response parent directories")?
+    {
+        bail!("request and response files must share the same parent directory");
+    }
+
+    Ok(req_parent_meta)
+}
+
+fn validate_parent_dir_metadata(meta: &Metadata, role: &str) -> anyhow::Result<()> {
+    if meta.file_type().is_symlink() {
+        bail!("{role} parent directory must not be a symlink");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            bail!("{role} parent directory must not be a reparse point");
+        }
+    }
+    if !meta.is_dir() {
+        bail!("{role} parent path must be a directory");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            bail!(
+                "{role} parent directory permissions must not allow group or other access (expected 0700)"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn open_secure_request_file(path: &Path, parent_meta: &Metadata) -> anyhow::Result<File> {
     let pre_meta = fs::symlink_metadata(path)?;
-    validate_regular_file_metadata(&pre_meta, "request")?;
+    validate_regular_file_metadata(&pre_meta, "request", parent_meta)?;
 
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -141,37 +222,40 @@ fn open_secure_request_file(path: &Path) -> anyhow::Result<File> {
     let file = opts.open(path)?;
 
     let open_meta = file.metadata()?;
-    validate_regular_file_metadata(&open_meta, "request")?;
+    validate_regular_file_metadata(&open_meta, "request", parent_meta)?;
     Ok(file)
 }
 
-fn open_secure_response_file(path: &Path, req_file: &File) -> anyhow::Result<File> {
-    let file = match fs::symlink_metadata(path) {
-        Ok(pre_meta) => {
-            validate_regular_file_metadata(&pre_meta, "response")?;
-            let mut opts = OpenOptions::new();
-            opts.read(true).write(true);
-            apply_no_follow_flag(&mut opts);
-            let opened = opts.open(path)?;
-            let open_meta = opened.metadata()?;
-            validate_regular_file_metadata(&open_meta, "response")?;
-            opened
-        }
+fn open_secure_response_file(
+    path: &Path,
+    req_file: &File,
+    parent_meta: &Metadata,
+) -> anyhow::Result<File> {
+    let pre_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            let mut opts = OpenOptions::new();
-            opts.read(true).write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let created = opts.open(path)?;
-            let created_meta = created.metadata()?;
-            validate_regular_file_metadata(&created_meta, "response")?;
-            created
+            bail!("response file must already exist in the shared temp directory");
         }
         Err(err) => return Err(err.into()),
     };
+    validate_regular_file_metadata(&pre_meta, "response", parent_meta)?;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    apply_no_follow_flag(&mut opts);
+    let file = opts.open(path)?;
+
+    let open_meta = file.metadata()?;
+    validate_regular_file_metadata(&open_meta, "response", parent_meta)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let req_open_meta = req_file.metadata()?;
+        if req_open_meta.uid() != open_meta.uid() {
+            bail!("request and response files must be owned by the same user");
+        }
+    }
 
     let req_handle = same_file::Handle::from_file(req_file.try_clone()?)
         .context("failed to inspect request file handle")?;
@@ -188,7 +272,7 @@ fn apply_no_follow_flag(opts: &mut OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -197,7 +281,11 @@ fn apply_no_follow_flag(opts: &mut OpenOptions) {
     }
 }
 
-fn validate_regular_file_metadata(meta: &Metadata, role: &str) -> anyhow::Result<()> {
+fn validate_regular_file_metadata(
+    meta: &Metadata,
+    role: &str,
+    #[cfg_attr(not(unix), allow(unused_variables))] parent_meta: &Metadata,
+) -> anyhow::Result<()> {
     if meta.file_type().is_symlink() {
         bail!("{role} file must not be a symlink");
     }
@@ -219,6 +307,9 @@ fn validate_regular_file_metadata(meta: &Metadata, role: &str) -> anyhow::Result
         }
         if meta.nlink() != 1 {
             bail!("{role} file must not have multiple hard links");
+        }
+        if meta.uid() != parent_meta.uid() {
+            bail!("{role} file owner must match parent directory owner");
         }
     }
     Ok(())
