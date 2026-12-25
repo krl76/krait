@@ -1909,11 +1909,14 @@ fn extract_signer_publisher(path: &Path, is_catalog: bool) -> Option<String> {
             None,
         )
     };
-    if ok.is_err() || store.0.is_null() || msg.is_null() {
+    if ok.is_err() {
         return None;
     }
     let _store_guard = CertStoreGuard(store);
     let _msg_guard = CryptMsgGuard(msg);
+    if store.0.is_null() || msg.is_null() {
+        return None;
+    }
 
     let mut signer_len = 0u32;
     // SAFETY: Passing None buffer retrieves required CMSG_SIGNER_INFO byte length.
@@ -1934,7 +1937,9 @@ fn extract_signer_publisher(path: &Path, is_catalog: bool) -> Option<String> {
         )
     }
     .ok()?;
-    if signer_buf.len() < size_of::<CMSG_SIGNER_INFO>() {
+    if (signer_len as usize) < size_of::<CMSG_SIGNER_INFO>()
+        || (signer_len as usize) > signer_buf.len()
+    {
         return None;
     }
 

@@ -529,12 +529,26 @@ impl LinuxSignatureBackend {
             .join("\n")
     }
 
-    fn try_dpkg(path: &Path, canon: &Path) -> Option<SignatureStatus> {
-        let owner_out = Command::new("dpkg")
-            .args(["-S", "--"])
-            .arg(canon)
+    fn query_owner_output(
+        program: &str,
+        args: &[&str],
+        path: &Path,
+        canon: &Path,
+    ) -> Option<std::process::Output> {
+        let first = Command::new(program).args(args).arg(canon).output().ok()?;
+        if first.status.success() || path == canon {
+            return Some(first);
+        }
+        Command::new(program)
+            .args(args)
+            .arg(path)
             .output()
-            .ok()?;
+            .ok()
+            .or(Some(first))
+    }
+
+    fn try_dpkg(path: &Path, canon: &Path) -> Option<SignatureStatus> {
+        let owner_out = Self::query_owner_output("dpkg", &["-S", "--"], path, canon)?;
         if !owner_out.status.success() {
             return Some(SignatureStatus::Unsigned);
         }
@@ -556,18 +570,16 @@ impl LinuxSignatureBackend {
             .output()
             .ok()?;
         let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+        let verify_stderr = String::from_utf8_lossy(&verify_out.stderr);
         let filtered = Self::filter_lines_for_path(&verify_stdout, path, canon);
         let verify_ok = filtered.is_empty()
+            && verify_stderr.trim().is_empty()
             && (verify_out.status.success() || !verify_stdout.trim().is_empty());
         Some(parse_linux_pkg_verify("dpkg", pkg, &filtered, verify_ok))
     }
 
     fn try_rpm(path: &Path, canon: &Path) -> Option<SignatureStatus> {
-        let owner_out = Command::new("rpm")
-            .args(["-qf", "--"])
-            .arg(canon)
-            .output()
-            .ok()?;
+        let owner_out = Self::query_owner_output("rpm", &["-qf", "--"], path, canon)?;
         if !owner_out.status.success() {
             return Some(SignatureStatus::Unsigned);
         }
@@ -582,18 +594,16 @@ impl LinuxSignatureBackend {
             .output()
             .ok()?;
         let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+        let verify_stderr = String::from_utf8_lossy(&verify_out.stderr);
         let filtered = Self::filter_lines_for_path(&verify_stdout, path, canon);
         let verify_ok = filtered.is_empty()
+            && verify_stderr.trim().is_empty()
             && (verify_out.status.success() || !verify_stdout.trim().is_empty());
         Some(parse_linux_pkg_verify("rpm", pkg, &filtered, verify_ok))
     }
 
     fn try_pacman(path: &Path, canon: &Path) -> Option<SignatureStatus> {
-        let owner_out = Command::new("pacman")
-            .args(["-Qo", "--"])
-            .arg(canon)
-            .output()
-            .ok()?;
+        let owner_out = Self::query_owner_output("pacman", &["-Qo", "--"], path, canon)?;
         if !owner_out.status.success() {
             return Some(SignatureStatus::Unsigned);
         }
@@ -612,7 +622,9 @@ impl LinuxSignatureBackend {
             .output()
             .ok()?;
         let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
-        let filtered = Self::filter_lines_for_path(&verify_stdout, path, canon);
+        let verify_stderr = String::from_utf8_lossy(&verify_out.stderr);
+        let combined = format!("{verify_stdout}\n{verify_stderr}");
+        let filtered = Self::filter_lines_for_path(&combined, path, canon);
         let effective = if filtered.is_empty() && verify_out.status.success() {
             ""
         } else {
