@@ -1016,6 +1016,20 @@ where
     Ok(())
 }
 
+pub fn refresh_download_usb_guard_if_running<F>(
+    state: &AppState,
+    on_alert: F,
+) -> Result<(), ApiError>
+where
+    F: Fn(ThreatVerdict) + Send + Sync + 'static,
+{
+    let _lifecycle = lock_mutex(&state.guard_lifecycle_lock, "guard_lifecycle_lock")?;
+    if !state.is_guard_running() {
+        return Ok(());
+    }
+    start_download_usb_guard_unlocked(state, on_alert)
+}
+
 pub fn start_download_usb_guard<F>(state: &AppState, on_alert: F) -> Result<(), ApiError>
 where
     F: Fn(ThreatVerdict) + Send + Sync + 'static,
@@ -1410,12 +1424,28 @@ pub async fn get_rule_db_status(state: State<'_, Arc<AppState>>) -> Result<RuleD
 
 #[tauri::command]
 pub async fn apply_signed_db_bundle(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     bundle_dir: PathBuf,
     trusted_pubkey_hex: String,
 ) -> Result<RuleDbStatus, ApiError> {
     let shared = Arc::clone(state.inner());
-    run_blocking(move || apply_signed_db_bundle_core(&shared, bundle_dir, trusted_pubkey_hex)).await
+    run_blocking(move || {
+        let updated = apply_signed_db_bundle_core(&shared, bundle_dir, trusted_pubkey_hex)?;
+        if shared.is_guard_running() {
+            let handle = app.clone();
+            if let Err(err) = refresh_download_usb_guard_if_running(&shared, move |verdict| {
+                let _ = handle.emit(EVENT_GUARD_ALERT, verdict);
+            }) {
+                eprintln!(
+                    "warning: failed to refresh Download & USB Guard after rule update: {}",
+                    err.message.key
+                );
+            }
+        }
+        Ok(updated)
+    })
+    .await
 }
 
 #[tauri::command]

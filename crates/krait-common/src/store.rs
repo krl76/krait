@@ -871,8 +871,23 @@ fn is_windows_style_path(s: &str) -> bool {
         || s.starts_with(r"\\")
 }
 
+fn strip_windows_verbatim_drive_prefix(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let rb = rest.as_bytes();
+        if rb.first().is_some_and(u8::is_ascii_alphabetic)
+            && rb.get(1) == Some(&b':')
+            && rb.get(2) == Some(&b'\\')
+        {
+            return rest;
+        }
+    }
+    s
+}
+
 fn normalize_windows_path(s: &str) -> String {
-    let mut normalized = s.replace('/', "\\");
+    let replaced = s.trim().replace('/', "\\");
+    let stripped = strip_windows_verbatim_drive_prefix(&replaced);
+    let mut normalized = stripped.to_owned();
     while normalized.len() > 3 && normalized.ends_with('\\') {
         normalized.pop();
     }

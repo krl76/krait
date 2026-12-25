@@ -90,6 +90,37 @@ flowchart LR
 
 ---
 
+## CLI 用法（Wave 1–2 已可用 + Wave 3 计划）
+
+> Krait 正在积极开发中（见[开发路线图](#开发路线图三阶段垂直交付)）。以下 Wave 1–2 命令现已可用；Wave 3 将新增 Chameleon 救援、24 小时时间线与系统深度审计：
+
+```bash
+# Wave 1：预览可安全清理的缓存（默认 dry-run）
+krait clean --preview
+
+# Wave 1：查找旧/大文件或精确重复文件
+krait disk --stale
+krait disk --duplicates
+
+# Wave 1：进程快照、启动项与硬盘/电池健康状态
+krait processes
+krait startup list
+krait health
+
+# Wave 2：全盘杀毒扫描、进程/RAM 深度检查、隔离区与签名规则库
+krait scan --full
+krait processes --deep
+krait quarantine list
+krait rules status
+
+# 计划中（Wave 3）：Chameleon 救援、24 小时时间线与系统审计
+krait rescue --chameleon
+krait timeline --idle-anomalies
+krait audit --system
+```
+
+---
+
 ## 开发路线图（三阶段垂直交付）
 
 - [x] 系统架构与面向普通用户的平台规范（[ARCHITECTURE.md](ARCHITECTURE.md)）

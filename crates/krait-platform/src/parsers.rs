@@ -1619,12 +1619,16 @@ pub fn parse_proc_maps_readable_regions(raw: &str) -> Vec<(u64, u64)> {
 
 /// Classifies a non-zero Windows `WinVerifyTrust` HRESULT status code into a [`SignatureStatus`].
 ///
-/// File access/locking errors (`CRYPT_E_FILE_ERROR`) and unknown trust providers
+/// File access/locking/offline errors (`CRYPT_E_FILE_ERROR`, `HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)`,
+/// `HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)`, `CRYPT_E_REVOCATION_OFFLINE`) and unknown trust providers
 /// (`TRUST_E_PROVIDER_UNKNOWN`) map to [`SignatureStatus::Unknown`] rather than
 /// [`SignatureStatus::InvalidOrTampered`]. Missing or unsupported subject formats
 /// (`TRUST_E_NOSIGNATURE`, `TRUST_E_SUBJECT_FORM_UNKNOWN`) map to [`SignatureStatus::Unsigned`].
 #[must_use]
 pub fn classify_wintrust_status(status: i32) -> SignatureStatus {
+    const ERROR_SHARING_VIOLATION_HRESULT: i32 = 0x8007_0020_u32 as i32;
+    const ERROR_ACCESS_DENIED_HRESULT: i32 = 0x8007_0005_u32 as i32;
+    const CRYPT_E_REVOCATION_OFFLINE: i32 = 0x8009_2013_u32 as i32;
     const CRYPT_E_FILE_ERROR: i32 = 0x8009_2003_u32 as i32;
     const TRUST_E_PROVIDER_UNKNOWN: i32 = 0x800B_0001_u32 as i32;
     const TRUST_E_SUBJECT_FORM_UNKNOWN: i32 = 0x800B_0003_u32 as i32;
@@ -1641,7 +1645,11 @@ pub fn classify_wintrust_status(status: i32) -> SignatureStatus {
     const TRUST_E_COUNTER_SIGNER: i32 = 0x8009_6003_u32 as i32;
 
     match status {
-        CRYPT_E_FILE_ERROR | TRUST_E_PROVIDER_UNKNOWN => SignatureStatus::Unknown,
+        ERROR_SHARING_VIOLATION_HRESULT
+        | ERROR_ACCESS_DENIED_HRESULT
+        | CRYPT_E_REVOCATION_OFFLINE
+        | CRYPT_E_FILE_ERROR
+        | TRUST_E_PROVIDER_UNKNOWN => SignatureStatus::Unknown,
         TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN => SignatureStatus::Unsigned,
         TRUST_E_BAD_DIGEST => SignatureStatus::InvalidOrTampered {
             reason: "File digest mismatch (TRUST_E_BAD_DIGEST)".to_string(),

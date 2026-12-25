@@ -109,9 +109,9 @@ See the full technical design in **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
 ---
 
-## CLI Usage (Wave 1 Active + Planned Targets)
+## CLI Usage (Wave 1–2 Active + Planned Wave 3)
 
-> Krait is in active development (see [Roadmap](#roadmap)). Wave 1 introduces the hygiene/health commands below; Wave 2–3 add deep scanning, rescue, and timeline commands:
+> Krait is in active development (see [Roadmap](#roadmap)). Wave 1–2 commands below are active now; Wave 3 adds Chameleon Rescue, timeline, and deep system audit commands:
 
 ```bash
 # Wave 1: Preview reclaimable safe caches (dry-run by default)
@@ -126,11 +126,16 @@ krait processes
 krait startup list
 krait health
 
-# Planned (Wave 2–3): Full AV scan, RAM inspection, Chameleon Rescue & 24h timeline
+# Wave 2: Full AV scan, deep process/RAM inspection, quarantine & signed rules
 krait scan --full
 krait processes --deep
+krait quarantine list
+krait rules status
+
+# Planned (Wave 3): Chameleon Rescue, 24h timeline & system audit
 krait rescue --chameleon
 krait timeline --idle-anomalies
+krait audit --system
 ```
 
 ---

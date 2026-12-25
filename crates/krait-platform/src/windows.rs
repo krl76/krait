@@ -24,8 +24,9 @@ use krait_common::safety::validate_controllable_process;
 use krait_common::security::SignatureStatus;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
-    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PARTIAL_COPY, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    HLOCAL, HWND, LocalFree, TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_FORM_UNKNOWN, WAIT_OBJECT_0,
+    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PARTIAL_COPY, ERROR_SHARING_VIOLATION,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, HWND, LocalFree, TRUST_E_NOSIGNATURE,
+    TRUST_E_SUBJECT_FORM_UNKNOWN, WAIT_OBJECT_0,
 };
 use windows::Win32::Globalization::{CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::Security::Authorization::{
@@ -1981,7 +1982,7 @@ impl WindowsSignatureBackend {
     ) -> KraitResult<Option<SignatureStatus>> {
         let wide_path = to_wide_null(path.as_os_str());
         // SAFETY: `wide_path` is NUL-terminated UTF-16; returned handle is closed by OwnedHandle.
-        let file_handle = unsafe {
+        let file_handle = match unsafe {
             CreateFileW(
                 PCWSTR(wide_path.as_ptr()),
                 GENERIC_READ.0,
@@ -1991,8 +1992,16 @@ impl WindowsSignatureBackend {
                 FILE_ATTRIBUTE_NORMAL,
                 None,
             )
-        }
-        .map_err(|e| win32_err_to_krait(&e, "verify_file_signature"))?;
+        } {
+            Ok(h) => h,
+            Err(e)
+                if e.code() == ERROR_SHARING_VIOLATION.to_hresult()
+                    || e.code() == ERROR_ACCESS_DENIED.to_hresult() =>
+            {
+                return Ok(Some(SignatureStatus::Unknown));
+            }
+            Err(e) => return Err(win32_err_to_krait(&e, "verify_file_signature")),
+        };
         let file_guard = OwnedHandle(file_handle);
 
         let mut h_cat_admin = 0isize;
@@ -2269,7 +2278,7 @@ impl MemoryBackend for WindowsMemoryBackend {
                         buf.truncate(keep);
                         total_read = total_read.saturating_add(keep);
                         chunks.push(MemoryChunk {
-                            base_address: mbi.BaseAddress as u64,
+                            base_address: mbi.BaseAddress as usize as u64,
                             bytes: buf,
                         });
                     }

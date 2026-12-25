@@ -1044,6 +1044,9 @@ fn test_native_memory_backend_reads_own_process_with_bounds_and_rejects_pid_zero
 
 #[test]
 fn test_classify_wintrust_status_maps_locked_unsigned_and_tamper_codes() {
+    const ERROR_SHARING_VIOLATION_HRESULT: i32 = 0x8007_0020_u32 as i32;
+    const ERROR_ACCESS_DENIED_HRESULT: i32 = 0x8007_0005_u32 as i32;
+    const CRYPT_E_REVOCATION_OFFLINE: i32 = 0x8009_2013_u32 as i32;
     const CRYPT_E_FILE_ERROR: i32 = 0x8009_2003_u32 as i32;
     const TRUST_E_PROVIDER_UNKNOWN: i32 = 0x800B_0001_u32 as i32;
     const TRUST_E_SUBJECT_FORM_UNKNOWN: i32 = 0x800B_0003_u32 as i32;
@@ -1059,6 +1062,18 @@ fn test_classify_wintrust_status_maps_locked_unsigned_and_tamper_codes() {
     const CERT_E_CHAINING: i32 = 0x800B_010A_u32 as i32;
     const TRUST_E_COUNTER_SIGNER: i32 = 0x8009_6003_u32 as i32;
 
+    assert_eq!(
+        classify_wintrust_status(ERROR_SHARING_VIOLATION_HRESULT),
+        SignatureStatus::Unknown
+    );
+    assert_eq!(
+        classify_wintrust_status(ERROR_ACCESS_DENIED_HRESULT),
+        SignatureStatus::Unknown
+    );
+    assert_eq!(
+        classify_wintrust_status(CRYPT_E_REVOCATION_OFFLINE),
+        SignatureStatus::Unknown
+    );
     assert_eq!(
         classify_wintrust_status(CRYPT_E_FILE_ERROR),
         SignatureStatus::Unknown

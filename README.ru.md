@@ -107,9 +107,9 @@ flowchart LR
 
 ---
 
-## Интерфейс CLI (Wave 1 и планируемые команды)
+## Интерфейс CLI (Wave 1–2 и планируемые команды Wave 3)
 
-> Проект находится в активной разработке (см. [Дорожную карту](#дорожная-карта)). В Wave 1 доступны команды гигиены и диагностики ниже; глубокое сканирование, rescue и таймлайн появятся в Wave 2–3:
+> Проект находится в активной разработке (см. [Дорожную карту](#дорожная-карта)). Команды Wave 1–2 ниже уже доступны; Wave 3 добавит Chameleon Rescue, таймлайн и системный аудит:
 
 ```bash
 # Wave 1: Предпросмотр безопасной очистки кэшей (по умолчанию dry-run)
@@ -124,11 +124,16 @@ krait processes
 krait startup list
 krait health
 
-# Планируется (Wave 2–3): полное сканирование, RAM, Chameleon Rescue и таймлайн 24ч
+# Wave 2: Полное антивирусное сканирование, глубокая проверка процессов/RAM, карантин и правила
 krait scan --full
 krait processes --deep
+krait quarantine list
+krait rules status
+
+# Планируется (Wave 3): Chameleon Rescue, таймлайн 24ч и аудит системы
 krait rescue --chameleon
 krait timeline --idle-anomalies
+krait audit --system
 ```
 
 ---

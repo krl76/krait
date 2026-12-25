@@ -18,7 +18,9 @@ use krait_common::models::{
     CacheCategory, CachePreview, CleanupSummary, DiskNode, HardwareHealthReport, HogKind,
     StaleCategory, StaleFileItem, StartupOrigin,
 };
-use krait_common::security::{DetectionLayer, RuleDbStatus, ScanMode, ThreatVerdict, VerdictKind};
+use krait_common::security::{
+    DetectionLayer, RuleDbStatus, ScanMode, SignatureStatus, ThreatVerdict, VerdictKind,
+};
 use krait_common::store::LocalStore;
 use krait_engine::hash_db::HashIocDb;
 use krait_engine::quarantine::QuarantineVault;
@@ -159,7 +161,7 @@ struct StartupArgs {
 
 #[derive(Debug, Subcommand)]
 enum StartupCommand {
-    /// List audited startup entries with unverified Wave 1 metadata.
+    /// List audited startup entries with OS cryptographic signature status.
     List,
 }
 
@@ -622,6 +624,38 @@ fn run_processes(args: ProcessesArgs, json: bool, bundle: &Bundle) -> anyhow::Re
     Ok(())
 }
 
+fn format_signature_status(status: &SignatureStatus, bundle: &Bundle) -> String {
+    match status {
+        SignatureStatus::Verified {
+            publisher,
+            authority,
+        } => {
+            let base = bundle.t("signature.verified");
+            let authority_str =
+                bundle.format("signature.verified_authority", &[("authority", authority)]);
+            match publisher
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(pub_name) => {
+                    let pub_str =
+                        bundle.format("signature.verified_publisher", &[("publisher", pub_name)]);
+                    format!("{base} — {pub_str}, {authority_str}")
+                }
+                None => format!("{base} — {authority_str}"),
+            }
+        }
+        SignatureStatus::Unsigned => bundle.t("signature.unsigned").to_owned(),
+        SignatureStatus::InvalidOrTampered { reason } => {
+            let base = bundle.t("signature.invalid");
+            let reason_str = bundle.format("signature.invalid_reason", &[("reason", reason)]);
+            format!("{base} — {reason_str}")
+        }
+        SignatureStatus::Unknown => bundle.t("signature.unknown").to_owned(),
+    }
+}
+
 fn run_startup_list(json: bool, bundle: &Bundle) -> anyhow::Result<()> {
     let platform = native_platform();
     let auditor = StartupAuditor::new();
@@ -632,7 +666,6 @@ fn run_startup_list(json: bool, bundle: &Bundle) -> anyhow::Result<()> {
     if json {
         print_json(&entries)?;
     } else {
-        println!("{}", bundle.t("startup.unverified_metadata"));
         for entry in &entries {
             let origin_key = match entry.origin {
                 StartupOrigin::StandardInstallDir => "startup.origin_standard",
@@ -641,12 +674,14 @@ fn run_startup_list(json: bool, bundle: &Bundle) -> anyhow::Result<()> {
                 StartupOrigin::UserTempOrDownloads => "startup.origin_temp",
                 StartupOrigin::Unknown => "startup.origin_unknown",
             };
+            let signature_label = format_signature_status(&entry.signature_status, bundle);
             let impact_label = format!("{:?}", entry.impact);
             println!(
-                "- {} [{}] ({}) | {} | {}",
+                "- {} [{}] ({}) | {} | {} | {}",
                 entry.name,
                 if entry.enabled { "on" } else { "off" },
                 bundle.t(origin_key),
+                signature_label,
                 bundle.format("startup.impact_estimate", &[("impact", &impact_label)]),
                 entry.source_location
             );

@@ -981,6 +981,26 @@ fn decode_script_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(stripped).into_owned()
 }
 
+fn strip_windows_verbatim_drive_prefix(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let rb = rest.as_bytes();
+        if rb.first().is_some_and(u8::is_ascii_alphabetic)
+            && rb.get(1) == Some(&b':')
+            && rb.get(2) == Some(&b'\\')
+        {
+            return rest;
+        }
+    }
+    s
+}
+
+fn is_direct_child_of(norm_path: &str, dir: &str, sep: char) -> bool {
+    norm_path
+        .strip_prefix(dir)
+        .and_then(|rest| rest.strip_prefix(sep))
+        .is_some_and(|file| !file.is_empty() && !file.contains(sep))
+}
+
 fn is_masqueraded_system_process(name: &str, exe_path: &Path) -> bool {
     let lower_name = name
         .trim()
@@ -996,20 +1016,8 @@ fn is_masqueraded_system_process(name: &str, exe_path: &Path) -> bool {
 
     let raw = exe_path.to_string_lossy();
     let replaced = raw.replace('/', "\\");
-    let stripped = if let Some(rest) = replaced.strip_prefix("\\\\?\\") {
-        let rb = rest.as_bytes();
-        if rb.first().is_some_and(u8::is_ascii_alphabetic)
-            && rb.get(1) == Some(&b':')
-            && rb.get(2) == Some(&b'\\')
-        {
-            rest
-        } else {
-            replaced.as_str()
-        }
-    } else {
-        replaced.as_str()
-    };
-    let win_norm = stripped.to_ascii_lowercase();
+    let stripped = strip_windows_verbatim_drive_prefix(&replaced);
+    let win_norm = stripped.to_lowercase();
     if win_norm.split('\\').any(|seg| seg == "..") {
         return true;
     }
@@ -1017,21 +1025,17 @@ fn is_masqueraded_system_process(name: &str, exe_path: &Path) -> bool {
     if win_bytes.first().is_some_and(u8::is_ascii_alphabetic)
         && win_bytes.get(1) == Some(&b':')
         && let Some(after_drive) = win_norm.get(2..)
-        && WINDOWS_TRUSTED_DIRS.iter().any(|dir| {
-            after_drive
-                .strip_prefix(dir)
-                .is_some_and(|rest| rest.starts_with('\\'))
-        })
+        && WINDOWS_TRUSTED_DIRS
+            .iter()
+            .any(|dir| is_direct_child_of(after_drive, dir, '\\'))
     {
         return false;
     }
 
-    let unix_norm = raw.replace('\\', "/").to_ascii_lowercase();
-    !UNIX_TRUSTED_DIRS.iter().any(|dir| {
-        unix_norm
-            .strip_prefix(dir)
-            .is_some_and(|rest| rest.starts_with('/'))
-    })
+    let unix_norm = raw.replace('\\', "/").to_lowercase();
+    !UNIX_TRUSTED_DIRS
+        .iter()
+        .any(|dir| is_direct_child_of(&unix_norm, dir, '/'))
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
@@ -1062,11 +1066,13 @@ fn is_path_excluded(path: &Path, exclusions: &[String]) -> bool {
 }
 
 fn normalize_match_path(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    let trimmed = raw.trim();
     if cfg!(windows) || is_windows_style_path(trimmed) {
-        trimmed.replace('/', "\\").to_ascii_lowercase()
+        let replaced = trimmed.replace('/', "\\");
+        let stripped = strip_windows_verbatim_drive_prefix(&replaced);
+        stripped.trim_end_matches('\\').to_lowercase()
     } else {
-        trimmed.to_owned()
+        trimmed.trim_end_matches('/').to_owned()
     }
 }
 

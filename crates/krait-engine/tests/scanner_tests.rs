@@ -838,6 +838,20 @@ rule Krait_Test_Synthetic_Critical {
                 hogs: vec![],
             },
             ProcessInfo {
+                pid: 4247,
+                parent_pid: Some(100),
+                name: "svchost.exe".to_owned(),
+                exe_path: Some(Path::new(r"C:\Windows\System32\evil\svchost.exe").to_path_buf()),
+                cpu_percent: 0.1,
+                memory_bytes: 4_096,
+                disk_write_bytes_per_sec: 0,
+                disk_written_total_bytes: 0,
+                is_frozen: false,
+                is_throttled: false,
+                is_protected: false,
+                hogs: vec![],
+            },
+            ProcessInfo {
                 pid: 5151,
                 parent_pid: Some(100),
                 name: "signed_helper.exe".to_owned(),
@@ -1051,6 +1065,10 @@ rule Krait_Test_Synthetic_Critical {
         proc_verdicts.iter().any(|v| v.target_pid == Some(4246)),
         "verbatim traversal \\\\?\\C:\\Windows\\System32\\..\\..\\Users\\Temp\\svchost.exe must be flagged"
     );
+    assert!(
+        proc_verdicts.iter().any(|v| v.target_pid == Some(4247)),
+        "nested subdir C:\\Windows\\System32\\evil\\svchost.exe must be flagged as masquerade"
+    );
 
     let injected_v = proc_verdicts
         .iter()
@@ -1069,7 +1087,7 @@ rule Krait_Test_Synthetic_Critical {
     // 6. Elevated RAM scan fallback when memory backend returns ElevationRequired.
     mock.configure(|s| {
         s.memory_requires_elevation = true;
-        for _ in 0..6 {
+        for _ in 0..7 {
             s.elevation_responses
                 .push_back(ElevatedResponse::ProcessMemoryMatches {
                     matches: vec![],
@@ -1203,4 +1221,86 @@ fn test_scan_processes_deep_report_counts_clean_on_disk_ram_elevation_skips() {
         "clean-on-disk protected process stays out of findings"
     );
     assert_eq!(report.ram_skipped_elevation_count, 1);
+}
+
+#[test]
+fn test_allowlist_unicode_cyrillic_and_verbatim_prefix_windows_path() {
+    let dir = target_tmpdir();
+    let store = LocalStore::open(&dir.path().join("krait-unicode.sqlite")).expect("open store");
+
+    // Cross-platform verification for Windows-style non-ASCII paths with `\\?\` prefix.
+    let win_upper = r"\\?\C:\Пользователи\ТЕСТ\Файл.bin";
+    let win_lower = Path::new(r"C:\пользователи\тест\файл.bin");
+    let entry = store
+        .add_allowlist(
+            AllowlistKind::Path,
+            win_upper,
+            Some("cyrillic windows path"),
+        )
+        .expect("add cyrillic windows path allowlist");
+    assert_eq!(entry.value, r"c:\пользователи\тест\файл.bin");
+    assert!(
+        store
+            .is_allowlisted(Some(win_lower), None)
+            .expect("check is_allowlisted"),
+        "store.is_allowlisted must match Unicode case-insensitively without verbatim prefix"
+    );
+    store
+        .remove_allowlist(entry.id)
+        .expect("remove cyrillic windows path allowlist");
+
+    // On Windows hosts, exercise the full SecurityScanner::scan_file and AllowlistSnapshot path.
+    #[cfg(windows)]
+    {
+        let cyr_dir = dir.path().join("Папка_Тест");
+        fs::create_dir_all(&cyr_dir).expect("create cyrillic dir");
+        let fixture_path = cyr_dir.join("Файл_Майнер.json");
+        fs::write(
+            &fixture_path,
+            br#"{"donate-level":1,"pools":[{"url":"stratum+tcp://pool.example.invalid:3333","user":"synthetic"}]}"#,
+        )
+        .expect("write synthetic xmrig fixture");
+
+        let mock = MockPlatform::new();
+        let (scanner, _) = build_scanner(dir.path(), mock, None);
+
+        let before = scanner
+            .scan_file(&fixture_path, Some(&store))
+            .expect("scan before allowlist");
+        assert_eq!(before.verdict, VerdictKind::Malicious);
+
+        let verbatim_upper = format!(r"\\?\{}", fixture_path.to_string_lossy().to_uppercase());
+        store
+            .add_allowlist(
+                AllowlistKind::Path,
+                &verbatim_upper,
+                Some("allow cyrillic fixture"),
+            )
+            .expect("add verbatim uppercase cyrillic path");
+
+        let after_file = scanner
+            .scan_file(&fixture_path, Some(&store))
+            .expect("scan_file after allowlist");
+        assert_eq!(
+            after_file.verdict,
+            VerdictKind::Clean,
+            "expected Clean after allowlisting Cyrillic verbatim path, got {after_file:?}"
+        );
+        assert_eq!(after_file.score, 0);
+
+        let cancel = AtomicBool::new(false);
+        let after_scan = scanner
+            .scan_paths(
+                std::slice::from_ref(&fixture_path),
+                ScanMode::Custom,
+                Some(&store),
+                &cancel,
+                |_, _| {},
+            )
+            .expect("scan_paths after allowlist");
+        assert!(
+            after_scan.findings.is_empty(),
+            "AllowlistSnapshot must match Cyrillic verbatim path, got {after_scan:?}"
+        );
+    }
 }

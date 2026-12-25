@@ -90,6 +90,37 @@ Consulta la especificación completa en **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
 ---
 
+## Uso de CLI (Wave 1–2 Activas + Wave 3 Planificadas)
+
+> Krait está en desarrollo activo (ver [Hoja de Ruta](#hoja-de-ruta-3-olas-verticales)). Los comandos de Wave 1–2 ya están disponibles; Wave 3 añadirá Chameleon Rescue, línea temporal y auditoría del sistema:
+
+```bash
+# Wave 1: Vista previa de cachés seguras (dry-run por defecto)
+krait clean --preview
+
+# Wave 1: Archivos antiguos/grandes o duplicados exactos
+krait disk --stale
+krait disk --duplicates
+
+# Wave 1: Procesos, inicio y salud de discos/batería
+krait processes
+krait startup list
+krait health
+
+# Wave 2: Escaneo AV completo, inspección profunda de procesos/RAM, cuarentena y reglas firmadas
+krait scan --full
+krait processes --deep
+krait quarantine list
+krait rules status
+
+# Planificado (Wave 3): Chameleon Rescue, línea temporal de 24h y auditoría del sistema
+krait rescue --chameleon
+krait timeline --idle-anomalies
+krait audit --system
+```
+
+---
+
 ## Hoja de Ruta (3 Olas Verticales)
 
 - [x] Especificación de arquitectura y diseño para usuarios cotidianos ([ARCHITECTURE.md](ARCHITECTURE.md))

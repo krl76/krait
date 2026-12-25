@@ -7,10 +7,11 @@ use krait_app_lib::commands::{
     get_overview_summary_core, get_rule_db_status_core, get_security_settings_core,
     get_settings_core, list_allowlist_core, list_cleanup_history_core, list_exclusions_core,
     list_frozen_pids_core, list_quarantine_core, list_startup_entries_core, lookup_cloud_hash_core,
-    quarantine_threat_core, remove_allowlist_entry_core, remove_exclusion_core,
-    restore_quarantine_core, sample_processes_core, save_security_settings_core,
-    save_settings_core, scan_processes_deep_core, set_download_usb_guard_core,
-    set_virustotal_api_key_core, start_security_scan_core, unfreeze_all_core,
+    quarantine_threat_core, refresh_download_usb_guard_if_running, remove_allowlist_entry_core,
+    remove_exclusion_core, restore_quarantine_core, sample_processes_core,
+    save_security_settings_core, save_settings_core, scan_processes_deep_core,
+    set_download_usb_guard_core, set_virustotal_api_key_core, start_security_scan_core,
+    unfreeze_all_core,
 };
 use krait_app_lib::state::AppState;
 use krait_common::i18n::LocaleCode;
@@ -468,6 +469,10 @@ fn test_security_scan_quarantine_restore_allowlist_and_secret_privacy() {
     assert!(!guard_off.download_usb_guard_enabled);
     state.stop_guard();
 
+    // Refreshing when stopped must be a no-op.
+    refresh_download_usb_guard_if_running(&state, |_| {}).expect("refresh while stopped");
+    assert!(!state.is_guard_running());
+
     // USB scan with no removable drives returns clean empty report.
     let usb_report =
         start_security_scan_core(&state, ScanMode::Usb, Vec::new(), |_, _| {}).expect("usb scan");
@@ -480,6 +485,8 @@ fn test_security_scan_quarantine_restore_allowlist_and_secret_privacy() {
     // and save_security_settings_core must preserve the persisted preference.
     let persisted_true = set_download_usb_guard_core(&state, true, |_| {}).expect("enable guard");
     assert!(persisted_true.download_usb_guard_enabled);
+    assert!(state.is_guard_running());
+    refresh_download_usb_guard_if_running(&state, |_| {}).expect("refresh while running");
     assert!(state.is_guard_running());
     state.signal_guard_stop();
     assert!(!state.is_guard_running());

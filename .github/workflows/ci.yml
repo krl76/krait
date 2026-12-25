@@ -138,7 +138,11 @@ jobs:
               + "EICAR-STANDARD-" + "ANTIVIRUS-TEST-FILE!$H+H*"
           ).encode("ascii")
 
-          scan_roots = [Path("rules"), *sorted(Path("crates").glob("*/tests"))]
+          scan_roots = [
+              Path("rules"),
+              *sorted(Path("crates").glob("*/tests")),
+              Path("app/src-tauri/tests"),
+          ]
           checked = 0
           for root in scan_roots:
               if not root.exists():
@@ -162,6 +166,8 @@ jobs:
                       b"\xce\xfa\xed\xfe",
                       b"\xcf\xfa\xed\xfe",
                       b"\xca\xfe\xba\xbe",
+                      b"\xca\xfe\xba\xbf",
+                      b"\xbe\xba\xfe\xca",
                   ):
                       errors.append(f"Live Mach-O executable binary found in {path}")
 
