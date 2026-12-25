@@ -1,6 +1,6 @@
 //! Deterministic configurable mock platform for downstream unit and UI tests.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -11,11 +11,13 @@ use krait_common::models::{
     StartupEntry,
 };
 use krait_common::safety::{validate_cleanable_path, validate_controllable_process};
+use krait_common::security::SignatureStatus;
 
 use crate::PlatformBundle;
+use crate::shared::clamp_memory_limits;
 use crate::traits::{
-    ElevationLauncher, HardwareBackend, PermissionBackend, ProcessBackend, StartupBackend,
-    TrashBackend,
+    ElevationLauncher, HardwareBackend, MemoryBackend, MemoryChunk, PermissionBackend,
+    ProcessBackend, SecretProtectionBackend, SignatureBackend, StartupBackend, TrashBackend,
 };
 
 /// Recorded invocation log exposed by [`MockPlatform`].
@@ -33,15 +35,22 @@ pub struct MockState {
     pub macos_fda: Option<bool>,
     pub elevation_responses: VecDeque<ElevatedResponse>,
     pub elevation_error: Option<String>,
+    pub signature_responses: HashMap<PathBuf, SignatureStatus>,
+    pub default_signature_status: SignatureStatus,
+    pub memory_chunks: HashMap<u32, Vec<MemoryChunk>>,
+    pub memory_requires_elevation: bool,
+    pub secret_xor_key: Option<u8>,
     pub applied_controls: Vec<(u32, String, ProcessControlAction)>,
     pub revealed_paths: Vec<PathBuf>,
     pub trashed_paths: Vec<PathBuf>,
     pub startup_updates: Vec<(String, bool)>,
     pub elevated_requests: Vec<ElevatedRequest>,
+    pub verified_paths: Vec<PathBuf>,
+    pub read_memory_pids: Vec<u32>,
     pub fda_settings_opened: bool,
 }
 
-/// Thread-safe configurable mock implementing all six platform traits.
+/// Thread-safe configurable mock implementing all nine platform traits.
 #[derive(Clone, Default)]
 pub struct MockPlatform {
     state: Arc<Mutex<MockState>>,
@@ -83,7 +92,10 @@ impl MockPlatform {
             hardware: arc.clone(),
             trash: arc.clone(),
             permissions: arc.clone(),
-            elevation: arc,
+            elevation: arc.clone(),
+            signatures: arc.clone(),
+            memory: arc.clone(),
+            secrets: arc,
         }
     }
 }
@@ -252,5 +264,87 @@ impl ElevationLauncher for MockPlatform {
             .elevation_responses
             .pop_front()
             .ok_or_else(|| KraitError::InvalidInput("no mock elevation response queued".into()))
+    }
+}
+
+impl SignatureBackend for MockPlatform {
+    fn verify_file_signature(&self, path: &Path) -> KraitResult<SignatureStatus> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        guard.verified_paths.push(path.to_path_buf());
+        Ok(guard
+            .signature_responses
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| guard.default_signature_status.clone()))
+    }
+}
+
+impl MemoryBackend for MockPlatform {
+    fn read_process_memory_regions(
+        &self,
+        pid: u32,
+        max_region_bytes: usize,
+        max_total_bytes: usize,
+    ) -> KraitResult<Vec<MemoryChunk>> {
+        let (max_region, max_total) = clamp_memory_limits(pid, max_region_bytes, max_total_bytes)?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        guard.read_memory_pids.push(pid);
+        if guard.memory_requires_elevation && !guard.is_elevated {
+            return Err(KraitError::ElevationRequired {
+                action: "read_process_memory".to_string(),
+            });
+        }
+        if max_region == 0 || max_total == 0 {
+            return Ok(Vec::new());
+        }
+        let mut remaining = max_total;
+        let mut out = Vec::new();
+        if let Some(chunks) = guard.memory_chunks.get(&pid) {
+            for chunk in chunks {
+                if remaining == 0 {
+                    break;
+                }
+                let take = chunk.bytes.len().min(max_region).min(remaining);
+                if take == 0 {
+                    continue;
+                }
+                out.push(MemoryChunk {
+                    base_address: chunk.base_address,
+                    bytes: chunk.bytes.get(..take).unwrap_or(&[]).to_vec(),
+                });
+                remaining = remaining.saturating_sub(take);
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl SecretProtectionBackend for MockPlatform {
+    fn protect_secret(&self, plaintext: &[u8]) -> KraitResult<Vec<u8>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        Ok(match guard.secret_xor_key {
+            Some(key) => plaintext.iter().map(|b| b ^ key).collect(),
+            None => plaintext.to_vec(),
+        })
+    }
+
+    fn unprotect_secret(&self, ciphertext: &[u8]) -> KraitResult<Vec<u8>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| KraitError::Io(std::io::Error::other("mock lock poisoned")))?;
+        Ok(match guard.secret_xor_key {
+            Some(key) => ciphertext.iter().map(|b| b ^ key).collect(),
+            None => ciphertext.to_vec(),
+        })
     }
 }

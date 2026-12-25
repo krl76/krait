@@ -8,6 +8,14 @@ use krait_common::models::{
     BatteryInfo, DriveInfo, ProcessControlAction, ProcessInfo, SleepBlocker, SmartHealth,
     StartupEntry,
 };
+use krait_common::security::SignatureStatus;
+
+/// Bounded readable chunk extracted from a live process address space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryChunk {
+    pub base_address: u64,
+    pub bytes: Vec<u8>,
+}
 
 /// Process inspection, safe control, and file-manager reveal operations.
 pub trait ProcessBackend: Send + Sync {
@@ -67,4 +75,31 @@ pub trait PermissionBackend: Send + Sync {
 pub trait ElevationLauncher: Send + Sync {
     /// Executes a single privileged request via `krait-elevate` and returns its response.
     fn run_elevated(&self, req: &ElevatedRequest) -> KraitResult<ElevatedResponse>;
+}
+
+/// Real OS cryptographic signature or package-manager integrity verification backend.
+pub trait SignatureBackend: Send + Sync {
+    /// Verifies the cryptographic signature or package integrity of `path`.
+    fn verify_file_signature(&self, path: &Path) -> KraitResult<SignatureStatus>;
+}
+
+/// Bounded read-only inspector for live process virtual memory regions.
+pub trait MemoryBackend: Send + Sync {
+    /// Reads readable memory regions for `pid`, clamping each chunk to `max_region_bytes`
+    /// and total returned bytes to `max_total_bytes` (hard-capped at 8 MiB / 64 MiB).
+    fn read_process_memory_regions(
+        &self,
+        pid: u32,
+        max_region_bytes: usize,
+        max_total_bytes: usize,
+    ) -> KraitResult<Vec<MemoryChunk>>;
+}
+
+/// OS-appropriate protection wrapper for small local secrets (e.g. DPAPI on Windows).
+pub trait SecretProtectionBackend: Send + Sync {
+    /// Protects `plaintext` for storage on disk under the current user account.
+    fn protect_secret(&self, plaintext: &[u8]) -> KraitResult<Vec<u8>>;
+
+    /// Recovers plaintext bytes from a blob previously returned by [`Self::protect_secret`].
+    fn unprotect_secret(&self, ciphertext: &[u8]) -> KraitResult<Vec<u8>>;
 }

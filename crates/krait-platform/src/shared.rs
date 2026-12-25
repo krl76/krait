@@ -14,10 +14,88 @@ use sysinfo::{
     Disks, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind,
 };
 
-use crate::traits::TrashBackend;
+use crate::traits::{SecretProtectionBackend, TrashBackend};
 
 /// Maximum serialized response size accepted from `krait-elevate` (16 MiB).
 pub const MAX_ELEVATE_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Hard upper bound for a single process memory region read (8 MiB).
+pub const MAX_MEMORY_REGION_BYTES: usize = 8 * 1024 * 1024;
+
+/// Hard upper bound for total process memory read across all regions (64 MiB).
+pub const MAX_MEMORY_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// Validates `pid != 0` and clamps requested RAM read limits to hard safety caps.
+pub fn clamp_memory_limits(
+    pid: u32,
+    max_region_bytes: usize,
+    max_total_bytes: usize,
+) -> KraitResult<(usize, usize)> {
+    if pid == 0 {
+        return Err(KraitError::InvalidInput(
+            "process id 0 cannot be inspected".into(),
+        ));
+    }
+    let clamped_region = max_region_bytes.min(MAX_MEMORY_REGION_BYTES);
+    let clamped_total = max_total_bytes.min(MAX_MEMORY_TOTAL_BYTES);
+    Ok((clamped_region, clamped_total))
+}
+
+/// Validates a signature verification target path without following broken symlinks.
+///
+/// Rejects empty paths, paths containing NUL bytes, and missing targets. When
+/// `allow_dir` is `false`, directories are rejected with [`KraitError::InvalidInput`].
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux")),
+    allow(dead_code)
+)]
+pub fn validate_signature_target_path(path: &Path, allow_dir: bool) -> KraitResult<()> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(KraitError::InvalidInput(
+            "signature target path must be non-empty and contain no NUL bytes".into(),
+        ));
+    }
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(KraitError::NotFound(path.display().to_string()));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(KraitError::PermissionDenied {
+                path: path.to_path_buf(),
+                macos_fda_hint: cfg!(target_os = "macos"),
+            });
+        }
+        Err(err) => return Err(KraitError::Io(err)),
+    };
+    if !allow_dir && !meta.is_file() {
+        return Err(KraitError::InvalidInput(format!(
+            "signature target must be a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Owner-only passthrough [`SecretProtectionBackend`] used on macOS and Linux.
+///
+/// On Unix platforms, secrets (such as the quarantine vault master key and optional
+/// VirusTotal API key) rely on `0700` directory and `0600` file ACLs rather than
+/// Keychain APIs to avoid recurring password prompts on ad-hoc signed builds.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[derive(Debug, Default)]
+pub struct OwnerOnlySecretBackend;
+
+impl SecretProtectionBackend for OwnerOnlySecretBackend {
+    fn protect_secret(&self, plaintext: &[u8]) -> KraitResult<Vec<u8>> {
+        Ok(plaintext.to_vec())
+    }
+
+    fn unprotect_secret(&self, ciphertext: &[u8]) -> KraitResult<Vec<u8>> {
+        Ok(ciphertext.to_vec())
+    }
+}
 
 /// Shared `sysinfo`-backed process snapshot state tracking deltas and control flags.
 pub struct SysinfoProcessState {

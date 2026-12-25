@@ -5,14 +5,16 @@ use krait_common::error::KraitError;
 use krait_common::models::{
     ProcessControlAction, StartupEntry, StartupImpact, StartupOrigin, StartupScope,
 };
+use krait_common::security::SignatureStatus;
 use krait_platform::mock::MockPlatform;
 use krait_platform::native_platform;
 use krait_platform::parsers::{
     classify_startup_origin, decode_windows_cmd_output, extract_executable_path,
     launchd_domain_for_entry, merge_xdg_desktop_entries, parse_ata_smart_return_status,
-    parse_btm_dump, parse_ioreg_battery_plist, parse_launchd_plist, parse_linux_battery_sysfs,
-    parse_nvme_health_log, parse_pmset_assertions, parse_powercfg_requests, parse_schtasks_xml,
-    parse_smartctl_json, parse_systemd_inhibit, parse_xdg_desktop_entry,
+    parse_btm_dump, parse_codesign_output, parse_ioreg_battery_plist, parse_launchd_plist,
+    parse_linux_battery_sysfs, parse_linux_pkg_verify, parse_nvme_health_log,
+    parse_pmset_assertions, parse_powercfg_requests, parse_proc_maps_readable_regions,
+    parse_schtasks_xml, parse_smartctl_json, parse_systemd_inhibit, parse_xdg_desktop_entry,
     update_xdg_desktop_enabled, validate_scheduled_task_uri, validate_startup_file_in_roots,
     validate_startup_label, validate_systemd_unit_name,
 };
@@ -806,4 +808,235 @@ fn test_startup_validation_rejects_ntfs_ads_colon() {
         validate_startup_file_in_roots(&ads_path, &[root.as_path()], None, true, cfg!(windows))
             .is_err()
     );
+}
+
+#[test]
+fn test_parse_codesign_and_linux_pkg_and_proc_maps() {
+    let valid_codesign_stderr = "\
+/Applications/Acme.app: valid on disk
+/Applications/Acme.app: satisfies its Designated Requirement
+Authority=Developer ID Application: Acme Corp (ABCDE12345)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+";
+    assert_eq!(
+        parse_codesign_output(true, "", valid_codesign_stderr),
+        SignatureStatus::Verified {
+            publisher: Some("Developer ID Application: Acme Corp (ABCDE12345)".to_string()),
+            authority: "Apple Root CA".to_string(),
+        }
+    );
+
+    let adhoc_codesign_stderr = "\
+/tmp/tool: valid on disk
+Signature=adhoc
+";
+    assert_eq!(
+        parse_codesign_output(true, "", adhoc_codesign_stderr),
+        SignatureStatus::Unsigned
+    );
+
+    assert_eq!(
+        parse_codesign_output(false, "", "/tmp/raw: code object is not signed at all\n"),
+        SignatureStatus::Unsigned
+    );
+
+    match parse_codesign_output(
+        false,
+        "",
+        "/tmp/bad.app: invalid signature (code or signature have been modified)\n",
+    ) {
+        SignatureStatus::InvalidOrTampered { reason } => {
+            assert!(reason.to_ascii_lowercase().contains("invalid signature"));
+        }
+        other => panic!("expected InvalidOrTampered, got {other:?}"),
+    }
+
+    match parse_codesign_output(
+        false,
+        "",
+        "/tmp/sealed.app: a sealed resource is missing or invalid\n",
+    ) {
+        SignatureStatus::InvalidOrTampered { reason } => {
+            assert!(reason.to_ascii_lowercase().contains("sealed resource"));
+        }
+        other => panic!("expected InvalidOrTampered, got {other:?}"),
+    }
+
+    assert_eq!(
+        parse_codesign_output(false, "", "unexpected tool output"),
+        SignatureStatus::Unknown
+    );
+
+    // Linux package integrity parsing.
+    assert_eq!(
+        parse_linux_pkg_verify("dpkg", "coreutils", "", true),
+        SignatureStatus::Verified {
+            publisher: Some("coreutils".to_string()),
+            authority: "dpkg".to_string(),
+        }
+    );
+    match parse_linux_pkg_verify("dpkg", "coreutils", "??5??????   /usr/bin/ls\n", false) {
+        SignatureStatus::InvalidOrTampered { reason } => {
+            assert!(reason.contains("/usr/bin/ls"));
+        }
+        other => panic!("expected InvalidOrTampered for dpkg digest mismatch, got {other:?}"),
+    }
+    match parse_linux_pkg_verify("rpm", "coreutils", "S.5....T.  /usr/bin/ls\n", false) {
+        SignatureStatus::InvalidOrTampered { reason } => {
+            assert!(reason.contains("/usr/bin/ls"));
+        }
+        other => panic!("expected InvalidOrTampered for rpm digest mismatch, got {other:?}"),
+    }
+    match parse_linux_pkg_verify(
+        "pacman",
+        "coreutils",
+        "warning: coreutils: /usr/bin/ls (MODIFIED)\n",
+        false,
+    ) {
+        SignatureStatus::InvalidOrTampered { reason } => {
+            assert!(reason.contains("MODIFIED"));
+        }
+        other => panic!("expected InvalidOrTampered for pacman MODIFIED, got {other:?}"),
+    }
+    assert_eq!(
+        parse_linux_pkg_verify(
+            "pacman",
+            "coreutils",
+            "coreutils: 120 total files, 0 altered files\n",
+            true
+        ),
+        SignatureStatus::Verified {
+            publisher: Some("coreutils".to_string()),
+            authority: "pacman".to_string(),
+        }
+    );
+    assert_eq!(
+        parse_linux_pkg_verify(
+            "dpkg",
+            "",
+            "dpkg-query: no path found matching pattern",
+            false
+        ),
+        SignatureStatus::Unsigned
+    );
+
+    // Linux /proc/<pid>/maps readable region extraction.
+    let maps = "\
+00400000-00401000 r--p 00000000 08:01 100 /usr/bin/demo
+00401000-00403000 r-xp 00001000 08:01 100 /usr/bin/demo
+00403000-00404000 ---p 00003000 08:01 100 /usr/bin/demo
+00404000-00406000 rw-p 00004000 00:00 0
+00406000-00406000 rw-p 00000000 00:00 0
+7ffd00000000-7ffd00004000 r--p 00000000 00:00 0 [vvar]
+7ffd00004000-7ffd00006000 r-xp 00000000 00:00 0 [vdso]
+ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0 [vsyscall]
+7ffd00010000-7ffd00011000 r-xp 00000000 00:00 0 [vsyscall]
+";
+    let regions = parse_proc_maps_readable_regions(maps);
+    assert_eq!(
+        regions,
+        vec![
+            (0x0040_0000, 0x1000),
+            (0x0040_1000, 0x2000),
+            (0x0040_4000, 0x2000),
+        ]
+    );
+}
+
+#[test]
+fn test_native_signature_verification_on_windows_system_binary_and_unsigned_temp_file() {
+    let platform = native_platform();
+    let tmp_base = env!("CARGO_TARGET_TMPDIR");
+    std::fs::create_dir_all(tmp_base).expect("create CARGO_TARGET_TMPDIR");
+    let dir = tempfile::Builder::new()
+        .prefix("krait-sig-")
+        .tempdir_in(tmp_base)
+        .expect("tempdir in CARGO_TARGET_TMPDIR");
+    let unsigned_path = dir.path().join("unsigned-sample.exe");
+    std::fs::write(&unsigned_path, b"MZ-synthetic-unsigned-fixture").expect("write unsigned");
+
+    let unsigned_status = platform
+        .signatures
+        .verify_file_signature(&unsigned_path)
+        .expect("unsigned check should succeed");
+    assert_eq!(unsigned_status, SignatureStatus::Unsigned);
+
+    #[cfg(windows)]
+    {
+        let cmd_path = Path::new(r"C:\Windows\System32\cmd.exe");
+        let cmd_status = platform
+            .signatures
+            .verify_file_signature(cmd_path)
+            .expect("cmd.exe signature check should succeed");
+        match cmd_status {
+            SignatureStatus::Verified {
+                publisher,
+                authority,
+            } => {
+                assert!(!authority.is_empty());
+                assert!(
+                    publisher
+                        .as_deref()
+                        .is_some_and(|p| p.to_ascii_lowercase().contains("microsoft")),
+                    "expected Microsoft publisher for cmd.exe, got {publisher:?}"
+                );
+            }
+            other => panic!("expected Verified for C:\\Windows\\System32\\cmd.exe, got {other:?}"),
+        }
+    }
+
+    assert!(matches!(
+        platform
+            .signatures
+            .verify_file_signature(&dir.path().join("does-not-exist.exe")),
+        Err(KraitError::NotFound(_))
+    ));
+}
+
+#[test]
+fn test_native_secret_protection_roundtrip() {
+    let platform = native_platform();
+    let plaintext: [u8; 32] = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc,
+        0xfe, 0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe, 0x42, 0x99, 0x11, 0x22, 0x33, 0x44,
+        0x55, 0x66,
+    ];
+    let ciphertext = platform
+        .secrets
+        .protect_secret(&plaintext)
+        .expect("protect_secret should succeed");
+    #[cfg(windows)]
+    assert_ne!(
+        ciphertext.as_slice(),
+        plaintext.as_slice(),
+        "DPAPI ciphertext must differ from plaintext"
+    );
+    let recovered = platform
+        .secrets
+        .unprotect_secret(&ciphertext)
+        .expect("unprotect_secret should succeed");
+    assert_eq!(recovered.as_slice(), plaintext.as_slice());
+}
+
+#[test]
+fn test_native_memory_backend_reads_own_process_with_bounds_and_rejects_pid_zero() {
+    let platform = native_platform();
+    let err = platform
+        .memory
+        .read_process_memory_regions(0, 64 * 1024, 64 * 1024)
+        .expect_err("pid 0 must be rejected");
+    assert!(matches!(err, KraitError::InvalidInput(_)));
+
+    let max_region = 16 * 1024;
+    let max_total = 64 * 1024;
+    let chunks = platform
+        .memory
+        .read_process_memory_regions(std::process::id(), max_region, max_total)
+        .expect("reading own process memory should succeed");
+    assert!(!chunks.is_empty(), "expected readable memory chunks");
+    let total_bytes: usize = chunks.iter().map(|c| c.bytes.len()).sum();
+    assert!(total_bytes > 0);
+    assert!(total_bytes <= max_total);
+    assert!(chunks.iter().all(|c| c.bytes.len() <= max_region));
 }

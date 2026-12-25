@@ -263,7 +263,7 @@ fn test_startup_auditor_labels_unverified_metadata_and_roundtrips_sqlite_undo() 
 
     let auditor = StartupAuditor::new();
     let entries = auditor
-        .audit(&mock)
+        .audit(&mock, &mock)
         .unwrap_or_else(|e| panic!("audit failed: {e}"));
     assert_eq!(entries.len(), 3);
 
@@ -292,7 +292,7 @@ fn test_startup_auditor_labels_unverified_metadata_and_roundtrips_sqlite_undo() 
 
     // Disabling saves undo payload to LocalStore; inspect directly via take_startup_undo.
     let disabled_temp = auditor
-        .toggle(&mock, None, &store, &entries[1], false)
+        .toggle(&mock, &mock, None, &store, &entries[1], false)
         .unwrap_or_else(|e| panic!("disable temp failed: {e}"));
     assert!(!disabled_temp.enabled);
     assert!(!disabled_temp.verified_signature);
@@ -315,11 +315,11 @@ fn test_startup_auditor_labels_unverified_metadata_and_roundtrips_sqlite_undo() 
 
     // Disabling then re-enabling consumes the stored undo record.
     let disabled_app = auditor
-        .toggle(&mock, None, &store, &entries[0], false)
+        .toggle(&mock, &mock, None, &store, &entries[0], false)
         .unwrap_or_else(|e| panic!("disable app failed: {e}"));
     assert!(!disabled_app.enabled);
     let reenabled_app = auditor
-        .toggle(&mock, None, &store, &disabled_app, true)
+        .toggle(&mock, &mock, None, &store, &disabled_app, true)
         .unwrap_or_else(|e| panic!("reenable app failed: {e}"));
     assert!(reenabled_app.enabled);
     assert!(
@@ -330,7 +330,7 @@ fn test_startup_auditor_labels_unverified_metadata_and_roundtrips_sqlite_undo() 
     );
 
     // System-wide entry returns ElevationRequired when elev is None (no undo saved).
-    let no_elev = auditor.toggle(&mock, None, &store, &entries[2], false);
+    let no_elev = auditor.toggle(&mock, &mock, None, &store, &entries[2], false);
     assert!(matches!(no_elev, Err(KraitError::ElevationRequired { .. })));
     assert!(
         store
@@ -357,7 +357,7 @@ fn test_startup_auditor_labels_unverified_metadata_and_roundtrips_sqlite_undo() 
             });
     });
     let sys_disabled = auditor
-        .toggle(&mock, Some(&mock), &store, &entries[2], false)
+        .toggle(&mock, &mock, Some(&mock), &store, &entries[2], false)
         .unwrap_or_else(|e| panic!("elevated disable failed: {e}"));
     assert!(!sys_disabled.enabled);
     assert!(!sys_disabled.verified_signature);
@@ -452,14 +452,15 @@ fn test_startup_folder_toggle_updates_source_location_and_reenables_cleanly() {
         omit_new_path: false,
     };
 
+    let mock = MockPlatform::new();
     let disabled = auditor
-        .toggle(&backend, None, &store, &entry, false)
+        .toggle(&backend, &mock, None, &store, &entry, false)
         .unwrap_or_else(|e| panic!("disable startup_folder failed: {e}"));
     assert!(!disabled.enabled);
     assert_eq!(disabled.source_location, disabled_path);
 
     let reenabled = auditor
-        .toggle(&backend, None, &store, &disabled, true)
+        .toggle(&backend, &mock, None, &store, &disabled, true)
         .unwrap_or_else(|e| panic!("reenable startup_folder failed: {e}"));
     assert!(reenabled.enabled);
     assert_eq!(reenabled.source_location, original_path);
@@ -478,7 +479,7 @@ fn test_startup_folder_toggle_updates_source_location_and_reenables_cleanly() {
         omit_new_path: true,
     };
     let unchanged = auditor
-        .toggle(&fallback_backend, None, &store, &entry, false)
+        .toggle(&fallback_backend, &mock, None, &store, &entry, false)
         .unwrap_or_else(|e| panic!("fallback toggle failed: {e}"));
     assert!(!unchanged.enabled);
     assert_eq!(unchanged.source_location, original_path);
@@ -499,7 +500,6 @@ fn test_startup_folder_toggle_updates_source_location_and_reenables_cleanly() {
             })
         }
     }
-    let mock = MockPlatform::new();
     let mut returned_entry = entry.clone();
     returned_entry.enabled = false;
     mock.configure(|state| {
@@ -518,6 +518,7 @@ fn test_startup_folder_toggle_updates_source_location_and_reenables_cleanly() {
     let elev_disabled = auditor
         .toggle(
             &ElevStartupFolderBackend,
+            &mock,
             Some(&mock),
             &store,
             &entry,
@@ -528,4 +529,140 @@ fn test_startup_folder_toggle_updates_source_location_and_reenables_cleanly() {
         elev_disabled.source_location,
         format!("{original_path}.krait-disabled")
     );
+}
+
+#[test]
+fn test_startup_auditor_populates_real_signature_status() {
+    use krait_common::security::SignatureStatus;
+
+    let dir = store_tempdir();
+    let store = LocalStore::open(&dir.path().join("krait.db"))
+        .unwrap_or_else(|e| panic!("open store failed: {e}"));
+
+    let signed_file = dir.path().join("signed.exe");
+    let unsigned_file = dir.path().join("unsigned.exe");
+    let tampered_file = dir.path().join("tampered.exe");
+    fs::write(&signed_file, b"signed").unwrap_or_else(|e| panic!("write signed: {e}"));
+    fs::write(&unsigned_file, b"unsigned").unwrap_or_else(|e| panic!("write unsigned: {e}"));
+    fs::write(&tampered_file, b"tampered").unwrap_or_else(|e| panic!("write tampered: {e}"));
+
+    let signed_entry = make_entry(
+        "user:signed",
+        "SignedApp",
+        &signed_file.to_string_lossy(),
+        Some(&signed_file.to_string_lossy()),
+        StartupScope::User,
+        false,
+    );
+    let unsigned_entry = make_entry(
+        "user:unsigned",
+        "UnsignedApp",
+        &unsigned_file.to_string_lossy(),
+        Some(&unsigned_file.to_string_lossy()),
+        StartupScope::User,
+        false,
+    );
+    let tampered_entry = make_entry(
+        "sys:tampered",
+        "TamperedSvc",
+        &tampered_file.to_string_lossy(),
+        Some(&tampered_file.to_string_lossy()),
+        StartupScope::System,
+        true,
+    );
+
+    let mock = MockPlatform::new();
+    mock.configure(|state| {
+        state.startup_entries = vec![
+            signed_entry.clone(),
+            unsigned_entry.clone(),
+            tampered_entry.clone(),
+        ];
+        state.signature_responses.insert(
+            signed_file.clone(),
+            SignatureStatus::Verified {
+                publisher: Some("Trusted Vendor".to_string()),
+                authority: "Windows Authenticode".to_string(),
+            },
+        );
+        state
+            .signature_responses
+            .insert(unsigned_file.clone(), SignatureStatus::Unsigned);
+        state.signature_responses.insert(
+            tampered_file.clone(),
+            SignatureStatus::InvalidOrTampered {
+                reason: "bad digest".to_string(),
+            },
+        );
+    });
+
+    let auditor = StartupAuditor::new();
+    let entries = auditor
+        .audit(&mock, &mock)
+        .unwrap_or_else(|e| panic!("audit failed: {e}"));
+    assert_eq!(entries.len(), 3);
+
+    // User entries sorted by name: SignedApp, UnsignedApp; then System: TamperedSvc.
+    assert_eq!(entries[0].id, "user:signed");
+    assert!(entries[0].verified_signature);
+    assert_eq!(
+        entries[0].signature_status,
+        SignatureStatus::Verified {
+            publisher: Some("Trusted Vendor".to_string()),
+            authority: "Windows Authenticode".to_string(),
+        }
+    );
+
+    assert_eq!(entries[1].id, "user:unsigned");
+    assert!(!entries[1].verified_signature);
+    assert_eq!(entries[1].signature_status, SignatureStatus::Unsigned);
+
+    assert_eq!(entries[2].id, "sys:tampered");
+    assert!(!entries[2].verified_signature);
+    assert_eq!(
+        entries[2].signature_status,
+        SignatureStatus::InvalidOrTampered {
+            reason: "bad digest".to_string(),
+        }
+    );
+
+    // Elevated toggle returns a spoofed Verified status for tampered_file; auditor must re-verify locally.
+    let mut spoofed = entries[2].clone();
+    spoofed.enabled = false;
+    spoofed.verified_signature = true;
+    spoofed.signature_status = SignatureStatus::Verified {
+        publisher: Some("Spoofed".to_string()),
+        authority: "Fake CA".to_string(),
+    };
+    mock.configure(|state| {
+        state
+            .elevation_responses
+            .push_back(ElevatedResponse::StartupUpdated {
+                entry: spoofed,
+                undo_payload: r#"{"kind":"mock","previous_enabled":true}"#.to_string(),
+            });
+    });
+
+    let toggled = auditor
+        .toggle(&mock, &mock, Some(&mock), &store, &entries[2], false)
+        .unwrap_or_else(|e| panic!("toggle tampered failed: {e}"));
+    assert!(!toggled.enabled);
+    assert!(!toggled.verified_signature);
+    assert_eq!(
+        toggled.signature_status,
+        SignatureStatus::InvalidOrTampered {
+            reason: "bad digest".to_string(),
+        }
+    );
+
+    // Toggling signed_entry also preserves real Verified status from local re-verification.
+    let signed_disabled = auditor
+        .toggle(&mock, &mock, None, &store, &entries[0], false)
+        .unwrap_or_else(|e| panic!("toggle signed failed: {e}"));
+    assert!(!signed_disabled.enabled);
+    assert!(signed_disabled.verified_signature);
+    assert!(matches!(
+        signed_disabled.signature_status,
+        SignatureStatus::Verified { .. }
+    ));
 }

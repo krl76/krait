@@ -9,6 +9,7 @@ use krait_common::models::{
     BatteryInfo, SleepBlocker, SmartHealth, StartupEntry, StartupImpact, StartupOrigin,
     StartupScope,
 };
+use krait_common::security::SignatureStatus;
 use serde_json::Value as JsonValue;
 
 const POWERCFG_DENIED_SUBSTRINGS: &[&str] = &[
@@ -1414,4 +1415,204 @@ pub fn validate_scheduled_task_uri(uri: &str) -> KraitResult<()> {
         )));
     }
     Ok(())
+}
+
+/// Parses macOS `codesign --verify` / `codesign -dv` combined output into a [`SignatureStatus`].
+///
+/// Ad-hoc signatures (`Signature=adhoc` or missing `Authority=` lines) are honestly reported
+/// as [`SignatureStatus::Unsigned`] rather than [`SignatureStatus::Verified`].
+#[must_use]
+pub fn parse_codesign_output(exit_ok: bool, stdout: &str, stderr: &str) -> SignatureStatus {
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_ascii_lowercase();
+
+    if lower.contains("code object is not signed at all") || lower.contains("not signed at all") {
+        return SignatureStatus::Unsigned;
+    }
+
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        let line_lower = trimmed.to_ascii_lowercase();
+        if line_lower.contains("invalid signature")
+            || line_lower.contains("a sealed resource is missing or invalid")
+            || line_lower.contains("code has been modified")
+            || (!exit_ok && line_lower.contains("modified"))
+        {
+            return SignatureStatus::InvalidOrTampered {
+                reason: trimmed.to_string(),
+            };
+        }
+    }
+
+    if !exit_ok {
+        return SignatureStatus::Unknown;
+    }
+
+    if !lower.contains("valid on disk") {
+        return SignatureStatus::Unknown;
+    }
+
+    let authorities: Vec<&str> = combined
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("Authority="))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect();
+
+    if authorities.is_empty() {
+        if lower.contains("signature=adhoc") {
+            return SignatureStatus::Unsigned;
+        }
+        return SignatureStatus::Unknown;
+    }
+
+    let publisher = authorities.first().map(|value| (*value).to_string());
+    let authority = if authorities.len() >= 2 {
+        authorities.last().map_or_else(
+            || "Apple codesign".to_string(),
+            |value| (*value).to_string(),
+        )
+    } else {
+        "Apple codesign".to_string()
+    };
+
+    SignatureStatus::Verified {
+        publisher,
+        authority,
+    }
+}
+
+/// Parses Linux package-manager ownership and integrity output into a [`SignatureStatus`].
+///
+/// Supports `dpkg --verify`, `rpm -V`, and `pacman -Qkk`. An empty `pkg_name` or explicit
+/// not-owned message maps to [`SignatureStatus::Unsigned`].
+#[must_use]
+pub fn parse_linux_pkg_verify(
+    pkg_manager: &str,
+    pkg_name: &str,
+    verify_stdout: &str,
+    verify_ok: bool,
+) -> SignatureStatus {
+    let trimmed_pkg = pkg_name.trim();
+    let lower_stdout = verify_stdout.to_ascii_lowercase();
+    if trimmed_pkg.is_empty()
+        || lower_stdout.contains("not owned")
+        || lower_stdout.contains("no path found matching pattern")
+        || lower_stdout.contains("no package owns")
+    {
+        return SignatureStatus::Unsigned;
+    }
+
+    let mgr_lower = pkg_manager.trim().to_ascii_lowercase();
+    for raw_line in verify_stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let line_lower = line.to_ascii_lowercase();
+
+        if mgr_lower == "pacman" {
+            if line.contains("MODIFIED")
+                || line_lower.contains("checksum mismatch")
+                || line_lower.contains("sha256sum mismatch")
+                || line_lower.contains("md5sum mismatch")
+            {
+                return SignatureStatus::InvalidOrTampered {
+                    reason: line.to_string(),
+                };
+            }
+            continue;
+        }
+
+        if let Some(flags) = line.split_whitespace().next() {
+            if flags == "missing" {
+                return SignatureStatus::InvalidOrTampered {
+                    reason: line.to_string(),
+                };
+            }
+            let is_status_flags = flags.len() >= 3
+                && flags.len() <= 10
+                && flags.bytes().all(|b| {
+                    matches!(
+                        b,
+                        b'S' | b'M' | b'5' | b'D' | b'L' | b'U' | b'G' | b'T' | b'P' | b'.' | b'?'
+                    )
+                });
+            if is_status_flags && flags.as_bytes().get(2) == Some(&b'5') {
+                return SignatureStatus::InvalidOrTampered {
+                    reason: line.to_string(),
+                };
+            }
+        }
+    }
+
+    if verify_ok {
+        if verify_stdout.trim().is_empty() {
+            return SignatureStatus::Verified {
+                publisher: Some(trimmed_pkg.to_string()),
+                authority: pkg_manager.trim().to_string(),
+            };
+        }
+        if mgr_lower == "pacman"
+            && verify_stdout.lines().all(|raw_line| {
+                let t = raw_line.trim();
+                t.is_empty() || t.ends_with("0 altered files")
+            })
+        {
+            return SignatureStatus::Verified {
+                publisher: Some(trimmed_pkg.to_string()),
+                authority: pkg_manager.trim().to_string(),
+            };
+        }
+    }
+
+    SignatureStatus::Unknown
+}
+
+/// Extracts `(start_address, length)` pairs for readable non-special regions in `/proc/<pid>/maps`.
+///
+/// Skips unreadable mappings, zero-length regions, and kernel pseudo-mappings
+/// (`[vvar]`, `[vdso]`, `[vsyscall]`).
+#[must_use]
+pub fn parse_proc_maps_readable_regions(raw: &str) -> Vec<(u64, u64)> {
+    let mut regions = Vec::new();
+    for raw_line in raw.lines() {
+        let mut parts = raw_line.split_whitespace();
+        let Some(range) = parts.next() else {
+            continue;
+        };
+        let Some(perms) = parts.next() else {
+            continue;
+        };
+        if perms.len() != 4 || !perms.starts_with('r') {
+            continue;
+        }
+        // Skip offset, dev, inode.
+        let _offset = parts.next();
+        let _dev = parts.next();
+        let _inode = parts.next();
+        if let Some(pathname) = parts.next()
+            && matches!(pathname, "[vvar]" | "[vdso]" | "[vsyscall]")
+        {
+            continue;
+        }
+
+        let Some((start_hex, end_hex)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (
+            u64::from_str_radix(start_hex, 16),
+            u64::from_str_radix(end_hex, 16),
+        ) else {
+            continue;
+        };
+        let Some(len) = end.checked_sub(start) else {
+            continue;
+        };
+        if len == 0 {
+            continue;
+        }
+        regions.push((start, len));
+    }
+    regions
 }

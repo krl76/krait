@@ -14,19 +14,22 @@ use krait_common::models::{
     StartupEntry, StartupScope,
 };
 use krait_common::safety::validate_controllable_process;
+use krait_common::security::SignatureStatus;
 
 use crate::PlatformBundle;
 use crate::parsers::{
-    launchd_domain_for_entry, parse_btm_dump, parse_ioreg_battery_plist, parse_launchd_plist,
-    parse_pmset_assertions, parse_smartctl_json, validate_startup_file_in_roots,
-    validate_startup_label,
+    launchd_domain_for_entry, parse_btm_dump, parse_codesign_output, parse_ioreg_battery_plist,
+    parse_launchd_plist, parse_pmset_assertions, parse_smartctl_json,
+    validate_startup_file_in_roots, validate_startup_label,
 };
 use crate::shared::{
-    GuardedTrash, SysinfoProcessState, create_secure_unix_temp_pair, list_drives_sysinfo,
-    read_bounded_file, resolve_elevate_binary, shell_single_quote,
+    GuardedTrash, OwnerOnlySecretBackend, SysinfoProcessState, clamp_memory_limits,
+    create_secure_unix_temp_pair, list_drives_sysinfo, read_bounded_file, resolve_elevate_binary,
+    shell_single_quote, validate_signature_target_path,
 };
 use crate::traits::{
-    ElevationLauncher, HardwareBackend, PermissionBackend, ProcessBackend, StartupBackend,
+    ElevationLauncher, HardwareBackend, MemoryBackend, MemoryChunk, PermissionBackend,
+    ProcessBackend, SignatureBackend, StartupBackend,
 };
 
 fn is_root() -> bool {
@@ -434,6 +437,176 @@ impl ElevationLauncher for MacosElevationLauncher {
     }
 }
 
+struct MacosSignatureBackend;
+
+impl SignatureBackend for MacosSignatureBackend {
+    fn verify_file_signature(&self, path: &Path) -> KraitResult<SignatureStatus> {
+        validate_signature_target_path(path, true)?;
+
+        let verify_out = Command::new("codesign")
+            .args(["--verify", "--deep", "--strict", "--verbose=2", "--"])
+            .arg(path)
+            .output()?;
+
+        let mut stdout = String::from_utf8_lossy(&verify_out.stdout).into_owned();
+        let mut stderr = String::from_utf8_lossy(&verify_out.stderr).into_owned();
+
+        if verify_out.status.success()
+            && let Ok(detail_out) = Command::new("codesign")
+                .args(["-dv", "--verbose=2", "--"])
+                .arg(path)
+                .output()
+        {
+            if !detail_out.stdout.is_empty() {
+                stdout.push('\n');
+                stdout.push_str(&String::from_utf8_lossy(&detail_out.stdout));
+            }
+            if !detail_out.stderr.is_empty() {
+                stderr.push('\n');
+                stderr.push_str(&String::from_utf8_lossy(&detail_out.stderr));
+            }
+        }
+
+        Ok(parse_codesign_output(
+            verify_out.status.success(),
+            &stdout,
+            &stderr,
+        ))
+    }
+}
+
+struct MachTaskGuard {
+    self_task: mach2::port::mach_port_t,
+    task: mach2::port::mach_port_t,
+    owned: bool,
+}
+
+impl Drop for MachTaskGuard {
+    fn drop(&mut self) {
+        if self.owned && self.task != mach2::port::MACH_PORT_NULL && self.task != self.self_task {
+            // SAFETY: `self.task` is an exclusively owned Mach send right obtained from `task_for_pid`.
+            let _ = unsafe { mach2::mach_port::mach_port_deallocate(self.self_task, self.task) };
+        }
+    }
+}
+
+struct MacosMemoryBackend;
+
+impl MemoryBackend for MacosMemoryBackend {
+    fn read_process_memory_regions(
+        &self,
+        pid: u32,
+        max_region_bytes: usize,
+        max_total_bytes: usize,
+    ) -> KraitResult<Vec<MemoryChunk>> {
+        let (max_region, max_total) = clamp_memory_limits(pid, max_region_bytes, max_total_bytes)?;
+        if max_region == 0 || max_total == 0 {
+            return Ok(Vec::new());
+        }
+
+        let pid_i32 = libc::c_int::try_from(pid)
+            .map_err(|_| KraitError::InvalidInput(format!("invalid process id: {pid}")))?;
+
+        // SAFETY: `mach_task_self` returns the calling task port and is safe in normal user-space operation.
+        let self_task = unsafe { mach2::traps::mach_task_self() };
+        let is_self = pid == std::process::id();
+        let task_guard = if is_self {
+            MachTaskGuard {
+                self_task,
+                task: self_task,
+                owned: false,
+            }
+        } else {
+            let mut task: mach2::port::mach_port_t = mach2::port::MACH_PORT_NULL;
+            // SAFETY: `self_task` is valid and `task` is an initialized out-pointer; owned by `MachTaskGuard` on success.
+            let kr = unsafe { mach2::traps::task_for_pid(self_task, pid_i32, &mut task) };
+            if kr != mach2::kern_return::KERN_SUCCESS || task == mach2::port::MACH_PORT_NULL {
+                return Err(KraitError::ElevationRequired {
+                    action: "read_process_memory".to_string(),
+                });
+            }
+            MachTaskGuard {
+                self_task,
+                task,
+                owned: true,
+            }
+        };
+
+        let mut chunks = Vec::new();
+        let mut address: mach2::vm_types::mach_vm_address_t = 0;
+        let mut total_read: usize = 0;
+
+        while total_read < max_total {
+            let mut region_size: mach2::vm_types::mach_vm_size_t = 0;
+            let mut info = mach2::vm_region::vm_region_basic_info_64::default();
+            let mut count: mach2::message::mach_msg_type_number_t =
+                mach2::vm_region::VM_REGION_BASIC_INFO_COUNT_64;
+            let mut object_name: mach2::port::mach_port_t = mach2::port::MACH_PORT_NULL;
+
+            // SAFETY: `task_guard.task` is a valid task port, `info` matches `VM_REGION_BASIC_INFO_COUNT_64`,
+            // and `object_name` (if non-null) is deallocated immediately below.
+            let kr = unsafe {
+                mach2::vm::mach_vm_region(
+                    task_guard.task,
+                    &mut address,
+                    &mut region_size,
+                    mach2::vm_region::VM_REGION_BASIC_INFO_64,
+                    (&raw mut info).cast::<libc::c_int>(),
+                    &mut count,
+                    &mut object_name,
+                )
+            };
+            if object_name != mach2::port::MACH_PORT_NULL {
+                // SAFETY: `object_name` is a fresh send right returned by `mach_vm_region`.
+                let _ = unsafe { mach2::mach_port::mach_port_deallocate(self_task, object_name) };
+            }
+            if kr != mach2::kern_return::KERN_SUCCESS || region_size == 0 {
+                break;
+            }
+
+            if (info.protection & mach2::vm_prot::VM_PROT_READ) != 0 {
+                let remaining = max_total.saturating_sub(total_read);
+                let to_read = usize::try_from(region_size)
+                    .unwrap_or(usize::MAX)
+                    .min(max_region)
+                    .min(remaining);
+                if to_read > 0 {
+                    let mut buf = vec![0u8; to_read];
+                    let mut out_size: mach2::vm_types::mach_vm_size_t = 0;
+                    // SAFETY: `task_guard.task` is valid and `buf` has `to_read` writable bytes alive during the call.
+                    let read_kr = unsafe {
+                        mach2::vm::mach_vm_read_overwrite(
+                            task_guard.task,
+                            address,
+                            to_read as mach2::vm_types::mach_vm_size_t,
+                            buf.as_mut_ptr() as mach2::vm_types::mach_vm_address_t,
+                            &mut out_size,
+                        )
+                    };
+                    if read_kr == mach2::kern_return::KERN_SUCCESS && out_size > 0 {
+                        let keep = usize::try_from(out_size).unwrap_or(0).min(to_read);
+                        if keep > 0 {
+                            buf.truncate(keep);
+                            total_read = total_read.saturating_add(keep);
+                            chunks.push(MemoryChunk {
+                                base_address: address,
+                                bytes: buf,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let Some(next_addr) = address.checked_add(region_size) else {
+                break;
+            };
+            address = next_addr;
+        }
+
+        Ok(chunks)
+    }
+}
+
 /// Builds the native macOS [`PlatformBundle`].
 #[must_use]
 pub fn native_platform() -> PlatformBundle {
@@ -444,5 +617,8 @@ pub fn native_platform() -> PlatformBundle {
         trash: Arc::new(GuardedTrash),
         permissions: Arc::new(MacosPermissionBackend),
         elevation: Arc::new(MacosElevationLauncher),
+        signatures: Arc::new(MacosSignatureBackend),
+        memory: Arc::new(MacosMemoryBackend),
+        secrets: Arc::new(OwnerOnlySecretBackend),
     }
 }

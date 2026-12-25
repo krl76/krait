@@ -15,8 +15,8 @@ mod macos;
 mod windows;
 
 use crate::traits::{
-    ElevationLauncher, HardwareBackend, PermissionBackend, ProcessBackend, StartupBackend,
-    TrashBackend,
+    ElevationLauncher, HardwareBackend, MemoryBackend, PermissionBackend, ProcessBackend,
+    SecretProtectionBackend, SignatureBackend, StartupBackend, TrashBackend,
 };
 
 /// Bundle of trait objects representing all OS backends required by Krait crates.
@@ -28,6 +28,9 @@ pub struct PlatformBundle {
     pub trash: Arc<dyn TrashBackend>,
     pub permissions: Arc<dyn PermissionBackend>,
     pub elevation: Arc<dyn ElevationLauncher>,
+    pub signatures: Arc<dyn SignatureBackend>,
+    pub memory: Arc<dyn MemoryBackend>,
+    pub secrets: Arc<dyn SecretProtectionBackend>,
 }
 
 /// Constructs the native [`PlatformBundle`] for the host operating system.

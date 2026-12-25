@@ -21,24 +21,49 @@ use krait_common::models::{
     StartupEntry, StartupImpact, StartupOrigin, StartupScope,
 };
 use krait_common::safety::validate_controllable_process;
+use krait_common::security::SignatureStatus;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
-    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
-    WAIT_OBJECT_0,
+    CERT_E_EXPIRED, CERT_E_REVOKED, CERT_E_UNTRUSTEDROOT, CRYPT_E_SECURITY_SETTINGS, CloseHandle,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
+    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PARTIAL_COPY, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    HLOCAL, HWND, LocalFree, TRUST_E_BAD_DIGEST, TRUST_E_EXPLICIT_DISTRUST, TRUST_E_NOSIGNATURE,
+    TRUST_E_SUBJECT_FORM_UNKNOWN, TRUST_E_SUBJECT_NOT_TRUSTED, WAIT_OBJECT_0,
 };
 use windows::Win32::Globalization::{CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::Cryptography::Catalog::{
+    CATALOG_INFO, CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
+    CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
+    CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext,
+};
+use windows::Win32::Security::Cryptography::{
+    BCRYPT_SHA256_ALGORITHM, CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO,
+    CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_ALL,
+    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
+    CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CRYPT_INTEGER_BLOB,
+    CRYPTPROTECT_UI_FORBIDDEN, CertCloseStore, CertFindCertificateInStore,
+    CertFreeCertificateContext, CertGetNameStringW, CryptMsgClose, CryptMsgGetParam,
+    CryptProtectData, CryptQueryObject, CryptUnprotectData, HCERTSTORE, PKCS_7_ASN_ENCODING,
+    X509_ASN_ENCODING,
+};
+use windows::Win32::Security::WinTrust::{
+    DRIVER_ACTION_VERIFY, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA,
+    WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG,
+    WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    WinVerifyTrust,
 };
 use windows::Win32::Security::{
     GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
     TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::Storage::IscsiDisc::ATA_PASS_THROUGH_EX;
+use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
     IDEREGS, IOCTL_STORAGE_QUERY_PROPERTY, NVMeDataTypeLogPage, PropertyStandardQuery,
@@ -48,6 +73,11 @@ use windows::Win32::System::Ioctl::{
     StorageDeviceProperty, StorageDeviceTemperatureProperty,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    PAGE_WRITECOPY, VirtualQueryEx,
+};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY,
@@ -58,12 +88,13 @@ use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetExitCodeProcess, NORMAL_PRIORITY_CLASS,
     OpenProcess, OpenProcessToken, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
-    PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, ProcessPowerThrottling,
-    SetPriorityClass, SetProcessInformation, TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
+    PROCESS_VM_READ, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-use windows::core::{PCWSTR, PWSTR, s, w};
+use windows::core::{GUID, PCWSTR, PWSTR, s, w};
 
 use crate::PlatformBundle;
 use crate::parsers::{
@@ -72,11 +103,12 @@ use crate::parsers::{
     parse_schtasks_xml, validate_scheduled_task_uri, validate_startup_file_in_roots,
 };
 use crate::shared::{
-    GuardedTrash, SysinfoProcessState, list_drives_sysinfo, read_bounded_file,
-    resolve_elevate_binary,
+    GuardedTrash, SysinfoProcessState, clamp_memory_limits, list_drives_sysinfo, read_bounded_file,
+    resolve_elevate_binary, validate_signature_target_path,
 };
 use crate::traits::{
-    ElevationLauncher, HardwareBackend, PermissionBackend, ProcessBackend, StartupBackend,
+    ElevationLauncher, HardwareBackend, MemoryBackend, MemoryChunk, PermissionBackend,
+    ProcessBackend, SecretProtectionBackend, SignatureBackend, StartupBackend,
 };
 
 const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
@@ -1706,5 +1738,673 @@ pub fn native_platform() -> PlatformBundle {
         trash: Arc::new(GuardedTrash),
         permissions: Arc::new(WindowsPermissionBackend),
         elevation: Arc::new(WindowsElevationLauncher),
+        signatures: Arc::new(WindowsSignatureBackend),
+        memory: Arc::new(WindowsMemoryBackend),
+        secrets: Arc::new(WindowsSecretProtectionBackend),
+    }
+}
+
+struct OwnedZeroingLocalMem {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Drop for OwnedZeroingLocalMem {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            for idx in 0..self.len {
+                // SAFETY: `self.ptr` points to a live LocalAlloc buffer of `self.len` bytes
+                // returned by CryptUnprotectData; volatile write prevents dead-store elimination.
+                unsafe { ptr::write_volatile(self.ptr.add(idx), 0) };
+            }
+            // SAFETY: `self.ptr` was allocated by LocalAlloc via CryptUnprotectData.
+            let _ = unsafe { LocalFree(Some(HLOCAL(self.ptr.cast::<c_void>()))) };
+        }
+    }
+}
+
+struct WinTrustStateGuard {
+    action_guid: GUID,
+    data: WINTRUST_DATA,
+}
+
+impl Drop for WinTrustStateGuard {
+    fn drop(&mut self) {
+        if !self.data.hWVTStateData.is_invalid() {
+            self.data.dwStateAction = WTD_STATEACTION_CLOSE;
+            // SAFETY: `self.data` holds a live `hWVTStateData` handle from WTD_STATEACTION_VERIFY,
+            // and this guard is dropped before the referenced file/catalog info structs and strings.
+            let _ = unsafe {
+                WinVerifyTrust(
+                    HWND::default(),
+                    &mut self.action_guid,
+                    (&mut self.data as *mut WINTRUST_DATA).cast::<c_void>(),
+                )
+            };
+        }
+    }
+}
+
+struct CatAdminGuard(isize);
+
+impl Drop for CatAdminGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: `self.0` is an exclusively owned catalog admin context from CryptCATAdminAcquireContext2.
+            let _ = unsafe { CryptCATAdminReleaseContext(self.0, 0) };
+        }
+    }
+}
+
+struct CatInfoGuard {
+    admin: isize,
+    info: isize,
+}
+
+impl Drop for CatInfoGuard {
+    fn drop(&mut self) {
+        if self.admin != 0 && self.info != 0 {
+            // SAFETY: `self.info` belongs to `self.admin` and has not been passed back to EnumCatalogFromHash.
+            let _ = unsafe { CryptCATAdminReleaseCatalogContext(self.admin, self.info, 0) };
+        }
+    }
+}
+
+struct CertStoreGuard(HCERTSTORE);
+
+impl Drop for CertStoreGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: `self.0` is an exclusively owned HCERTSTORE from CryptQueryObject.
+            let _ = unsafe { CertCloseStore(Some(self.0), 0) };
+        }
+    }
+}
+
+struct CryptMsgGuard(*mut c_void);
+
+impl Drop for CryptMsgGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an exclusively owned HCRYPTMSG from CryptQueryObject.
+            let _ = unsafe { CryptMsgClose(Some(self.0)) };
+        }
+    }
+}
+
+struct CertContextGuard(*const CERT_CONTEXT);
+
+impl Drop for CertContextGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an exclusively owned CERT_CONTEXT from CertFindCertificateInStore.
+            let _ = unsafe { CertFreeCertificateContext(Some(self.0)) };
+        }
+    }
+}
+
+fn map_wintrust_status(status: i32) -> SignatureStatus {
+    if status == TRUST_E_NOSIGNATURE.0 || status == TRUST_E_SUBJECT_FORM_UNKNOWN.0 {
+        SignatureStatus::Unsigned
+    } else if status == TRUST_E_BAD_DIGEST.0 {
+        SignatureStatus::InvalidOrTampered {
+            reason: "File digest mismatch (TRUST_E_BAD_DIGEST)".to_string(),
+        }
+    } else if status == TRUST_E_EXPLICIT_DISTRUST.0 {
+        SignatureStatus::InvalidOrTampered {
+            reason: "Explicitly distrusted signature (TRUST_E_EXPLICIT_DISTRUST)".to_string(),
+        }
+    } else if status == TRUST_E_SUBJECT_NOT_TRUSTED.0 {
+        SignatureStatus::InvalidOrTampered {
+            reason: "Signature is not trusted (TRUST_E_SUBJECT_NOT_TRUSTED)".to_string(),
+        }
+    } else if status == CERT_E_REVOKED.0 {
+        SignatureStatus::InvalidOrTampered {
+            reason: "Signing certificate was revoked (CERT_E_REVOKED)".to_string(),
+        }
+    } else if status == CERT_E_UNTRUSTEDROOT.0 {
+        SignatureStatus::InvalidOrTampered {
+            reason: "Signing certificate chains to an untrusted root (CERT_E_UNTRUSTEDROOT)"
+                .to_string(),
+        }
+    } else if status == CERT_E_EXPIRED.0 {
+        SignatureStatus::InvalidOrTampered {
+            reason: "Signing certificate has expired (CERT_E_EXPIRED)".to_string(),
+        }
+    } else if status == CRYPT_E_SECURITY_SETTINGS.0 {
+        SignatureStatus::InvalidOrTampered {
+            reason: "Signature blocked by security settings (CRYPT_E_SECURITY_SETTINGS)"
+                .to_string(),
+        }
+    } else {
+        SignatureStatus::InvalidOrTampered {
+            reason: format!("WinVerifyTrust failed with status 0x{:08x}", status as u32),
+        }
+    }
+}
+
+fn extract_signer_publisher(path: &Path, is_catalog: bool) -> Option<String> {
+    let wide = to_wide_null(path.as_os_str());
+    let mut store = HCERTSTORE::default();
+    let mut msg: *mut c_void = ptr::null_mut();
+    let content_flags = if is_catalog {
+        CERT_QUERY_CONTENT_FLAG_ALL
+    } else {
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED
+    };
+
+    // SAFETY: `wide` is NUL-terminated UTF-16; returned store and message handles are owned by RAII guards.
+    let ok = unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            wide.as_ptr().cast::<c_void>(),
+            content_flags,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            None,
+            None,
+            None,
+            Some(&mut store),
+            Some(&mut msg),
+            None,
+        )
+    };
+    if ok.is_err() || store.0.is_null() || msg.is_null() {
+        return None;
+    }
+    let _store_guard = CertStoreGuard(store);
+    let _msg_guard = CryptMsgGuard(msg);
+
+    let mut signer_len = 0u32;
+    // SAFETY: Passing None buffer retrieves required CMSG_SIGNER_INFO byte length.
+    unsafe { CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, None, &mut signer_len) }.ok()?;
+    if (signer_len as usize) < size_of::<CMSG_SIGNER_INFO>() || signer_len > 1024 * 1024 {
+        return None;
+    }
+
+    let mut signer_buf = vec![0u8; signer_len as usize];
+    // SAFETY: `signer_buf` has exact capacity `signer_len` and remains alive while `cert_info` borrows its slices.
+    unsafe {
+        CryptMsgGetParam(
+            msg,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            Some(signer_buf.as_mut_ptr().cast::<c_void>()),
+            &mut signer_len,
+        )
+    }
+    .ok()?;
+    if signer_buf.len() < size_of::<CMSG_SIGNER_INFO>() {
+        return None;
+    }
+
+    // SAFETY: Length checked above; `read_unaligned` handles Vec<u8> alignment safely.
+    let signer_info =
+        unsafe { ptr::read_unaligned(signer_buf.as_ptr().cast::<CMSG_SIGNER_INFO>()) };
+    let cert_info = CERT_INFO {
+        Issuer: signer_info.Issuer,
+        SerialNumber: signer_info.SerialNumber,
+        ..Default::default()
+    };
+
+    // SAFETY: `store` is open, `cert_info` references live `signer_buf`, and returned context is owned by CertContextGuard.
+    let cert_ctx = unsafe {
+        CertFindCertificateInStore(
+            store,
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            0,
+            CERT_FIND_SUBJECT_CERT,
+            Some((&cert_info as *const CERT_INFO).cast::<c_void>()),
+            None,
+        )
+    };
+    if cert_ctx.is_null() {
+        return None;
+    }
+    let _cert_guard = CertContextGuard(cert_ctx);
+
+    // SAFETY: `cert_ctx` is a valid non-null CERT_CONTEXT; passing None retrieves required UTF-16 length including NUL.
+    let chars_needed =
+        unsafe { CertGetNameStringW(cert_ctx, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, None, None) };
+    if chars_needed <= 1 || chars_needed > 4096 {
+        return None;
+    }
+
+    let mut name_buf = vec![0u16; chars_needed as usize];
+    // SAFETY: `name_buf` has exact length `chars_needed` and `cert_ctx` is valid.
+    let written = unsafe {
+        CertGetNameStringW(
+            cert_ctx,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            None,
+            Some(&mut name_buf),
+        )
+    };
+    if written <= 1 {
+        return None;
+    }
+    let slice = name_buf.get(..(written as usize).saturating_sub(1))?;
+    let name = String::from_utf16_lossy(slice).trim().to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn format_upper_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        if let (Some(&hi), Some(&lo)) =
+            (HEX.get(usize::from(b >> 4)), HEX.get(usize::from(b & 0x0F)))
+        {
+            out.push(char::from(hi));
+            out.push(char::from(lo));
+        }
+    }
+    out
+}
+
+fn is_system_catalog_path(cat_path: &Path) -> bool {
+    let lower = cat_path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\system32\\catroot\\")
+}
+
+struct WindowsSignatureBackend;
+
+impl WindowsSignatureBackend {
+    fn verify_catalog_with_algo(
+        path: &Path,
+        hash_algo: PCWSTR,
+    ) -> KraitResult<Option<SignatureStatus>> {
+        let wide_path = to_wide_null(path.as_os_str());
+        // SAFETY: `wide_path` is NUL-terminated UTF-16; returned handle is closed by OwnedHandle.
+        let file_handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide_path.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .map_err(|e| win32_err_to_krait(&e, "verify_file_signature"))?;
+        let file_guard = OwnedHandle(file_handle);
+
+        let mut h_cat_admin = 0isize;
+        // SAFETY: `DRIVER_ACTION_VERIFY` is a static valid GUID; `h_cat_admin` is released by CatAdminGuard.
+        if unsafe {
+            CryptCATAdminAcquireContext2(
+                &mut h_cat_admin,
+                Some(&DRIVER_ACTION_VERIFY),
+                hash_algo,
+                None,
+                None,
+            )
+        }
+        .is_err()
+            || h_cat_admin == 0
+        {
+            return Ok(None);
+        }
+        let admin_guard = CatAdminGuard(h_cat_admin);
+
+        let mut hash_len = 0u32;
+        // SAFETY: Passing None buffer retrieves required hash buffer size for `file_guard.0`.
+        let _ = unsafe {
+            CryptCATAdminCalcHashFromFileHandle2(
+                admin_guard.0,
+                file_guard.0,
+                &mut hash_len,
+                None,
+                None,
+            )
+        };
+        if hash_len == 0 || hash_len > 1024 {
+            return Ok(None);
+        }
+        let mut hash = vec![0u8; hash_len as usize];
+        // SAFETY: `hash` has exact length `hash_len` and `file_guard.0` is an open file handle.
+        if unsafe {
+            CryptCATAdminCalcHashFromFileHandle2(
+                admin_guard.0,
+                file_guard.0,
+                &mut hash_len,
+                Some(hash.as_mut_ptr()),
+                None,
+            )
+        }
+        .is_err()
+        {
+            return Ok(None);
+        }
+        hash.truncate(hash_len as usize);
+
+        // SAFETY: `admin_guard.0` is valid and `hash` is a live byte slice.
+        let h_cat_info =
+            unsafe { CryptCATAdminEnumCatalogFromHash(admin_guard.0, &hash, None, None) };
+        if h_cat_info == 0 {
+            return Ok(None);
+        }
+        let info_guard = CatInfoGuard {
+            admin: admin_guard.0,
+            info: h_cat_info,
+        };
+
+        let mut cat_info = CATALOG_INFO {
+            cbStruct: size_of::<CATALOG_INFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info_guard.info` is valid and `cat_info.cbStruct` is initialized.
+        if unsafe { CryptCATCatalogInfoFromContext(info_guard.info, &mut cat_info, 0) }.is_err() {
+            return Ok(None);
+        }
+
+        let cat_len = cat_info
+            .wszCatalogFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(cat_info.wszCatalogFile.len());
+        let cat_path_str =
+            String::from_utf16_lossy(cat_info.wszCatalogFile.get(..cat_len).unwrap_or(&[]));
+        let cat_path = PathBuf::from(&cat_path_str);
+        let cat_path_wide = to_wide_null(cat_path.as_os_str());
+        let member_tag_wide = str_to_wide_null(&format_upper_hex(&hash));
+
+        let mut wt_catalog = WINTRUST_CATALOG_INFO {
+            cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
+            pcwszCatalogFilePath: PCWSTR(cat_path_wide.as_ptr()),
+            pcwszMemberTag: PCWSTR(member_tag_wide.as_ptr()),
+            pcwszMemberFilePath: PCWSTR(wide_path.as_ptr()),
+            hMemberFile: file_guard.0,
+            pbCalculatedFileHash: hash.as_mut_ptr(),
+            cbCalculatedFileHash: hash.len() as u32,
+            hCatAdmin: admin_guard.0,
+            ..Default::default()
+        };
+
+        let mut guard = WinTrustStateGuard {
+            action_guid: WINTRUST_ACTION_GENERIC_VERIFY_V2,
+            data: WINTRUST_DATA {
+                cbStruct: size_of::<WINTRUST_DATA>() as u32,
+                dwUIChoice: WTD_UI_NONE,
+                fdwRevocationChecks: WTD_REVOKE_NONE,
+                dwUnionChoice: WTD_CHOICE_CATALOG,
+                Anonymous: WINTRUST_DATA_0 {
+                    pCatalog: &mut wt_catalog,
+                },
+                dwStateAction: WTD_STATEACTION_VERIFY,
+                dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+                ..Default::default()
+            },
+        };
+
+        // SAFETY: `wt_catalog`, `cat_path_wide`, `member_tag_wide`, `wide_path`, `hash`,
+        // `file_guard`, and `admin_guard` all outlive `guard` (declared earlier in this scope).
+        let status = unsafe {
+            WinVerifyTrust(
+                HWND::default(),
+                &mut guard.action_guid,
+                (&mut guard.data as *mut WINTRUST_DATA).cast::<c_void>(),
+            )
+        };
+        drop(guard);
+
+        if status == 0 {
+            let publisher = extract_signer_publisher(&cat_path, true).or_else(|| {
+                is_system_catalog_path(&cat_path).then(|| "Microsoft Windows".to_string())
+            });
+            return Ok(Some(SignatureStatus::Verified {
+                publisher,
+                authority: "Windows Catalog".to_string(),
+            }));
+        }
+
+        Ok(Some(map_wintrust_status(status)))
+    }
+}
+
+impl SignatureBackend for WindowsSignatureBackend {
+    fn verify_file_signature(&self, path: &Path) -> KraitResult<SignatureStatus> {
+        validate_signature_target_path(path, false)?;
+
+        let wide_path = to_wide_null(path.as_os_str());
+        let mut file_info = WINTRUST_FILE_INFO {
+            cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+            pcwszFilePath: PCWSTR(wide_path.as_ptr()),
+            ..Default::default()
+        };
+
+        let mut guard = WinTrustStateGuard {
+            action_guid: WINTRUST_ACTION_GENERIC_VERIFY_V2,
+            data: WINTRUST_DATA {
+                cbStruct: size_of::<WINTRUST_DATA>() as u32,
+                dwUIChoice: WTD_UI_NONE,
+                fdwRevocationChecks: WTD_REVOKE_NONE,
+                dwUnionChoice: WTD_CHOICE_FILE,
+                Anonymous: WINTRUST_DATA_0 {
+                    pFile: &mut file_info,
+                },
+                dwStateAction: WTD_STATEACTION_VERIFY,
+                dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+                ..Default::default()
+            },
+        };
+
+        // SAFETY: `file_info` and `wide_path` are declared before `guard` and outlive `WinVerifyTrust`
+        // and the WTD_STATEACTION_CLOSE call in `guard`'s Drop impl.
+        let status = unsafe {
+            WinVerifyTrust(
+                HWND::default(),
+                &mut guard.action_guid,
+                (&mut guard.data as *mut WINTRUST_DATA).cast::<c_void>(),
+            )
+        };
+        drop(guard);
+
+        if status == 0 {
+            let publisher = extract_signer_publisher(path, false);
+            return Ok(SignatureStatus::Verified {
+                publisher,
+                authority: "Windows Authenticode".to_string(),
+            });
+        }
+
+        if status == TRUST_E_NOSIGNATURE.0 || status == TRUST_E_SUBJECT_FORM_UNKNOWN.0 {
+            if let Some(cat_status) = Self::verify_catalog_with_algo(path, BCRYPT_SHA256_ALGORITHM)?
+            {
+                return Ok(cat_status);
+            }
+            if let Some(cat_status) = Self::verify_catalog_with_algo(path, PCWSTR::null())? {
+                return Ok(cat_status);
+            }
+            return Ok(SignatureStatus::Unsigned);
+        }
+
+        Ok(map_wintrust_status(status))
+    }
+}
+
+struct WindowsMemoryBackend;
+
+impl MemoryBackend for WindowsMemoryBackend {
+    fn read_process_memory_regions(
+        &self,
+        pid: u32,
+        max_region_bytes: usize,
+        max_total_bytes: usize,
+    ) -> KraitResult<Vec<MemoryChunk>> {
+        let (max_region, max_total) = clamp_memory_limits(pid, max_region_bytes, max_total_bytes)?;
+        if max_region == 0 || max_total == 0 {
+            return Ok(Vec::new());
+        }
+
+        // SAFETY: Opening process for bounded read-only VM inspection; handle closed by OwnedHandle.
+        let handle =
+            unsafe { OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid) }
+                .map_err(|e| win32_err_to_krait(&e, "read_process_memory"))?;
+        let proc_guard = OwnedHandle(handle);
+
+        let mut chunks = Vec::new();
+        let mut address: usize = 0;
+        let mut total_read: usize = 0;
+
+        while total_read < max_total {
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: `proc_guard.0` is valid with PROCESS_QUERY_INFORMATION and `mbi` matches exact struct size.
+            let queried = unsafe {
+                VirtualQueryEx(
+                    proc_guard.0,
+                    Some(address as *const c_void),
+                    &mut mbi,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if queried == 0 || mbi.RegionSize == 0 {
+                break;
+            }
+
+            let prot = mbi.Protect.0;
+            let base_prot = prot & 0xFF;
+            let is_readable = mbi.State == MEM_COMMIT
+                && (prot & PAGE_GUARD.0) == 0
+                && (prot & PAGE_NOACCESS.0) == 0
+                && matches!(
+                    base_prot,
+                    x if x == PAGE_READONLY.0
+                        || x == PAGE_READWRITE.0
+                        || x == PAGE_WRITECOPY.0
+                        || x == PAGE_EXECUTE_READ.0
+                        || x == PAGE_EXECUTE_READWRITE.0
+                        || x == PAGE_EXECUTE_WRITECOPY.0
+                );
+
+            if is_readable {
+                let remaining = max_total.saturating_sub(total_read);
+                let to_read = mbi.RegionSize.min(max_region).min(remaining);
+                if to_read > 0 {
+                    let mut buf = vec![0u8; to_read];
+                    let mut bytes_read = 0usize;
+                    // SAFETY: `proc_guard.0` has PROCESS_VM_READ and `buf` holds `to_read` writable bytes.
+                    let read_res = unsafe {
+                        ReadProcessMemory(
+                            proc_guard.0,
+                            mbi.BaseAddress,
+                            buf.as_mut_ptr().cast::<c_void>(),
+                            to_read,
+                            Some(&mut bytes_read),
+                        )
+                    };
+                    if (read_res.is_ok()
+                        || read_res
+                            .as_ref()
+                            .is_err_and(|e| e.code() == ERROR_PARTIAL_COPY.to_hresult()))
+                        && bytes_read > 0
+                    {
+                        let keep = bytes_read.min(to_read);
+                        buf.truncate(keep);
+                        total_read = total_read.saturating_add(keep);
+                        chunks.push(MemoryChunk {
+                            base_address: mbi.BaseAddress as u64,
+                            bytes: buf,
+                        });
+                    }
+                }
+            }
+
+            let Some(next_addr) = (mbi.BaseAddress as usize).checked_add(mbi.RegionSize) else {
+                break;
+            };
+            if next_addr <= address {
+                break;
+            }
+            address = next_addr;
+        }
+
+        Ok(chunks)
+    }
+}
+
+struct WindowsSecretProtectionBackend;
+
+impl SecretProtectionBackend for WindowsSecretProtectionBackend {
+    fn protect_secret(&self, plaintext: &[u8]) -> KraitResult<Vec<u8>> {
+        let len = u32::try_from(plaintext.len()).map_err(|_| {
+            KraitError::InvalidInput("secret payload exceeds DPAPI size limit".into())
+        })?;
+        let in_blob = CRYPT_INTEGER_BLOB {
+            cbData: len,
+            // DPAPI reads `pDataIn` strictly as input despite the non-const Win32 typedef.
+            pbData: plaintext.as_ptr().cast_mut(),
+        };
+        let mut out_blob = CRYPT_INTEGER_BLOB::default();
+        // SAFETY: `in_blob` borrows live `plaintext` for the duration of the call; `CRYPTPROTECT_UI_FORBIDDEN`
+        // prevents any interactive prompt; `out_blob.pbData` is freed by OwnedLocalMem.
+        unsafe {
+            CryptProtectData(
+                &in_blob,
+                w!("Krait Secret"),
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        }
+        .map_err(|e| win32_err_to_krait(&e, "protect_secret"))?;
+        let _out_guard = OwnedLocalMem(out_blob.pbData.cast::<c_void>());
+
+        if out_blob.pbData.is_null() || out_blob.cbData == 0 {
+            return Ok(Vec::new());
+        }
+        // SAFETY: `CryptProtectData` succeeded and initialized `cbData` readable bytes at `pbData`.
+        let protected =
+            unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }
+                .to_vec();
+        Ok(protected)
+    }
+
+    fn unprotect_secret(&self, ciphertext: &[u8]) -> KraitResult<Vec<u8>> {
+        if ciphertext.is_empty() {
+            return Err(KraitError::InvalidInput(
+                "DPAPI ciphertext must not be empty".into(),
+            ));
+        }
+        let len = u32::try_from(ciphertext.len()).map_err(|_| {
+            KraitError::InvalidInput("secret payload exceeds DPAPI size limit".into())
+        })?;
+        let in_blob = CRYPT_INTEGER_BLOB {
+            cbData: len,
+            // DPAPI reads `pDataIn` strictly as input despite the non-const Win32 typedef.
+            pbData: ciphertext.as_ptr().cast_mut(),
+        };
+        let mut out_blob = CRYPT_INTEGER_BLOB::default();
+        // SAFETY: `in_blob` borrows live `ciphertext`; `CRYPTPROTECT_UI_FORBIDDEN` suppresses UI;
+        // `out_blob.pbData` is zeroed and freed by OwnedZeroingLocalMem.
+        unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        }
+        .map_err(|e| win32_err_to_krait(&e, "unprotect_secret"))?;
+        let _out_guard = OwnedZeroingLocalMem {
+            ptr: out_blob.pbData,
+            len: out_blob.cbData as usize,
+        };
+
+        if out_blob.pbData.is_null() || out_blob.cbData == 0 {
+            return Ok(Vec::new());
+        }
+        // SAFETY: `CryptUnprotectData` succeeded and initialized `cbData` readable bytes at `pbData`.
+        let plaintext =
+            unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }
+                .to_vec();
+        Ok(plaintext)
     }
 }

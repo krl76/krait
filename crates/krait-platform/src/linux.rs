@@ -1,7 +1,7 @@
 //! Linux platform adapter isolating POSIX/Linux calls.
 
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -13,19 +13,23 @@ use krait_common::models::{
     StartupEntry, StartupOrigin, StartupScope,
 };
 use krait_common::safety::validate_controllable_process;
+use krait_common::security::SignatureStatus;
 
 use crate::PlatformBundle;
 use crate::parsers::{
-    merge_xdg_desktop_entries, parse_linux_battery_sysfs, parse_smartctl_json,
-    parse_systemd_inhibit, parse_xdg_desktop_entry, update_xdg_desktop_enabled,
-    validate_startup_file_in_roots, validate_systemd_unit_name,
+    merge_xdg_desktop_entries, parse_linux_battery_sysfs, parse_linux_pkg_verify,
+    parse_proc_maps_readable_regions, parse_smartctl_json, parse_systemd_inhibit,
+    parse_xdg_desktop_entry, update_xdg_desktop_enabled, validate_startup_file_in_roots,
+    validate_systemd_unit_name,
 };
 use crate::shared::{
-    GuardedTrash, SysinfoProcessState, create_secure_unix_temp_pair, list_drives_sysinfo,
-    read_bounded_file, resolve_elevate_binary,
+    GuardedTrash, OwnerOnlySecretBackend, SysinfoProcessState, clamp_memory_limits,
+    create_secure_unix_temp_pair, list_drives_sysinfo, read_bounded_file, resolve_elevate_binary,
+    validate_signature_target_path,
 };
 use crate::traits::{
-    ElevationLauncher, HardwareBackend, PermissionBackend, ProcessBackend, StartupBackend,
+    ElevationLauncher, HardwareBackend, MemoryBackend, MemoryChunk, PermissionBackend,
+    ProcessBackend, SignatureBackend, StartupBackend,
 };
 
 fn is_root() -> bool {
@@ -495,6 +499,236 @@ impl ElevationLauncher for LinuxElevationLauncher {
     }
 }
 
+struct LinuxSignatureBackend;
+
+impl LinuxSignatureBackend {
+    fn line_references_path(line: &str, target: &Path) -> bool {
+        let target_s = target.to_string_lossy();
+        let needle = target_s.as_ref();
+        if needle.is_empty() {
+            return false;
+        }
+        // Match trailing path in dpkg/rpm lines (e.g. `??5??????   /usr/bin/ls`)
+        // without prefix collisions like `/usr/bin/a` matching `/usr/bin/apt`.
+        if let Some(prefix) = line.strip_suffix(needle)
+            && (prefix.is_empty() || prefix.ends_with(|c: char| c.is_ascii_whitespace()))
+        {
+            return true;
+        }
+        // Match pacman -Qkk lines (e.g. `warning: pkg: /usr/bin/ls (MODIFIED)`).
+        line.contains(&format!(": {needle} "))
+    }
+
+    fn filter_lines_for_path(raw: &str, original: &Path, canonical: &Path) -> String {
+        raw.lines()
+            .filter(|line| {
+                Self::line_references_path(line, original)
+                    || Self::line_references_path(line, canonical)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn try_dpkg(path: &Path, canon: &Path) -> Option<SignatureStatus> {
+        let owner_out = Command::new("dpkg")
+            .args(["-S", "--"])
+            .arg(canon)
+            .output()
+            .ok()?;
+        if !owner_out.status.success() {
+            return Some(SignatureStatus::Unsigned);
+        }
+        let owner_stdout = String::from_utf8_lossy(&owner_out.stdout);
+        let first_line = owner_stdout.lines().next().unwrap_or("");
+        let pkg = first_line
+            .split_once(':')
+            .map_or("", |(p, _)| p.trim())
+            .split(',')
+            .next()
+            .map(str::trim)
+            .unwrap_or("");
+        if pkg.is_empty() {
+            return Some(SignatureStatus::Unsigned);
+        }
+        let verify_out = Command::new("dpkg")
+            .args(["--verify", "--"])
+            .arg(pkg)
+            .output()
+            .ok()?;
+        let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+        let filtered = Self::filter_lines_for_path(&verify_stdout, path, canon);
+        let verify_ok = filtered.is_empty()
+            && (verify_out.status.success() || !verify_stdout.trim().is_empty());
+        Some(parse_linux_pkg_verify("dpkg", pkg, &filtered, verify_ok))
+    }
+
+    fn try_rpm(path: &Path, canon: &Path) -> Option<SignatureStatus> {
+        let owner_out = Command::new("rpm")
+            .args(["-qf", "--"])
+            .arg(canon)
+            .output()
+            .ok()?;
+        if !owner_out.status.success() {
+            return Some(SignatureStatus::Unsigned);
+        }
+        let owner_stdout = String::from_utf8_lossy(&owner_out.stdout);
+        let pkg = owner_stdout.lines().next().unwrap_or("").trim();
+        if pkg.is_empty() {
+            return Some(SignatureStatus::Unsigned);
+        }
+        let verify_out = Command::new("rpm")
+            .args(["-V", "--"])
+            .arg(pkg)
+            .output()
+            .ok()?;
+        let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+        let filtered = Self::filter_lines_for_path(&verify_stdout, path, canon);
+        let verify_ok = filtered.is_empty()
+            && (verify_out.status.success() || !verify_stdout.trim().is_empty());
+        Some(parse_linux_pkg_verify("rpm", pkg, &filtered, verify_ok))
+    }
+
+    fn try_pacman(path: &Path, canon: &Path) -> Option<SignatureStatus> {
+        let owner_out = Command::new("pacman")
+            .args(["-Qo", "--"])
+            .arg(canon)
+            .output()
+            .ok()?;
+        if !owner_out.status.success() {
+            return Some(SignatureStatus::Unsigned);
+        }
+        let owner_stdout = String::from_utf8_lossy(&owner_out.stdout);
+        let pkg = owner_stdout
+            .split_once("is owned by ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or("")
+            .trim();
+        if pkg.is_empty() {
+            return Some(SignatureStatus::Unsigned);
+        }
+        let verify_out = Command::new("pacman")
+            .args(["-Qkk", "--"])
+            .arg(pkg)
+            .output()
+            .ok()?;
+        let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+        let filtered = Self::filter_lines_for_path(&verify_stdout, path, canon);
+        let effective = if filtered.is_empty() && verify_out.status.success() {
+            ""
+        } else {
+            &filtered
+        };
+        let verify_ok = effective.is_empty() && verify_out.status.success();
+        Some(parse_linux_pkg_verify("pacman", pkg, effective, verify_ok))
+    }
+}
+
+impl SignatureBackend for LinuxSignatureBackend {
+    fn verify_file_signature(&self, path: &Path) -> KraitResult<SignatureStatus> {
+        validate_signature_target_path(path, false)?;
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+
+        let mut saw_manager = false;
+        for result in [
+            Self::try_dpkg(path, &canon),
+            Self::try_rpm(path, &canon),
+            Self::try_pacman(path, &canon),
+        ] {
+            if let Some(status) = result {
+                saw_manager = true;
+                if !matches!(status, SignatureStatus::Unsigned) {
+                    return Ok(status);
+                }
+            }
+        }
+
+        if saw_manager {
+            Ok(SignatureStatus::Unsigned)
+        } else {
+            Ok(SignatureStatus::Unknown)
+        }
+    }
+}
+
+struct LinuxMemoryBackend;
+
+impl MemoryBackend for LinuxMemoryBackend {
+    fn read_process_memory_regions(
+        &self,
+        pid: u32,
+        max_region_bytes: usize,
+        max_total_bytes: usize,
+    ) -> KraitResult<Vec<MemoryChunk>> {
+        let (max_region, max_total) = clamp_memory_limits(pid, max_region_bytes, max_total_bytes)?;
+        if max_region == 0 || max_total == 0 {
+            return Ok(Vec::new());
+        }
+
+        let maps_path = format!("/proc/{pid}/maps");
+        let maps = fs::read_to_string(&maps_path).map_err(|err| match err.kind() {
+            ErrorKind::PermissionDenied => KraitError::ElevationRequired {
+                action: "read_process_memory".to_string(),
+            },
+            ErrorKind::NotFound => KraitError::NotFound(format!("process {pid} maps not found")),
+            _ => KraitError::Io(err),
+        })?;
+        let regions = parse_proc_maps_readable_regions(&maps);
+
+        let mem_path = format!("/proc/{pid}/mem");
+        let mut mem_file = File::open(&mem_path).map_err(|err| match err.kind() {
+            ErrorKind::PermissionDenied => KraitError::ElevationRequired {
+                action: "read_process_memory".to_string(),
+            },
+            ErrorKind::NotFound => KraitError::NotFound(format!("process {pid} mem not found")),
+            _ => KraitError::Io(err),
+        })?;
+
+        let mut chunks = Vec::new();
+        let mut total_read = 0usize;
+
+        for (start, len) in regions {
+            if total_read >= max_total {
+                break;
+            }
+            let remaining = max_total.saturating_sub(total_read);
+            let to_read = usize::try_from(len)
+                .unwrap_or(usize::MAX)
+                .min(max_region)
+                .min(remaining);
+            if to_read == 0 {
+                continue;
+            }
+            if mem_file.seek(SeekFrom::Start(start)).is_err() {
+                continue;
+            }
+
+            let mut buf = vec![0u8; to_read];
+            let mut offset = 0usize;
+            while offset < to_read {
+                let Some(slice) = buf.get_mut(offset..) else {
+                    break;
+                };
+                match mem_file.read(slice) {
+                    Ok(0) => break,
+                    Ok(n) => offset = offset.saturating_add(n),
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if offset > 0 {
+                buf.truncate(offset);
+                total_read = total_read.saturating_add(offset);
+                chunks.push(MemoryChunk {
+                    base_address: start,
+                    bytes: buf,
+                });
+            }
+        }
+
+        Ok(chunks)
+    }
+}
+
 /// Builds the native Linux [`PlatformBundle`].
 #[must_use]
 pub fn native_platform() -> PlatformBundle {
@@ -505,5 +739,8 @@ pub fn native_platform() -> PlatformBundle {
         trash: Arc::new(GuardedTrash),
         permissions: Arc::new(LinuxPermissionBackend),
         elevation: Arc::new(LinuxElevationLauncher),
+        signatures: Arc::new(LinuxSignatureBackend),
+        memory: Arc::new(LinuxMemoryBackend),
+        secrets: Arc::new(OwnerOnlySecretBackend),
     }
 }

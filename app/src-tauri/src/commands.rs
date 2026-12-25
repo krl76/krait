@@ -486,7 +486,10 @@ pub fn reveal_path_core(state: &AppState, path: PathBuf) -> Result<(), ApiError>
 
 pub fn list_startup_entries_core(state: &AppState) -> Result<Vec<StartupEntry>, ApiError> {
     let auditor = StartupAuditor::new();
-    Ok(auditor.audit(state.platform.startup.as_ref())?)
+    Ok(auditor.audit(
+        state.platform.startup.as_ref(),
+        state.platform.signatures.as_ref(),
+    )?)
 }
 
 pub fn toggle_startup_entry_core(
@@ -500,6 +503,7 @@ pub fn toggle_startup_entry_core(
     let store = lock_mutex(&state.store, "store")?;
     Ok(auditor.toggle(
         state.platform.startup.as_ref(),
+        state.platform.signatures.as_ref(),
         elev,
         &store,
         &entry,

@@ -406,7 +406,7 @@ fn run_startup_list(json: bool, bundle: &Bundle) -> anyhow::Result<()> {
     let platform = native_platform();
     let auditor = StartupAuditor::new();
     let entries = auditor
-        .audit(platform.startup.as_ref())
+        .audit(platform.startup.as_ref(), platform.signatures.as_ref())
         .context("failed to audit startup entries")?;
 
     if json {

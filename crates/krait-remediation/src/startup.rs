@@ -1,6 +1,6 @@
-//! Reversible startup entry auditor enforcing Wave 1 unverified metadata honesty.
+//! Reversible startup entry auditor with OS cryptographic signature verification.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use krait_common::elevation::{
     ElevatedRequest, ElevatedResponse, extract_startup_folder_new_path, map_elevated_error,
@@ -10,7 +10,7 @@ use krait_common::models::{StartupEntry, StartupImpact, StartupOrigin, StartupSc
 use krait_common::security::SignatureStatus;
 use krait_common::store::LocalStore;
 use krait_platform::parsers::{classify_startup_origin, extract_executable_path};
-use krait_platform::traits::{ElevationLauncher, StartupBackend};
+use krait_platform::traits::{ElevationLauncher, SignatureBackend, StartupBackend};
 
 /// Audits and reversibly toggles cross-platform startup entries.
 #[derive(Debug, Clone, Default)]
@@ -23,16 +23,20 @@ impl StartupAuditor {
         Self
     }
 
-    /// Lists startup entries with explicit Wave 1 unverified metadata, classified origin,
+    /// Lists startup entries with real OS signature verification via `sigs`, classified origin,
     /// estimated impact, and deterministic `(scope, name, id)` sorting.
     ///
     /// # Errors
     ///
     /// Propagates errors returned by [`StartupBackend::list_startup_entries`].
-    pub fn audit(&self, backend: &dyn StartupBackend) -> KraitResult<Vec<StartupEntry>> {
+    pub fn audit(
+        &self,
+        backend: &dyn StartupBackend,
+        sigs: &dyn SignatureBackend,
+    ) -> KraitResult<Vec<StartupEntry>> {
         let mut entries = backend.list_startup_entries()?;
         for entry in &mut entries {
-            normalize_entry(entry);
+            normalize_and_verify_entry(entry, sigs);
         }
         entries.sort_by(|a, b| {
             scope_rank(a.scope)
@@ -47,7 +51,8 @@ impl StartupAuditor {
         Ok(entries)
     }
 
-    /// Enables or disables a startup entry reversibly using `store` for undo metadata.
+    /// Enables or disables a startup entry reversibly using `store` for undo metadata and
+    /// re-verifies the returned entry's signature locally via `sigs`.
     ///
     /// On disable (`enabled == false`), saves the returned undo payload via
     /// [`LocalStore::save_startup_undo`]. On re-enable (`enabled == true`), consumes the
@@ -60,6 +65,7 @@ impl StartupAuditor {
     pub fn toggle(
         &self,
         backend: &dyn StartupBackend,
+        sigs: &dyn SignatureBackend,
         elev: Option<&dyn ElevationLauncher>,
         store: &LocalStore,
         entry: &StartupEntry,
@@ -108,7 +114,7 @@ impl StartupAuditor {
             Err(err) => return Err(err),
         };
 
-        normalize_entry(&mut updated);
+        normalize_and_verify_entry(&mut updated, sigs);
 
         if enabled {
             let _ = store.take_startup_undo(&updated.id)?;
@@ -120,7 +126,7 @@ impl StartupAuditor {
     }
 }
 
-fn normalize_entry(entry: &mut StartupEntry) {
+fn normalize_and_verify_entry(entry: &mut StartupEntry, sigs: &dyn SignatureBackend) {
     entry.verified_signature = false;
     entry.signature_status = SignatureStatus::Unknown;
     entry.impact_is_estimate = true;
@@ -134,6 +140,75 @@ fn normalize_entry(entry: &mut StartupEntry) {
     }
 
     entry.impact = estimate_startup_impact(entry.origin);
+
+    if let Some(resolved_exe) = entry
+        .executable_path
+        .as_deref()
+        .and_then(resolve_existing_target)
+    {
+        entry.signature_status = sigs
+            .verify_file_signature(&resolved_exe)
+            .unwrap_or(SignatureStatus::Unknown);
+        entry.verified_signature =
+            matches!(entry.signature_status, SignatureStatus::Verified { .. });
+    }
+}
+
+fn resolve_existing_target(exe_path: &Path) -> Option<PathBuf> {
+    if is_verifiable_target(exe_path) {
+        return Some(exe_path.to_path_buf());
+    }
+    let raw = exe_path.to_str()?;
+    let expanded = expand_percent_env_vars(raw)?;
+    let candidate = PathBuf::from(expanded);
+    is_verifiable_target(&candidate).then_some(candidate)
+}
+
+fn is_verifiable_target(path: &Path) -> bool {
+    if path.is_file() {
+        return true;
+    }
+    cfg!(target_os = "macos")
+        && path.is_dir()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+}
+
+fn expand_percent_env_vars(input: &str) -> Option<String> {
+    if !input.contains('%') {
+        return None;
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let mut replaced = false;
+
+    while let Some(start) = rest.find('%') {
+        out.push_str(rest.get(..start)?);
+        let after_start = rest.get(start + 1..)?;
+        let Some(end) = after_start.find('%') else {
+            out.push('%');
+            out.push_str(after_start);
+            return replaced.then_some(out);
+        };
+        let var_name = after_start.get(..end)?;
+        let valid_name = !var_name.is_empty()
+            && var_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '(' | ')'));
+        if valid_name && let Some(val) = std::env::var_os(var_name) {
+            out.push_str(&val.to_string_lossy());
+            replaced = true;
+        } else {
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+        }
+        rest = after_start.get(end + 1..)?;
+    }
+    out.push_str(rest);
+    replaced.then_some(out)
 }
 
 fn classify_origin_with_env_fallback(exe_path: Option<&Path>) -> StartupOrigin {
