@@ -53,7 +53,7 @@ jobs:
         with:
           workspaces: |
             . -> target
-            app/src-tauri -> app/src-tauri/target
+            app/src-tauri -> target
 
       - name: Install frontend dependencies
         run: npm --prefix app ci

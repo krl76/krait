@@ -149,7 +149,7 @@ jobs:
         with:
           workspaces: |
             . -> target
-            app/src-tauri -> app/src-tauri/target
+            app/src-tauri -> target
 
       - name: Check workspace formatting
         run: cargo fmt --all -- --check
