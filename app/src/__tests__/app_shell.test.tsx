@@ -192,6 +192,39 @@ describe("App shell", () => {
     });
   });
 
+  it("does not offer elevation retry in frozen-exit modal for non-elevation errors", async () => {
+    let exitHandler: ((payload: { pids: number[] }) => void) | undefined;
+    mockApi.onConfirmExitFrozen.mockImplementation(
+      async (handler: (payload: { pids: number[] }) => void) => {
+        exitHandler = handler;
+        return () => {};
+      },
+    );
+    mockApi.unfreezeAllAndQuit.mockRejectedValueOnce({
+      code: "io",
+      message: { key: "error.io", params: { detail: "pipe closed" } },
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(mockApi.onConfirmExitFrozen).toHaveBeenCalledTimes(1);
+    });
+
+    await act(async () => {
+      exitHandler?.({ pids: [4242] });
+    });
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Unfreeze all & quit" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("pipe closed");
+    });
+    expect(
+      screen.queryByRole("button", { name: "Retry with administrator approval" }),
+    ).not.toBeInTheDocument();
+  });
+
   it("rolls back settings to latest committed value without stale closure overwrite", async () => {
     let rejectFirst!: (err: unknown) => void;
     const firstSave = new Promise<void>((_, reject) => {

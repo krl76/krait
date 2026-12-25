@@ -735,4 +735,36 @@ describe("Processes, Startup, Hardware & Settings pages", () => {
       expect(alert.closest("form")).toBeNull();
     });
   });
+
+  it("test_settings_rejects_oversized_thresholds_with_friendly_validation", async () => {
+    const onSettingsChange = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <SettingsPage
+        settings={BASE_SETTINGS}
+        macosFdaStatus={null}
+        onSettingsChange={onSettingsChange}
+        onOpenMacosFdaSettings={mockApi.openMacosFdaSettings}
+      />,
+    );
+
+    const staleInput = screen.getByLabelText("Stale file threshold (days)");
+    fireEvent.change(staleInput, { target: { value: "36501" } });
+    await user.click(screen.getByRole("button", { name: "Save scan defaults" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("36500");
+    });
+    expect(onSettingsChange).not.toHaveBeenCalled();
+
+    fireEvent.change(staleInput, { target: { value: "30" } });
+    const largeInput = screen.getByLabelText("Large file minimum (MB)");
+    fireEvent.change(largeInput, { target: { value: "1000001" } });
+    await user.click(screen.getByRole("button", { name: "Save scan defaults" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("1000000");
+    });
+    expect(onSettingsChange).not.toHaveBeenCalled();
+  });
 });

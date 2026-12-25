@@ -17,7 +17,7 @@ import type {
   NavSection,
   ThemeMode,
 } from "./types/krait";
-import { formatErrorDetail } from "./utils/format";
+import { formatErrorDetail, isApiError } from "./utils/format";
 
 const DEFAULT_SETTINGS: AppSettings = {
   locale: "en",
@@ -158,7 +158,9 @@ export function App() {
     } catch (err) {
       const detail = formatErrorDetail(err, t("error.unknown"));
       setFrozenExitError(t("processes.unfreeze_quit_failed", { detail }));
-      setFrozenExitNeedsElevation(true);
+      setFrozenExitNeedsElevation(
+        isApiError(err) && err.code === "elevation_required",
+      );
     }
   };
 

@@ -1,8 +1,7 @@
 //! Honest hardware, storage, S.M.A.R.T., battery, and sleep-blocker aggregation.
 
-use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+use krait_common::elevation::{ElevatedRequest, ElevatedResponse, map_elevated_error};
 use krait_common::error::{KraitError, KraitResult};
-use krait_common::i18n::LocalizedText;
 use krait_common::models::{HardwareHealthReport, ProcessInfo};
 use krait_platform::traits::{ElevationLauncher, HardwareBackend};
 
@@ -30,7 +29,7 @@ pub fn collect_hardware_health(
             Some(launcher) => match launcher.run_elevated(&ElevatedRequest::QuerySleepBlockers)? {
                 ElevatedResponse::SleepBlockers { items } => (items, false),
                 ElevatedResponse::Error { code, message } => {
-                    return Err(map_elevated_error(code, message));
+                    return Err(map_elevated_error(&code, message));
                 }
                 other => {
                     return Err(KraitError::InvalidInput(format!(
@@ -50,7 +49,7 @@ pub fn collect_hardware_health(
                 match launcher.run_elevated(&ElevatedRequest::QuerySmart)? {
                     ElevatedResponse::Smart { items } => (items, false),
                     ElevatedResponse::Error { code, message } => {
-                        return Err(map_elevated_error(code, message));
+                        return Err(map_elevated_error(&code, message));
                     }
                     other => {
                         return Err(KraitError::InvalidInput(format!(
@@ -74,15 +73,4 @@ pub fn collect_hardware_health(
         sleep_blockers,
         sleep_blockers_require_elevation,
     })
-}
-
-fn map_elevated_error(code: String, message: LocalizedText) -> KraitError {
-    match code.as_str() {
-        "elevation_required" => KraitError::ElevationRequired {
-            action: message.to_string(),
-        },
-        "safety_violation" => KraitError::SafetyViolation { reason: message },
-        "not_found" => KraitError::NotFound(message.to_string()),
-        _ => KraitError::InvalidInput(format!("elevated helper error ({code}): {message}")),
-    }
 }

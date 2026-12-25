@@ -568,8 +568,16 @@ pub fn parse_launchd_plist(
     })?;
 
     let path_str = path.to_string_lossy();
-    let source_kind = if matches!(scope, StartupScope::System) && path_str.contains("LaunchDaemons")
-    {
+    let is_global_launch_agent = path.parent() == Some(Path::new("/Library/LaunchAgents"));
+    let is_system_daemon = matches!(scope, StartupScope::System)
+        && (path.parent() == Some(Path::new("/Library/LaunchDaemons"))
+            || path_str.contains("LaunchDaemons"));
+    let effective_scope = if is_global_launch_agent {
+        StartupScope::User
+    } else {
+        scope
+    };
+    let source_kind = if is_system_daemon {
         "launchd_daemon"
     } else {
         "launchd_agent"
@@ -577,7 +585,7 @@ pub fn parse_launchd_plist(
     let origin = classify_startup_origin(executable_path.as_deref());
 
     Some(StartupEntry {
-        id: format!("launchd:{}:{display_name}", scope_tag(scope)),
+        id: format!("launchd:{}:{display_name}", scope_tag(effective_scope)),
         name: display_name,
         command,
         executable_path,
@@ -586,11 +594,11 @@ pub fn parse_launchd_plist(
         impact: estimate_startup_impact(origin),
         origin,
         impact_is_estimate: true,
-        scope,
+        scope: effective_scope,
         source_kind: source_kind.to_string(),
         source_location: path_str.into_owned(),
         enabled: !disabled,
-        requires_elevation: matches!(scope, StartupScope::System),
+        requires_elevation: matches!(effective_scope, StartupScope::System),
     })
 }
 
@@ -1267,7 +1275,7 @@ pub fn validate_startup_file_in_roots(
     if file_name.is_empty()
         || file_name == "."
         || file_name == ".."
-        || file_name.contains(['/', '\\'])
+        || file_name.contains(['/', '\\', ':'])
     {
         return Err(KraitError::InvalidInput(format!(
             "invalid startup filename: {raw}"
@@ -1338,6 +1346,24 @@ pub fn validate_startup_file_in_roots(
     }
 
     Ok(path.to_path_buf())
+}
+
+/// Resolves the `launchctl` domain (`gui/<uid>` or `system`) for a macOS launchd entry.
+///
+/// Rejects scope/kind mismatches so `/Library/LaunchAgents` never targets `system`
+/// and `/Library/LaunchDaemons` never targets `gui/<uid>`.
+pub fn launchd_domain_for_entry(
+    source_kind: &str,
+    scope: StartupScope,
+    uid: u32,
+) -> KraitResult<String> {
+    match (source_kind, scope) {
+        ("launchd_agent", StartupScope::User) => Ok(format!("gui/{uid}")),
+        ("launchd_daemon", StartupScope::System) => Ok("system".to_string()),
+        _ => Err(KraitError::InvalidInput(format!(
+            "invalid launchd source_kind/scope combination: {source_kind} / {scope:?}"
+        ))),
+    }
 }
 
 /// Rejects startup labels (e.g. `launchd` labels) that could inject CLI flags or path traversal.

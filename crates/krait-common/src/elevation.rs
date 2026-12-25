@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::error::KraitError;
 use crate::i18n::LocalizedText;
 use crate::models::{ProcessControlAction, SleepBlocker, SmartHealth, StartupEntry};
 
@@ -148,4 +150,74 @@ pub enum ElevatedResponse {
         code: String,
         message: LocalizedText,
     },
+}
+
+/// Maps a structured [`ElevatedResponse::Error`] back into a typed [`KraitError`]
+/// without flattening codes or leaking raw localization keys into `detail` fields.
+#[must_use]
+pub fn map_elevated_error(code: &str, message: LocalizedText) -> KraitError {
+    match code {
+        "safety_violation" => KraitError::SafetyViolation { reason: message },
+        "elevation_required" => KraitError::ElevationRequired {
+            action: message
+                .params
+                .get("action")
+                .or_else(|| message.params.get("detail"))
+                .cloned()
+                .unwrap_or_default(),
+        },
+        "permission_denied" => KraitError::PermissionDenied {
+            path: PathBuf::from(
+                message
+                    .params
+                    .get("path")
+                    .or_else(|| message.params.get("target"))
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            macos_fda_hint: message
+                .params
+                .get("macos_fda_hint")
+                .is_some_and(|v| v == "true"),
+        },
+        "not_found" => KraitError::NotFound(
+            message
+                .params
+                .get("target")
+                .cloned()
+                .unwrap_or_else(|| message.key.clone()),
+        ),
+        "io_error" => KraitError::Io(std::io::Error::other(
+            message
+                .params
+                .get("detail")
+                .cloned()
+                .unwrap_or_else(|| message.key.clone()),
+        )),
+        "store_error" => KraitError::Store(
+            message
+                .params
+                .get("detail")
+                .cloned()
+                .unwrap_or_else(|| message.key.clone()),
+        ),
+        _ => KraitError::InvalidInput(
+            message
+                .params
+                .get("detail")
+                .cloned()
+                .unwrap_or_else(|| message.key.clone()),
+        ),
+    }
+}
+
+/// Extracts `new_path` from a JSON undo payload emitted for `startup_folder` toggles.
+#[must_use]
+pub fn extract_startup_folder_new_path(undo_payload: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(undo_payload).ok()?;
+    parsed
+        .get("new_path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
 }

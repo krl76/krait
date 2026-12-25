@@ -635,4 +635,52 @@ describe("OverviewPage & StoragePage", () => {
       screen.queryByText("/Users/alice/Photos/trip-middle.jpg"),
     ).not.toBeInTheDocument();
   });
+
+  it("test_adding_exclusion_removes_item_from_stale_list", async () => {
+    const user = userEvent.setup();
+    render(<StoragePage />);
+
+    await user.click(
+      screen.getByRole("tab", { name: "Stale & Large Files" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Add folder" }));
+    await user.click(screen.getByRole("button", { name: "Scan" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("old-installer.dmg")).toBeInTheDocument();
+    });
+
+    const excludeButtons = screen.getAllByRole("button", {
+      name: "Add to Exclusions",
+    });
+    await user.click(excludeButtons[0]!);
+
+    await waitFor(() => {
+      expect(mockApi.addExclusion).toHaveBeenCalledWith(
+        "/Users/alice/Downloads/installers/old-installer.dmg",
+      );
+      expect(screen.queryByText("old-installer.dmg")).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("archive.zip")).toBeInTheDocument();
+  });
+
+  it("test_overview_shows_neutral_unknown_drive_health", async () => {
+    mockApi.getOverviewSummary.mockResolvedValueOnce({
+      ...BASE_OVERVIEW,
+      drives: [
+        {
+          ...BASE_OVERVIEW.drives[0]!,
+          basic_health: "unknown",
+        },
+      ],
+    });
+
+    render(<OverviewPage onNavigate={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Health unknown")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Healthy")).not.toBeInTheDocument();
+    expect(screen.getByText("Health unknown").className).toContain("slate");
+  });
 });

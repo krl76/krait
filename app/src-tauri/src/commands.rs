@@ -421,7 +421,11 @@ pub fn execute_user_file_cleanup_core(
     kind: String,
 ) -> Result<CleanupSummary, ApiError> {
     let clean_kind = sanitize_kind(&kind)?;
-    let protected_extra = [state.app_data_dir.clone()];
+    let mut protected_extra = {
+        let store = lock_mutex(&state.store, "store")?;
+        store.list_exclusions()?
+    };
+    protected_extra.push(state.app_data_dir.clone());
     let summary = remediate_execute_user_file_cleanup(
         &paths,
         mode,

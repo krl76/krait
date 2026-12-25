@@ -294,6 +294,7 @@
   "settings.saved_notice": "Настройки сохранены.",
   "settings.save_failed": "Не удалось сохранить настройки: {{detail}}",
   "settings.validation_min_one": "Каждое пороговое значение должно быть целым числом не меньше 1.",
+  "settings.validation_range": "Каждое пороговое значение должно быть целым числом от 1 до {{max}}.",
   "settings.exclusions_desc": "Указанные пути пропускаются при сканировании и очистке.",
   "settings.exclusions_empty": "Список исключений пока пуст.",
   "settings.exclusions_add_folder": "Добавить папку",

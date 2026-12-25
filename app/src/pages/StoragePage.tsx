@@ -503,6 +503,16 @@ export function StoragePage() {
         next.delete(path);
         return next;
       });
+      setDiskReport((prev) =>
+        prev
+          ? {
+              ...prev,
+              stale_items: prev.stale_items.filter(
+                (item) => item.path !== path,
+              ),
+            }
+          : prev,
+      );
       setStaleNotice(t("storage.excluded_added", { path }));
     } catch (err) {
       setStaleError(

@@ -24,13 +24,16 @@ interface SettingsPageProps {
   onOpenMacosFdaSettings: () => Promise<void> | void;
 }
 
-function parsePositiveInt(raw: string): number | null {
+const MAX_STALE_DAYS = 36_500;
+const MAX_FILE_MIN_MB = 1_000_000;
+
+function parsePositiveInt(raw: string, max: number): number | null {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) {
     return null;
   }
   const value = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(value) || value < 1) {
+  if (!Number.isSafeInteger(value) || value < 1 || value > max) {
     return null;
   }
   return value;
@@ -135,13 +138,20 @@ export function SettingsPage({
 
   const handleSaveThresholds = async (event: React.FormEvent) => {
     event.preventDefault();
-    const staleDays = parsePositiveInt(staleDaysInput);
-    const largeMb = parsePositiveInt(largeMbInput);
-    const dupMb = parsePositiveInt(dupMbInput);
+    const staleDays = parsePositiveInt(staleDaysInput, MAX_STALE_DAYS);
+    const largeMb = parsePositiveInt(largeMbInput, MAX_FILE_MIN_MB);
+    const dupMb = parsePositiveInt(dupMbInput, MAX_FILE_MIN_MB);
 
     if (staleDays === null || largeMb === null || dupMb === null) {
       setSettingsSaved(false);
-      setValidationError(t("settings.validation_min_one"));
+      setValidationError(
+        t("settings.validation_range", {
+          max:
+            staleDays === null
+              ? String(MAX_STALE_DAYS)
+              : String(MAX_FILE_MIN_MB),
+        }),
+      );
       return;
     }
 
@@ -302,7 +312,11 @@ export function SettingsPage({
           {t("settings.scan_defaults_title")}
         </h2>
 
-        <form onSubmit={(event) => void handleSaveThresholds(event)} className="space-y-4">
+        <form
+          noValidate
+          onSubmit={(event) => void handleSaveThresholds(event)}
+          className="space-y-4"
+        >
           <div className="grid gap-4 sm:grid-cols-3">
             <div>
               <label
@@ -315,6 +329,7 @@ export function SettingsPage({
                 id="krait-stale-days"
                 type="number"
                 min={1}
+                max={MAX_STALE_DAYS}
                 step={1}
                 value={staleDaysInput}
                 onChange={(event) => {
@@ -336,6 +351,7 @@ export function SettingsPage({
                 id="krait-large-file-mb"
                 type="number"
                 min={1}
+                max={MAX_FILE_MIN_MB}
                 step={1}
                 value={largeMbInput}
                 onChange={(event) => {
@@ -357,6 +373,7 @@ export function SettingsPage({
                 id="krait-duplicate-mb"
                 type="number"
                 min={1}
+                max={MAX_FILE_MIN_MB}
                 step={1}
                 value={dupMbInput}
                 onChange={(event) => {

@@ -17,8 +17,9 @@ use krait_common::safety::validate_controllable_process;
 
 use crate::PlatformBundle;
 use crate::parsers::{
-    parse_btm_dump, parse_ioreg_battery_plist, parse_launchd_plist, parse_pmset_assertions,
-    parse_smartctl_json, validate_startup_file_in_roots, validate_startup_label,
+    launchd_domain_for_entry, parse_btm_dump, parse_ioreg_battery_plist, parse_launchd_plist,
+    parse_pmset_assertions, parse_smartctl_json, validate_startup_file_in_roots,
+    validate_startup_label,
 };
 use crate::shared::{
     GuardedTrash, SysinfoProcessState, create_secure_unix_temp_pair, list_drives_sysinfo,
@@ -179,7 +180,7 @@ impl StartupBackend for MacosStartupBackend {
         }
         Self::scan_launchd_dir(
             Path::new("/Library/LaunchAgents"),
-            StartupScope::System,
+            StartupScope::User,
             &mut out,
         );
         Self::scan_launchd_dir(
@@ -213,16 +214,18 @@ impl StartupBackend for MacosStartupBackend {
         match entry.source_kind.as_str() {
             "launchd_agent" | "launchd_daemon" => {
                 validate_startup_label(&entry.name)?;
+                let domain =
+                    launchd_domain_for_entry(&entry.source_kind, entry.scope, current_uid())?;
                 let mut allowed_roots = Vec::new();
                 let user_agents = std::env::var_os("HOME")
                     .map(|home| PathBuf::from(home).join("Library").join("LaunchAgents"));
-                if matches!(entry.scope, StartupScope::System) {
-                    allowed_roots.push(Path::new("/Library/LaunchAgents"));
+                if entry.source_kind == "launchd_daemon" {
                     allowed_roots.push(Path::new("/Library/LaunchDaemons"));
-                } else if let Some(ref ua) = user_agents {
-                    allowed_roots.push(ua.as_path());
                 } else {
-                    return Err(KraitError::NotFound("HOME directory is unavailable".into()));
+                    if let Some(ref ua) = user_agents {
+                        allowed_roots.push(ua.as_path());
+                    }
+                    allowed_roots.push(Path::new("/Library/LaunchAgents"));
                 }
                 let plist_path = validate_startup_file_in_roots(
                     Path::new(&entry.source_location),
@@ -232,12 +235,6 @@ impl StartupBackend for MacosStartupBackend {
                     false,
                 )?;
                 let plist_str = plist_path.to_string_lossy();
-
-                let domain = if matches!(entry.scope, StartupScope::System) {
-                    "system".to_string()
-                } else {
-                    format!("gui/{}", current_uid())
-                };
                 let service = format!("{domain}/{}", entry.name);
                 let action = if enabled { "enable" } else { "disable" };
                 let output = Command::new("launchctl")

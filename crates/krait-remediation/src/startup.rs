@@ -2,14 +2,14 @@
 
 use std::path::Path;
 
-use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+use krait_common::elevation::{
+    ElevatedRequest, ElevatedResponse, extract_startup_folder_new_path, map_elevated_error,
+};
 use krait_common::error::{KraitError, KraitResult};
 use krait_common::models::{StartupEntry, StartupImpact, StartupOrigin, StartupScope};
 use krait_common::store::LocalStore;
 use krait_platform::parsers::{classify_startup_origin, extract_executable_path};
 use krait_platform::traits::{ElevationLauncher, StartupBackend};
-
-use crate::processes::map_elevated_error;
 
 /// Audits and reversibly toggles cross-platform startup entries.
 #[derive(Debug, Clone, Default)]
@@ -68,6 +68,11 @@ impl StartupAuditor {
             Ok(payload) => {
                 let mut next = entry.clone();
                 next.enabled = enabled;
+                if next.source_kind == "startup_folder"
+                    && let Some(new_path) = extract_startup_folder_new_path(&payload)
+                {
+                    next.source_location = new_path;
+                }
                 (next, payload)
             }
             Err(KraitError::ElevationRequired { action }) => {
@@ -79,11 +84,18 @@ impl StartupAuditor {
                     enabled,
                 })? {
                     ElevatedResponse::StartupUpdated {
-                        entry: updated_entry,
+                        entry: mut updated_entry,
                         undo_payload,
-                    } => (updated_entry, undo_payload),
+                    } => {
+                        if updated_entry.source_kind == "startup_folder"
+                            && let Some(new_path) = extract_startup_folder_new_path(&undo_payload)
+                        {
+                            updated_entry.source_location = new_path;
+                        }
+                        (updated_entry, undo_payload)
+                    }
                     ElevatedResponse::Error { code, message } => {
-                        return Err(map_elevated_error(code, message));
+                        return Err(map_elevated_error(&code, message));
                     }
                     other => {
                         return Err(KraitError::InvalidInput(format!(

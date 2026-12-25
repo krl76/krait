@@ -1,8 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+use krait_common::error::KraitResult;
 use krait_common::models::{
     ProcessControlAction, SleepBlocker, SmartHealth, StartupEntry, StartupImpact, StartupOrigin,
     StartupScope,
@@ -11,6 +13,7 @@ use krait_elevate::dispatch::{
     MAX_REQUEST_BYTES, handle_request, parse_request_bytes, run_file_exchange,
 };
 use krait_platform::mock::MockPlatform;
+use krait_platform::traits::StartupBackend;
 use tempfile::TempDir;
 
 fn test_tempdir() -> TempDir {
@@ -263,6 +266,59 @@ fn test_elevate_dispatches_valid_requests_via_mock_platform_and_file_exchange() 
         )]
     );
 
+    // launchd_agent/daemon scope alignment.
+    {
+        let bad_entry = sample_registry_entry(
+            StartupScope::System,
+            "launchd_agent",
+            "/Library/LaunchAgents/com.example.agent.plist",
+        );
+        let resp = handle_request(
+            ElevatedRequest::SetStartupEnabled {
+                entry: bad_entry,
+                enabled: false,
+            },
+            &bundle,
+        );
+        assert!(matches!(
+            resp,
+            ElevatedResponse::Error { ref code, .. } if code == "invalid_input"
+        ));
+
+        let bad_daemon = sample_registry_entry(
+            StartupScope::User,
+            "launchd_daemon",
+            "/Library/LaunchDaemons/com.example.daemon.plist",
+        );
+        let resp = handle_request(
+            ElevatedRequest::SetStartupEnabled {
+                entry: bad_daemon,
+                enabled: false,
+            },
+            &bundle,
+        );
+        assert!(matches!(
+            resp,
+            ElevatedResponse::Error { ref code, .. } if code == "invalid_input"
+        ));
+
+        let ok_global_agent = sample_registry_entry(
+            StartupScope::User,
+            "launchd_agent",
+            "/Library/LaunchAgents/com.example.agent.plist",
+        );
+        assert!(matches!(
+            handle_request(
+                ElevatedRequest::SetStartupEnabled {
+                    entry: ok_global_agent,
+                    enabled: false,
+                },
+                &bundle,
+            ),
+            ElevatedResponse::StartupUpdated { .. }
+        ));
+    }
+
     // Valid file exchange with pre-created empty response file (matches krait-platform).
     let dir = test_tempdir();
     let req_path = dir.path().join("request.json");
@@ -428,4 +484,98 @@ fn test_elevate_binary_rejects_arbitrary_flags_and_handles_invalid_json() {
         ElevatedResponse::Error { code, .. } => assert_eq!(code, "invalid_input"),
         other => panic!("expected Error(invalid_input), got {other:?}"),
     }
+}
+
+struct StubStartupFolderBackend {
+    suffix: &'static str,
+}
+
+impl StartupBackend for StubStartupFolderBackend {
+    fn list_startup_entries(&self) -> KraitResult<Vec<StartupEntry>> {
+        Ok(Vec::new())
+    }
+
+    fn set_startup_enabled(&self, entry: &StartupEntry, enabled: bool) -> KraitResult<String> {
+        let base = entry
+            .source_location
+            .strip_suffix(self.suffix)
+            .unwrap_or(&entry.source_location);
+        let new_path = if enabled {
+            base.to_string()
+        } else {
+            format!("{base}{}", self.suffix)
+        };
+        Ok(serde_json::json!({
+            "kind": "startup_folder",
+            "previous_path": entry.source_location,
+            "new_path": new_path,
+        })
+        .to_string())
+    }
+}
+
+#[test]
+fn test_elevate_updates_startup_folder_source_location_from_undo_payload() {
+    let Some(base_dir) = std::env::var_os("APPDATA") else {
+        return;
+    };
+    let startup_dir = PathBuf::from(base_dir)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Startup");
+    let orig = startup_dir
+        .join("Example.lnk")
+        .to_string_lossy()
+        .into_owned();
+    let disabled_expected = format!("{orig}.krait-disabled");
+
+    let mut bundle = MockPlatform::new().into_bundle();
+    bundle.startup = Arc::new(StubStartupFolderBackend {
+        suffix: ".krait-disabled",
+    });
+
+    let entry = StartupEntry {
+        id: "folder:user:Example.lnk".to_string(),
+        name: "Example.lnk".to_string(),
+        command: orig.clone(),
+        executable_path: Some(PathBuf::from(&orig)),
+        declared_publisher: None,
+        verified_signature: false,
+        origin: StartupOrigin::UserProfile,
+        impact: StartupImpact::Medium,
+        impact_is_estimate: true,
+        scope: StartupScope::User,
+        source_kind: "startup_folder".to_string(),
+        source_location: orig.clone(),
+        enabled: true,
+        requires_elevation: false,
+    };
+
+    let disabled_entry = match handle_request(
+        ElevatedRequest::SetStartupEnabled {
+            entry,
+            enabled: false,
+        },
+        &bundle,
+    ) {
+        ElevatedResponse::StartupUpdated { entry, .. } => entry,
+        other => panic!("expected StartupUpdated on disable, got {other:?}"),
+    };
+    assert!(!disabled_entry.enabled);
+    assert_eq!(disabled_entry.source_location, disabled_expected);
+
+    let reenabled_entry = match handle_request(
+        ElevatedRequest::SetStartupEnabled {
+            entry: disabled_entry,
+            enabled: true,
+        },
+        &bundle,
+    ) {
+        ElevatedResponse::StartupUpdated { entry, .. } => entry,
+        other => panic!("expected StartupUpdated on re-enable, got {other:?}"),
+    };
+    assert!(reenabled_entry.enabled);
+    assert_eq!(reenabled_entry.source_location, orig);
 }

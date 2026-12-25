@@ -2,9 +2,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+use krait_common::elevation::{ElevatedRequest, ElevatedResponse, map_elevated_error};
 use krait_common::error::{KraitError, KraitResult};
-use krait_common::i18n::LocalizedText;
 use krait_common::models::ProcessControlAction;
 use krait_common::safety::validate_controllable_process;
 use krait_platform::traits::{ElevationLauncher, ProcessBackend};
@@ -59,7 +58,7 @@ impl ProcessController {
                 })? {
                     ElevatedResponse::ProcessControlled => {}
                     ElevatedResponse::Error { code, message } => {
-                        return Err(map_elevated_error(code, message));
+                        return Err(map_elevated_error(&code, message));
                     }
                     other => {
                         return Err(KraitError::InvalidInput(format!(
@@ -145,16 +144,5 @@ impl ProcessController {
             return Err(err);
         }
         Ok(unfrozen)
-    }
-}
-
-pub(crate) fn map_elevated_error(code: String, message: LocalizedText) -> KraitError {
-    match code.as_str() {
-        "elevation_required" => KraitError::ElevationRequired {
-            action: message.to_string(),
-        },
-        "safety_violation" => KraitError::SafetyViolation { reason: message },
-        "not_found" => KraitError::NotFound(message.to_string()),
-        _ => KraitError::InvalidInput(format!("elevated helper error ({code}): {message}")),
     }
 }

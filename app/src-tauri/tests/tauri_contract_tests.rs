@@ -295,4 +295,21 @@ fn test_command_core_handlers_with_mock_platform() {
     assert_eq!(history[0].kind, "stale_files");
     assert_eq!(history[0].mode, CleanupActionMode::Trash);
     assert_eq!(history[0].removed_count, 1);
+
+    // User exclusions must be enforced by execute_user_file_cleanup_core.
+    let excluded_dir = tmp.path().join("excluded-folder");
+    fs::create_dir_all(&excluded_dir).expect("create excluded dir");
+    let excluded_file = excluded_dir.join("keep.txt");
+    fs::write(&excluded_file, b"important").expect("write excluded file");
+    add_exclusion_core(&state, excluded_dir.clone()).expect("add excluded dir");
+
+    let excl_err = execute_user_file_cleanup_core(
+        &state,
+        vec![excluded_file.clone()],
+        CleanupActionMode::Trash,
+        "stale_files".into(),
+    )
+    .expect_err("excluded file must be blocked from cleanup");
+    assert_eq!(excl_err.code, "safety_violation");
+    assert!(excluded_file.exists());
 }

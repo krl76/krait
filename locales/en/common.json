@@ -294,6 +294,7 @@
   "settings.saved_notice": "Settings saved.",
   "settings.save_failed": "Could not save settings: {{detail}}",
   "settings.validation_min_one": "Each threshold must be a whole number of at least 1.",
+  "settings.validation_range": "Each threshold must be a whole number between 1 and {{max}}.",
   "settings.exclusions_desc": "Paths listed here are skipped during storage scans and cleanup.",
   "settings.exclusions_empty": "No exclusions configured yet.",
   "settings.exclusions_add_folder": "Add folder",

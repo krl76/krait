@@ -5,7 +5,7 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, bail};
-use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+use krait_common::elevation::{ElevatedRequest, ElevatedResponse, extract_startup_folder_new_path};
 use krait_common::error::KraitError;
 use krait_common::i18n::LocalizedText;
 use krait_common::models::{StartupEntry, StartupScope};
@@ -64,6 +64,11 @@ pub fn handle_request(req: ElevatedRequest, platform: &PlatformBundle) -> Elevat
             match platform.startup.set_startup_enabled(&entry, enabled) {
                 Ok(undo_payload) => {
                     entry.enabled = enabled;
+                    if entry.source_kind == "startup_folder"
+                        && let Some(new_path) = extract_startup_folder_new_path(&undo_payload)
+                    {
+                        entry.source_location = new_path;
+                    }
                     entry.verified_signature = false;
                     entry.impact_is_estimate = true;
                     ElevatedResponse::StartupUpdated {
@@ -302,8 +307,10 @@ fn validate_regular_file_metadata(
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if (meta.permissions().mode() & 0o077) != 0 {
-            bail!("{role} file permissions must not allow group or other access (expected 0600)");
+        if (meta.permissions().mode() & 0o7077) != 0 {
+            bail!(
+                "{role} file permissions must not allow setuid, setgid, sticky, group, or other bits (expected 0600)"
+            );
         }
         if meta.nlink() != 1 {
             bail!("{role} file must not have multiple hard links");
@@ -394,7 +401,7 @@ fn validate_startup_entry(entry: &StartupEntry) -> Result<(), KraitError> {
         }
         "launchd_agent" | "launchd_daemon" => {
             validate_startup_label(&entry.name)?;
-            validate_launchd_location(&entry.source_location, entry.scope)?;
+            validate_launchd_location(&entry.source_location, &entry.source_kind, entry.scope)?;
         }
         "xdg_autostart" => {
             validate_xdg_autostart_location(&entry.source_location, entry.scope)?;
@@ -510,7 +517,11 @@ fn validate_startup_folder_location(location: &str, scope: StartupScope) -> Resu
     Ok(())
 }
 
-fn validate_launchd_location(location: &str, scope: StartupScope) -> Result<(), KraitError> {
+fn validate_launchd_location(
+    location: &str,
+    source_kind: &str,
+    scope: StartupScope,
+) -> Result<(), KraitError> {
     if !location.starts_with('/') || location.contains('\\') {
         return Err(KraitError::InvalidInput(
             "launchd plist path must be a POSIX absolute path".into(),
@@ -528,17 +539,19 @@ fn validate_launchd_location(location: &str, scope: StartupScope) -> Result<(), 
         ));
     }
 
-    let allowed = match scope {
-        StartupScope::System => {
-            parent == "/Library/LaunchAgents" || parent == "/Library/LaunchDaemons"
+    let allowed = match (source_kind, scope) {
+        ("launchd_daemon", StartupScope::System) => parent == "/Library/LaunchDaemons",
+        ("launchd_agent", StartupScope::User) => {
+            parent == "/Library/LaunchAgents"
+                || std::env::var_os("HOME")
+                    .and_then(|home| home.into_string().ok())
+                    .filter(|h| h.starts_with('/'))
+                    .is_some_and(|home| {
+                        let root = format!("{}/Library/LaunchAgents", home.trim_end_matches('/'));
+                        parent == root
+                    })
         }
-        StartupScope::User => std::env::var_os("HOME")
-            .and_then(|home| home.into_string().ok())
-            .filter(|h| h.starts_with('/'))
-            .is_some_and(|home| {
-                let root = format!("{}/Library/LaunchAgents", home.trim_end_matches('/'));
-                parent == root
-            }),
+        _ => false,
     };
     if !allowed {
         return Err(KraitError::InvalidInput(
@@ -620,10 +633,14 @@ fn error_from_krait(err: KraitError) -> ElevatedResponse {
             code: "elevation_required".to_string(),
             message: LocalizedText::new("error.elevation_required").with_param("action", action),
         },
-        KraitError::PermissionDenied { path, .. } => ElevatedResponse::Error {
+        KraitError::PermissionDenied {
+            path,
+            macos_fda_hint,
+        } => ElevatedResponse::Error {
             code: "permission_denied".to_string(),
             message: LocalizedText::new("error.permission_denied")
-                .with_param("target", path.to_string_lossy()),
+                .with_param("target", path.to_string_lossy())
+                .with_param("macos_fda_hint", macos_fda_hint.to_string()),
         },
         KraitError::NotFound(target) => ElevatedResponse::Error {
             code: "not_found".to_string(),

@@ -294,6 +294,7 @@
   "settings.saved_notice": "Ajustes guardados.",
   "settings.save_failed": "No se pudieron guardar los ajustes: {{detail}}",
   "settings.validation_min_one": "Cada umbral debe ser un número entero mayor o igual a 1.",
+  "settings.validation_range": "Cada umbral debe ser un número entero entre 1 y {{max}}.",
   "settings.exclusions_desc": "Las rutas de esta lista se omiten en los análisis y limpiezas de almacenamiento.",
   "settings.exclusions_empty": "Aún no hay exclusiones configuradas.",
   "settings.exclusions_add_folder": "Añadir carpeta",

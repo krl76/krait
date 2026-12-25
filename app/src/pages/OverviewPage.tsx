@@ -150,6 +150,13 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
 
   const hasDriveWarning =
     summary?.drives.some(driveNeedsAttention) ?? false;
+  const allDrivesHealthUnknown =
+    summary !== null &&
+    (summary.drives.length === 0 ||
+      summary.drives.every((drive) => {
+        const raw = drive.basic_health.trim().toLowerCase();
+        return raw === "" || raw === "unknown";
+      }));
   const needsReview =
     summary !== null &&
     (summary.reclaimable_cache_bytes >= REVIEW_CACHE_THRESHOLD_BYTES ||
@@ -363,10 +370,20 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
                 aria-hidden="true"
               />
             </div>
-            <div className="mt-3 text-2xl font-semibold text-slate-900 dark:text-white">
+            <div
+              className={`mt-3 text-2xl font-semibold ${
+                hasDriveWarning
+                  ? "text-amber-700 dark:text-amber-300"
+                  : allDrivesHealthUnknown
+                    ? "text-slate-600 dark:text-slate-300"
+                    : "text-slate-900 dark:text-white"
+              }`}
+            >
               {hasDriveWarning
                 ? t("overview.hardware_drive_attention")
-                : t("overview.hardware_healthy")}
+                : allDrivesHealthUnknown
+                  ? t("health.drive_health_unknown")
+                  : t("overview.hardware_healthy")}
             </div>
             <div className="mt-1 text-xs text-slate-600 dark:text-slate-300">
               {batteryText}

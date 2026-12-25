@@ -1355,7 +1355,10 @@ impl WindowsHardwareBackend {
                     .cast::<STORAGE_PROTOCOL_SPECIFIC_DATA>(),
             )
         };
-        if returned_proto.ProtocolDataLength < 168 {
+        if returned_proto.ProtocolDataLength < 168
+            || (returned_proto.ProtocolDataOffset as usize)
+                < size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>()
+        {
             return None;
         }
         let log_start = proto_offset.checked_add(returned_proto.ProtocolDataOffset as usize)?;
@@ -1664,6 +1667,11 @@ impl ElevationLauncher for WindowsElevationLauncher {
         // SAFETY: `proc_guard.0` is a valid waitable process handle.
         let wait_res = unsafe { WaitForSingleObject(proc_guard.0, ELEVATE_TIMEOUT_MS) };
         if wait_res != WAIT_OBJECT_0 {
+            // SAFETY: `proc_guard.0` is an exclusively owned valid process handle; terminating
+            // avoids leaving the helper running while `_dir` is removed on return.
+            let _ = unsafe { TerminateProcess(proc_guard.0, 1) };
+            // SAFETY: Wait briefly so the terminated helper releases temp files before `_dir` drops.
+            let _ = unsafe { WaitForSingleObject(proc_guard.0, 2_000) };
             return Err(KraitError::Io(std::io::Error::other(
                 "krait-elevate timed out waiting for completion",
             )));

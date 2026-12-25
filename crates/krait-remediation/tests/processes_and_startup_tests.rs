@@ -9,7 +9,7 @@ use krait_common::models::{
 };
 use krait_common::store::LocalStore;
 use krait_platform::mock::MockPlatform;
-use krait_platform::traits::ProcessBackend;
+use krait_platform::traits::{ProcessBackend, StartupBackend};
 use krait_remediation::processes::ProcessController;
 use krait_remediation::startup::StartupAuditor;
 use tempfile::TempDir;
@@ -359,5 +359,152 @@ fn test_startup_auditor_labels_unverified_metadata_and_roundtrips_sqlite_undo() 
     assert_eq!(
         sys_undo.as_deref(),
         Some(r#"{"kind":"mock-elev","previous_enabled":true}"#)
+    );
+}
+
+struct RenamingStartupFolderBackend {
+    suffix: &'static str,
+    seen_locations: std::sync::Mutex<Vec<String>>,
+    omit_new_path: bool,
+}
+
+impl StartupBackend for RenamingStartupFolderBackend {
+    fn list_startup_entries(&self) -> KraitResult<Vec<StartupEntry>> {
+        Ok(Vec::new())
+    }
+
+    fn set_startup_enabled(&self, entry: &StartupEntry, enabled: bool) -> KraitResult<String> {
+        if let Ok(mut seen) = self.seen_locations.lock() {
+            seen.push(entry.source_location.clone());
+        }
+        if self.omit_new_path {
+            return Ok(r#"{"kind":"startup_folder"}"#.to_string());
+        }
+        let base = entry
+            .source_location
+            .strip_suffix(self.suffix)
+            .unwrap_or(&entry.source_location);
+        let new_path = if enabled {
+            base.to_string()
+        } else {
+            format!("{base}{}", self.suffix)
+        };
+        Ok(serde_json::json!({
+            "kind": "startup_folder",
+            "previous_path": entry.source_location,
+            "new_path": new_path,
+        })
+        .to_string())
+    }
+}
+
+#[test]
+fn test_startup_folder_toggle_updates_source_location_and_reenables_cleanly() {
+    let dir = store_tempdir();
+    let store = LocalStore::open(&dir.path().join("krait.db"))
+        .unwrap_or_else(|e| panic!("open store failed: {e}"));
+    let auditor = StartupAuditor::new();
+
+    let original_path =
+        r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\App.lnk";
+    let disabled_path = format!("{original_path}.krait-disabled");
+    let entry = StartupEntry {
+        id: "folder:user:App.lnk".to_string(),
+        name: "App.lnk".to_string(),
+        command: original_path.to_string(),
+        executable_path: Some(PathBuf::from(original_path)),
+        declared_publisher: None,
+        verified_signature: false,
+        origin: StartupOrigin::UserProfile,
+        impact: StartupImpact::Medium,
+        impact_is_estimate: true,
+        scope: StartupScope::User,
+        source_kind: "startup_folder".to_string(),
+        source_location: original_path.to_string(),
+        enabled: true,
+        requires_elevation: false,
+    };
+
+    let backend = RenamingStartupFolderBackend {
+        suffix: ".krait-disabled",
+        seen_locations: std::sync::Mutex::new(Vec::new()),
+        omit_new_path: false,
+    };
+
+    let disabled = auditor
+        .toggle(&backend, None, &store, &entry, false)
+        .unwrap_or_else(|e| panic!("disable startup_folder failed: {e}"));
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.source_location, disabled_path);
+
+    let reenabled = auditor
+        .toggle(&backend, None, &store, &disabled, true)
+        .unwrap_or_else(|e| panic!("reenable startup_folder failed: {e}"));
+    assert!(reenabled.enabled);
+    assert_eq!(reenabled.source_location, original_path);
+
+    let seen = backend
+        .seen_locations
+        .lock()
+        .unwrap_or_else(|e| panic!("mutex poisoned: {e}"))
+        .clone();
+    assert_eq!(seen, vec![original_path.to_string(), disabled_path]);
+
+    // When undo payload lacks `new_path`, source_location falls back safely.
+    let fallback_backend = RenamingStartupFolderBackend {
+        suffix: ".krait-disabled",
+        seen_locations: std::sync::Mutex::new(Vec::new()),
+        omit_new_path: true,
+    };
+    let unchanged = auditor
+        .toggle(&fallback_backend, None, &store, &entry, false)
+        .unwrap_or_else(|e| panic!("fallback toggle failed: {e}"));
+    assert!(!unchanged.enabled);
+    assert_eq!(unchanged.source_location, original_path);
+
+    // Elevated response path also updates source_location from undo_payload.
+    struct ElevStartupFolderBackend;
+    impl StartupBackend for ElevStartupFolderBackend {
+        fn list_startup_entries(&self) -> KraitResult<Vec<StartupEntry>> {
+            Ok(Vec::new())
+        }
+        fn set_startup_enabled(
+            &self,
+            _entry: &StartupEntry,
+            _enabled: bool,
+        ) -> KraitResult<String> {
+            Err(KraitError::ElevationRequired {
+                action: "set_startup_enabled".to_string(),
+            })
+        }
+    }
+    let mock = MockPlatform::new();
+    let mut returned_entry = entry.clone();
+    returned_entry.enabled = false;
+    mock.configure(|state| {
+        state
+            .elevation_responses
+            .push_back(ElevatedResponse::StartupUpdated {
+                entry: returned_entry.clone(),
+                undo_payload: serde_json::json!({
+                    "kind": "startup_folder",
+                    "previous_path": original_path,
+                    "new_path": format!("{original_path}.krait-disabled"),
+                })
+                .to_string(),
+            });
+    });
+    let elev_disabled = auditor
+        .toggle(
+            &ElevStartupFolderBackend,
+            Some(&mock),
+            &store,
+            &entry,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("elevated startup_folder disable failed: {e}"));
+    assert_eq!(
+        elev_disabled.source_location,
+        format!("{original_path}.krait-disabled")
     );
 }

@@ -9,8 +9,8 @@ use krait_platform::mock::MockPlatform;
 use krait_platform::native_platform;
 use krait_platform::parsers::{
     classify_startup_origin, decode_windows_cmd_output, extract_executable_path,
-    merge_xdg_desktop_entries, parse_ata_smart_return_status, parse_btm_dump,
-    parse_ioreg_battery_plist, parse_launchd_plist, parse_linux_battery_sysfs,
+    launchd_domain_for_entry, merge_xdg_desktop_entries, parse_ata_smart_return_status,
+    parse_btm_dump, parse_ioreg_battery_plist, parse_launchd_plist, parse_linux_battery_sysfs,
     parse_nvme_health_log, parse_pmset_assertions, parse_powercfg_requests, parse_schtasks_xml,
     parse_smartctl_json, parse_systemd_inhibit, parse_xdg_desktop_entry,
     update_xdg_desktop_enabled, validate_scheduled_task_uri, validate_startup_file_in_roots,
@@ -742,9 +742,67 @@ fn test_parse_ata_smart_return_status() {
         parse_ata_smart_return_status(&[0, 0, 0, 0x4F, 0xC2, 0, 0x70, 0]),
         None
     );
-    // BSY bit set (0x80).
+    assert!(parse_ata_smart_return_status(&[0, 0, 0, 0x4F, 0xC2, 0, 0xD0, 0]).is_none());
+}
+
+#[test]
+fn test_launchd_global_agents_use_user_scope_and_gui_domain() {
+    let plist_sample = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.global</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/Global.app/Contents/MacOS/Global</string>
+  </array>
+</dict>
+</plist>
+"#;
+    let global_agent = parse_launchd_plist(
+        Path::new("/Library/LaunchAgents/com.example.global.plist"),
+        StartupScope::System,
+        plist_sample,
+    )
+    .expect("global LaunchAgent plist parses");
+    assert_eq!(global_agent.scope, StartupScope::User);
+    assert_eq!(global_agent.source_kind, "launchd_agent");
+    assert!(!global_agent.requires_elevation);
+    assert_eq!(global_agent.id, "launchd:user:com.example.global");
     assert_eq!(
-        parse_ata_smart_return_status(&[0, 0, 0, 0x4F, 0xC2, 0, 0xD0, 0]),
-        None
+        launchd_domain_for_entry(&global_agent.source_kind, global_agent.scope, 501)
+            .expect("global agent domain"),
+        "gui/501"
+    );
+
+    let daemon = parse_launchd_plist(
+        Path::new("/Library/LaunchDaemons/com.example.daemon.plist"),
+        StartupScope::System,
+        plist_sample,
+    )
+    .expect("LaunchDaemon plist parses");
+    assert_eq!(daemon.scope, StartupScope::System);
+    assert_eq!(daemon.source_kind, "launchd_daemon");
+    assert!(daemon.requires_elevation);
+    assert_eq!(daemon.id, "launchd:system:com.example.global");
+    assert_eq!(
+        launchd_domain_for_entry(&daemon.source_kind, daemon.scope, 501).expect("daemon domain"),
+        "system"
+    );
+
+    assert!(launchd_domain_for_entry("launchd_agent", StartupScope::System, 501).is_err());
+    assert!(launchd_domain_for_entry("launchd_daemon", StartupScope::User, 501).is_err());
+}
+
+#[test]
+fn test_startup_validation_rejects_ntfs_ads_colon() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().join("startup");
+    std::fs::create_dir_all(&root).expect("create root");
+    let ads_path = root.join("app.lnk:evil");
+    assert!(
+        validate_startup_file_in_roots(&ads_path, &[root.as_path()], None, true, cfg!(windows))
+            .is_err()
     );
 }

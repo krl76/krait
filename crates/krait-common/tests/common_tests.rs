@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+use krait_common::elevation::{
+    ElevatedRequest, ElevatedResponse, extract_startup_folder_new_path, map_elevated_error,
+};
 use krait_common::error::KraitError;
 use krait_common::i18n::{LocaleCode, LocalizedText};
 use krait_common::models::{
@@ -349,4 +351,124 @@ fn test_all_four_locales_have_identical_keys() {
             baseline = Some((locale, keys));
         }
     }
+}
+
+#[test]
+fn test_map_elevated_error_preserves_codes_without_leaking_keys() {
+    let reason = LocalizedText::new("safety.protected_process").with_param("pid", "4");
+    match map_elevated_error("safety_violation", reason.clone()) {
+        KraitError::SafetyViolation { reason: got } => assert_eq!(got, reason),
+        other => panic!("expected SafetyViolation, got {other:?}"),
+    }
+
+    match map_elevated_error(
+        "elevation_required",
+        LocalizedText::new("error.elevation_required").with_param("action", "query_smart"),
+    ) {
+        KraitError::ElevationRequired { action } => {
+            assert_eq!(action, "query_smart");
+            assert!(!action.contains("error."));
+        }
+        other => panic!("expected ElevationRequired, got {other:?}"),
+    }
+
+    match map_elevated_error(
+        "elevation_required",
+        LocalizedText::new("error.elevation_required").with_param("detail", "fallback_action"),
+    ) {
+        KraitError::ElevationRequired { action } => assert_eq!(action, "fallback_action"),
+        other => panic!("expected ElevationRequired fallback, got {other:?}"),
+    }
+
+    match map_elevated_error(
+        "permission_denied",
+        LocalizedText::new("error.permission_denied")
+            .with_param("path", "/Library/TCC.db")
+            .with_param("macos_fda_hint", "true"),
+    ) {
+        KraitError::PermissionDenied {
+            path,
+            macos_fda_hint,
+        } => {
+            assert_eq!(path, PathBuf::from("/Library/TCC.db"));
+            assert!(macos_fda_hint);
+        }
+        other => panic!("expected PermissionDenied, got {other:?}"),
+    }
+
+    match map_elevated_error(
+        "permission_denied",
+        LocalizedText::new("error.permission_denied")
+            .with_param("target", "/etc/shadow")
+            .with_param("macos_fda_hint", "false"),
+    ) {
+        KraitError::PermissionDenied {
+            path,
+            macos_fda_hint,
+        } => {
+            assert_eq!(path, PathBuf::from("/etc/shadow"));
+            assert!(!macos_fda_hint);
+        }
+        other => panic!("expected PermissionDenied (target param), got {other:?}"),
+    }
+
+    match map_elevated_error(
+        "not_found",
+        LocalizedText::new("error.not_found").with_param("target", "pid 999"),
+    ) {
+        KraitError::NotFound(target) => {
+            assert_eq!(target, "pid 999");
+            assert!(!target.contains("error."));
+        }
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+
+    match map_elevated_error(
+        "io_error",
+        LocalizedText::new("error.io").with_param("detail", "disk full"),
+    ) {
+        KraitError::Io(err) => {
+            assert_eq!(err.to_string(), "disk full");
+            assert!(!err.to_string().contains("error.io"));
+        }
+        other => panic!("expected Io, got {other:?}"),
+    }
+
+    match map_elevated_error(
+        "store_error",
+        LocalizedText::new("error.store").with_param("detail", "sqlite busy"),
+    ) {
+        KraitError::Store(detail) => {
+            assert_eq!(detail, "sqlite busy");
+            assert!(!detail.contains("error.store"));
+        }
+        other => panic!("expected Store, got {other:?}"),
+    }
+
+    match map_elevated_error(
+        "unexpected_code",
+        LocalizedText::new("error.invalid_input").with_param("detail", "bad field"),
+    ) {
+        KraitError::InvalidInput(detail) => {
+            assert_eq!(detail, "bad field");
+            assert!(!detail.contains("error."));
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+
+    assert_eq!(
+        extract_startup_folder_new_path(
+            r#"{"kind":"startup_folder","new_path":"C:\\a.krait-disabled"}"#
+        ),
+        Some(r"C:\a.krait-disabled".to_string())
+    );
+    assert_eq!(
+        extract_startup_folder_new_path(r#"{"kind":"startup_folder"}"#),
+        None
+    );
+    assert_eq!(
+        extract_startup_folder_new_path(r#"{"new_path":"   "}"#),
+        None
+    );
+    assert_eq!(extract_startup_folder_new_path("not json"), None);
 }
