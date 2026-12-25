@@ -67,6 +67,9 @@ fn test_netwatch_flags_mining_pool_and_wildcard_listeners_but_ignores_loopback()
     assert!(!is_known_mining_pool_host("substratum.io"));
     assert!(!is_known_mining_pool_host("stratum1.ntp.org"));
     assert!(!is_known_mining_pool_host("github.com"));
+    assert!(!is_known_mining_pool_host(".nanopool.org"));
+    assert!(!is_known_mining_pool_host("a..nanopool.org"));
+    assert!(!is_known_mining_pool_host("..supportxmr.com"));
 
     let mock = MockPlatform::new();
     mock.configure(|state| {

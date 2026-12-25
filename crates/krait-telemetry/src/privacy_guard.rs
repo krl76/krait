@@ -114,17 +114,22 @@ pub fn classify_crypto_address(text: &str) -> Option<CryptoAssetKind> {
 #[must_use]
 pub fn redact_address(addr: &str) -> String {
     let trimmed = addr.trim();
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() < 10 {
+    if trimmed.chars().count() < 10 {
         return "****".to_owned();
     }
-    let prefix: String = chars.iter().take(4).copied().collect();
-    let suffix: String = chars
-        .iter()
-        .skip(chars.len().saturating_sub(4))
-        .copied()
-        .collect();
-    format!("{prefix}\u{2026}{suffix}")
+    let mut tail = ['\0'; 4];
+    for (slot, ch) in tail.iter_mut().rev().zip(trimmed.chars().rev().take(4)) {
+        *slot = ch;
+    }
+    let mut out = String::with_capacity(4 + '\u{2026}'.len_utf8() + 4);
+    for ch in trimmed.chars().take(4) {
+        out.push(ch);
+    }
+    out.push('\u{2026}');
+    for ch in tail {
+        out.push(ch);
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -456,14 +461,17 @@ fn resolve_watched_root(touched_path: &Path, watched_roots: &[WatchedRootEntry])
     let mut best: Option<(usize, &PathBuf)> = None;
 
     for entry in watched_roots {
-        for root_prefix in [entry.raw_norm.as_str(), entry.canonical_norm.as_str()] {
-            let matched = path_matches_prefix(&touched_raw_norm, root_prefix)
-                || touched_canon_norm
-                    .as_deref()
-                    .is_some_and(|canon| path_matches_prefix(canon, root_prefix));
-            if matched && best.is_none_or(|(best_len, _)| root_prefix.len() > best_len) {
-                best = Some((root_prefix.len(), &entry.raw));
-            }
+        let matched = [entry.raw_norm.as_str(), entry.canonical_norm.as_str()]
+            .into_iter()
+            .any(|root_prefix| {
+                path_matches_prefix(&touched_raw_norm, root_prefix)
+                    || touched_canon_norm
+                        .as_deref()
+                        .is_some_and(|canon| path_matches_prefix(canon, root_prefix))
+            });
+        let rank_len = entry.canonical_norm.len();
+        if matched && best.is_none_or(|(best_len, _)| rank_len > best_len) {
+            best = Some((rank_len, &entry.raw));
         }
     }
 

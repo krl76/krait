@@ -237,10 +237,6 @@ struct ScanArgs {
     /// Override Krait's local data directory.
     #[arg(long = "data-dir")]
     data_dir: Option<PathBuf>,
-
-    /// Optional kraitd IPC endpoint override (used with --elevate).
-    #[arg(long = "endpoint")]
-    endpoint: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -2128,27 +2124,26 @@ fn find_matching_app<'a>(
         return None;
     }
 
+    let needle_lower = needle.to_lowercase();
+
     if let Some(exact) = apps.iter().find(|app| {
-        app.display_name.eq_ignore_ascii_case(needle)
-            || app.id.eq_ignore_ascii_case(needle)
+        app.display_name.to_lowercase() == needle_lower
+            || app.id.to_lowercase() == needle_lower
             || app
                 .bundle_id
                 .as_deref()
-                .is_some_and(|b| b.eq_ignore_ascii_case(needle))
+                .is_some_and(|b| b.to_lowercase() == needle_lower)
     }) {
         return Some(exact);
     }
 
-    let needle_lower = needle.to_ascii_lowercase();
     apps.iter().find(|app| {
-        app.display_name
-            .to_ascii_lowercase()
-            .contains(&needle_lower)
-            || app.id.to_ascii_lowercase().contains(&needle_lower)
+        app.display_name.to_lowercase().contains(&needle_lower)
+            || app.id.to_lowercase().contains(&needle_lower)
             || app
                 .bundle_id
                 .as_deref()
-                .is_some_and(|b| b.to_ascii_lowercase().contains(&needle_lower))
+                .is_some_and(|b| b.to_lowercase().contains(&needle_lower))
     })
 }
 
@@ -2331,17 +2326,28 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
                     fs::create_dir_all(&data_dir).with_context(|| {
                         format!("failed to create data directory: {}", data_dir.display())
                     })?;
-                    let _child = Command::new(&daemon_bin)
-                        .args(["--foreground", "--data-dir"])
+                    let mut cmd = Command::new(&daemon_bin);
+                    cmd.args(["--foreground", "--data-dir"])
                         .arg(&data_dir)
                         .args(["--endpoint", &session_endpoint])
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                        .with_context(|| {
-                            format!("failed to launch kraitd at {}", daemon_bin.display())
-                        })?;
+                        .stderr(Stdio::null());
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::CommandExt;
+                        cmd.process_group(0);
+                    }
+                    let _child = cmd.spawn().with_context(|| {
+                        format!("failed to launch kraitd at {}", daemon_bin.display())
+                    })?;
 
                     let deadline = Instant::now() + Duration::from_secs(5);
                     let mut live_status = None;
@@ -2373,7 +2379,10 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
                 Duration::from_secs(2),
                 &IpcRequest::Shutdown,
             ) {
-                Ok((ep, IpcResponse::Ack)) => (true, ep),
+                Ok((ep, IpcResponse::Ack)) => {
+                    wait_for_daemon_exit(&ep);
+                    (true, ep)
+                }
                 Ok((_, IpcResponse::Error { message, .. })) => {
                     bail!("kraitd rejected shutdown request: {message}");
                 }
@@ -2393,6 +2402,18 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
             }
         }
         DaemonCommand::Install => {
+            // If a user-session kraitd is running on the user endpoint, shut it down cleanly
+            // and wait for it to exit before installing SystemService. Never shut down an
+            // existing SystemService before elevation.
+            let session_client =
+                IpcClient::new(session_endpoint.clone()).with_timeout(Duration::from_secs(2));
+            if let Ok(IpcResponse::Pong { status }) = session_client.call(&IpcRequest::Ping)
+                && status.mode == DaemonMode::Session
+            {
+                let _ = session_client.call(&IpcRequest::Shutdown);
+                wait_for_daemon_exit(&session_endpoint);
+            }
+
             if platform.permissions.is_elevated() {
                 let daemon_bin = resolve_sibling_daemon_binary()?;
                 if let Some(peer) = current_user_allowed_peer() {
@@ -2451,9 +2472,10 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
                 &IpcRequest::Ping,
             ) && (status.mode == DaemonMode::Session || service_uninstalled)
             {
-                let _ = IpcClient::new(ep)
+                let _ = IpcClient::new(ep.clone())
                     .with_timeout(Duration::from_secs(2))
                     .call(&IpcRequest::Shutdown);
+                wait_for_daemon_exit(&ep);
             }
 
             if data_dir.join(STORE_FILE_NAME).is_file() {
@@ -2499,6 +2521,17 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
     }
 
     Ok(())
+}
+
+fn wait_for_daemon_exit(endpoint: &str) {
+    let client = IpcClient::new(endpoint.to_string()).with_timeout(Duration::from_millis(200));
+    let deadline = Instant::now() + Duration::from_millis(1_500);
+    for _ in 0..30 {
+        if client.call(&IpcRequest::Ping).is_err() || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn query_daemon_status(
@@ -2651,4 +2684,58 @@ fn print_json<T: Serialize>(value: &T) -> anyhow::Result<()> {
     let serialized = serde_json::to_string_pretty(value).context("failed to serialize JSON")?;
     println!("{serialized}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_matching_app_supports_unicode_case_folding() {
+        let apps = vec![
+            InstalledAppInfo {
+                id: "app-ru".to_string(),
+                display_name: "Яндекс Браузер".to_string(),
+                publisher: Some("Яндекс".to_string()),
+                install_location: None,
+                bundle_id: None,
+            },
+            InstalledAppInfo {
+                id: "app-es".to_string(),
+                display_name: "Música Rápida".to_string(),
+                publisher: None,
+                install_location: None,
+                bundle_id: Some("es.ejemplo.musica".to_string()),
+            },
+            InstalledAppInfo {
+                id: "app-zh".to_string(),
+                display_name: "微信桌面版".to_string(),
+                publisher: None,
+                install_location: None,
+                bundle_id: None,
+            },
+        ];
+
+        assert_eq!(
+            find_matching_app(&apps, "яндекс браузер").map(|a| a.id.as_str()),
+            Some("app-ru")
+        );
+        assert_eq!(
+            find_matching_app(&apps, "БРАУЗЕР").map(|a| a.id.as_str()),
+            Some("app-ru")
+        );
+        assert_eq!(
+            find_matching_app(&apps, "música rápida").map(|a| a.id.as_str()),
+            Some("app-es")
+        );
+        assert_eq!(
+            find_matching_app(&apps, "RÁPIDA").map(|a| a.id.as_str()),
+            Some("app-es")
+        );
+        assert_eq!(
+            find_matching_app(&apps, "微信").map(|a| a.id.as_str()),
+            Some("app-zh")
+        );
+        assert_eq!(find_matching_app(&apps, "   "), None);
+    }
 }

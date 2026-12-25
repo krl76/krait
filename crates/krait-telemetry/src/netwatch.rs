@@ -115,16 +115,16 @@ pub fn is_known_mining_pool_host(host: &str) -> bool {
     }
 
     let lower = normalized.to_ascii_lowercase();
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|lbl| lbl.is_empty()) {
+        return false;
+    }
+
     if KNOWN_MINING_POOL_DOMAINS
         .iter()
         .any(|domain| matches_domain_boundary(&lower, domain))
     {
         return true;
-    }
-
-    let labels: Vec<&str> = lower.split('.').collect();
-    if labels.len() < 2 || labels.iter().any(|lbl| lbl.is_empty()) {
-        return false;
     }
 
     labels

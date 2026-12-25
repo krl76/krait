@@ -397,7 +397,7 @@ fn test_all_four_locales_have_identical_keys() {
                 );
             }
         } else {
-            // Confirm key Wave 2 sections exist in baseline locale.
+            // Confirm required locale sections exist in baseline locale.
             for required_key in [
                 "nav.security",
                 "security.tab_scanner",
@@ -444,7 +444,7 @@ fn test_all_four_locales_have_identical_keys() {
             ] {
                 assert!(
                     keys.contains(required_key),
-                    "missing required Wave 2 locale key: {required_key}"
+                    "missing required locale key: {required_key}"
                 );
             }
             baseline = Some((locale, keys, params_by_key));

@@ -469,7 +469,7 @@ pub fn scan_orphaned_leftovers(
         };
 
         scanned_roots.push(root.clone());
-        let allow_plist_files = is_preferences_root(root);
+        let allow_plist_files = is_preferences_root(&canonical_root);
 
         for entry_res in entries {
             let Ok(entry) = entry_res else {
@@ -558,8 +558,8 @@ pub fn inspect_app_footprint(
             continue;
         };
 
-        let root_is_cache = is_cache_root(root);
-        let allow_plist_files = is_preferences_root(root);
+        let root_is_cache = is_cache_root(&canonical_root);
+        let allow_plist_files = is_preferences_root(&canonical_root);
 
         for entry_res in entries {
             let Ok(entry) = entry_res else {
@@ -1016,7 +1016,8 @@ impl AppMatcher {
             }
         }
 
-        if let Some(source_stem) = cross_platform_file_stem(Path::new(&entry.source_location))
+        if !is_windows_registry_location(&entry.source_location)
+            && let Some(source_stem) = cross_platform_file_stem(Path::new(&entry.source_location))
             && !is_protected_leftover_name(source_stem)
             && self.matches_dir_name(source_stem, false)
         {
@@ -1286,6 +1287,25 @@ fn contains_path_bounded(haystack: &str, needle: &str) -> bool {
         search_start = start.saturating_add(step);
     }
     false
+}
+
+fn is_windows_registry_location(location: &str) -> bool {
+    const REGISTRY_PREFIXES: &[&str] = &[
+        r"hkcu\",
+        "hkcu/",
+        r"hklm\",
+        "hklm/",
+        r"hkey_current_user\",
+        "hkey_current_user/",
+        r"hkey_local_machine\",
+        "hkey_local_machine/",
+    ];
+    let trimmed = location.trim_start();
+    REGISTRY_PREFIXES.iter().any(|prefix| {
+        trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
 }
 
 fn cross_platform_basename(raw: &str) -> Option<&str> {

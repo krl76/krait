@@ -82,8 +82,9 @@ pub fn build_atomic_remediation_plan(
         .as_deref()
         .filter(|p| !p.as_os_str().is_empty())
         .filter(|p| !is_generic_interpreter_binary(p))
-        .filter(|p| validate_cleanable_path(p, &[]).is_ok())
-        .map(normalize_path_key);
+        .and_then(|p| validate_cleanable_path(p, &[]).ok())
+        .filter(|validated| !is_generic_interpreter_binary(validated))
+        .map(|validated| normalize_path_key(&validated));
 
     let mut visited: HashSet<u32> = HashSet::new();
     let mut queue: VecDeque<u32> = VecDeque::new();
@@ -156,6 +157,9 @@ pub fn build_atomic_remediation_plan(
         let Ok(validated) = validate_cleanable_path(exe, &[]) else {
             continue;
         };
+        if is_generic_interpreter_binary(&validated) {
+            continue;
+        }
         let key = normalize_path_key(&validated);
         if !key.is_empty() && binary_keys.insert(key) {
             binaries_to_quarantine.push(validated);
@@ -309,6 +313,14 @@ pub fn execute_atomic_remediation(
                 continue;
             }
         };
+        if is_generic_interpreter_binary(&validated) {
+            let err = KraitError::SafetyViolation {
+                reason: LocalizedText::new("safety.protected_path")
+                    .with_param("target", validated.to_string_lossy()),
+            };
+            warnings.push(step_warning("3", &err));
+            continue;
+        }
         let key = normalize_path_key(&validated);
         if key.is_empty() || !seen_binaries.insert(key) {
             continue;
@@ -344,11 +356,29 @@ pub fn execute_atomic_remediation(
     }
 
     // Complete deferred quarantine retries now that Windows executable image locks are released.
+    // Brief bounded retry absorbs asynchronous Windows image-lock release immediately after
+    // TerminateProcess returns, with zero delay when the file is already unlocked.
+    const POST_TERMINATE_QUARANTINE_ATTEMPTS: usize = 3;
+    const POST_TERMINATE_QUARANTINE_BACKOFF: std::time::Duration =
+        std::time::Duration::from_millis(50);
+
     for (binary_path, verdict) in retry_after_terminate {
-        match vault.quarantine_file(&binary_path, &verdict, store, &[]) {
-            Ok(entry) => quarantined_ids.push(entry.id),
-            Err(err) => {
-                warnings.push(step_warning("3", &err));
+        for attempt in 0..POST_TERMINATE_QUARANTINE_ATTEMPTS {
+            match vault.quarantine_file(&binary_path, &verdict, store, &[]) {
+                Ok(entry) => {
+                    quarantined_ids.push(entry.id);
+                    break;
+                }
+                Err(err)
+                    if is_windows_locked_binary_error(&err)
+                        && attempt + 1 < POST_TERMINATE_QUARANTINE_ATTEMPTS =>
+                {
+                    std::thread::sleep(POST_TERMINATE_QUARANTINE_BACKOFF);
+                }
+                Err(err) => {
+                    warnings.push(step_warning("3", &err));
+                    break;
+                }
             }
         }
     }
@@ -433,34 +463,26 @@ const fn is_windows_locked_binary_error(_err: &KraitError) -> bool {
 
 fn is_generic_interpreter_binary(path: &Path) -> bool {
     const GENERIC_INTERPRETERS: &[&str] = &[
-        "cmd.exe",
-        "powershell.exe",
+        "cmd",
+        "powershell",
         "pwsh",
-        "pwsh.exe",
         "python",
         "python3",
-        "python.exe",
         "pythonw",
-        "pythonw.exe",
         "node",
-        "node.exe",
         "sh",
         "bash",
         "zsh",
         "fish",
         "dash",
         "ruby",
-        "ruby.exe",
         "perl",
-        "perl.exe",
         "java",
-        "java.exe",
-        "javaw.exe",
+        "javaw",
         "dotnet",
-        "dotnet.exe",
-        "wscript.exe",
-        "cscript.exe",
-        "mshta.exe",
+        "wscript",
+        "cscript",
+        "mshta",
     ];
 
     let raw = path.to_string_lossy();
@@ -469,19 +491,24 @@ fn is_generic_interpreter_binary(path: &Path) -> bool {
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(trimmed)
+        .trim_end_matches(['.', ' '])
         .to_ascii_lowercase();
     if basename.is_empty() {
         return false;
     }
 
-    if GENERIC_INTERPRETERS.contains(&basename.as_str()) {
+    let stem = basename.strip_suffix(".exe").unwrap_or(&basename);
+    if stem.is_empty() {
+        return false;
+    }
+
+    if GENERIC_INTERPRETERS.contains(&stem) {
         return true;
     }
 
     // Match versioned interpreter binaries such as `python3.12`, `python3.12.exe`,
     // `node20`, `ruby3.3`, `perl5.38`, or `pwsh7`, while still allowing malware names
     // like `python_miner.exe` or `nodeminer.exe`.
-    let stem = basename.strip_suffix(".exe").unwrap_or(&basename);
     for prefix in ["pythonw", "python", "node", "ruby", "perl", "pwsh"] {
         if let Some(suffix) = stem.strip_prefix(prefix)
             && !suffix.is_empty()

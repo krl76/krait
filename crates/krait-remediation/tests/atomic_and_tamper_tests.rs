@@ -1014,3 +1014,91 @@ fn test_atomic_remediation_step1_rollback_never_reprompts_elevation_and_reconcil
         "frozen PID that failed to terminate stays tracked"
     );
 }
+
+#[test]
+fn test_atomic_remediation_excludes_exe_shells_and_normalized_dot_interpreter_paths() {
+    let dir = test_tempdir();
+    let bash_exe = dir.path().join("bash.exe");
+    let sh_exe = dir.path().join("sh.exe");
+    let zsh_exe = dir.path().join("zsh.exe");
+    let javaw = dir.path().join("javaw");
+    let python_exe = dir.path().join("python.exe");
+    let python_dot_trick = python_exe.join(".");
+
+    for path in [&bash_exe, &sh_exe, &zsh_exe, &javaw, &python_exe] {
+        fs::write(path, b"synthetic-interpreter-stub").expect("write interpreter stub");
+    }
+
+    let processes = vec![
+        sample_process(9000, Some(500), "bash.exe", Some(bash_exe.clone())),
+        sample_process(9001, Some(500), "bash.exe", Some(bash_exe.clone())),
+        sample_process(9010, Some(500), "sh.exe", Some(sh_exe.clone())),
+        sample_process(9011, Some(500), "sh.exe", Some(sh_exe.clone())),
+        sample_process(9020, Some(500), "zsh.exe", Some(zsh_exe.clone())),
+        sample_process(9030, Some(500), "javaw", Some(javaw.clone())),
+        sample_process(
+            9040,
+            Some(500),
+            "python.exe",
+            Some(python_dot_trick.clone()),
+        ),
+        sample_process(9041, Some(500), "python.exe", Some(python_exe.clone())),
+    ];
+
+    let startups = vec![
+        sample_startup("run:bash", "GitBashTask", &bash_exe, true),
+        sample_startup("run:sh", "ShellTask", &sh_exe, true),
+        sample_startup("run:py", "PythonTask", &python_exe, true),
+    ];
+
+    for (root_pid, label) in [
+        (9000_u32, "bash.exe"),
+        (9010, "sh.exe"),
+        (9020, "zsh.exe"),
+        (9030, "javaw"),
+        (9040, "python.exe/."),
+    ] {
+        let plan = build_atomic_remediation_plan(root_pid, &processes, &startups)
+            .unwrap_or_else(|e| panic!("plan for {label} failed: {e}"));
+        let pids: Vec<u32> = plan.process_tree.iter().map(|t| t.pid).collect();
+        assert_eq!(
+            pids,
+            vec![root_pid],
+            "interpreter {label} must not pull in unrelated sibling processes"
+        );
+        assert!(
+            plan.binaries_to_quarantine.is_empty(),
+            "interpreter {label} must never be queued for quarantine: {:?}",
+            plan.binaries_to_quarantine
+        );
+        assert!(
+            plan.matching_startup_entries.is_empty(),
+            "interpreter {label} must not match unrelated startup entries"
+        );
+    }
+
+    // Defense-in-depth in Step 3: hand-crafted plan containing `bash.exe`, `sh.exe`, and
+    // `python.exe/.` must refuse to quarantine all of them and keep them intact on disk.
+    let hand_crafted = AtomicRemediationPlan {
+        root_pid: 9000,
+        process_tree: vec![AtomicRemediationTarget {
+            pid: 9000,
+            name: "bash.exe".to_string(),
+            exe_path: Some(bash_exe.clone()),
+        }],
+        matching_startup_entries: Vec::new(),
+        binaries_to_quarantine: vec![bash_exe.clone(), sh_exe.clone(), python_dot_trick],
+    };
+    let bundle = MockPlatform::new().into_bundle();
+    let store = LocalStore::open(&dir.path().join("krait.db")).expect("open store");
+    let vault =
+        QuarantineVault::open(&dir.path().join("vault"), bundle.secrets.clone()).expect("vault");
+
+    let report = execute_atomic_remediation(&hand_crafted, &bundle, None, &vault, &store)
+        .expect("execute hand-crafted interpreter plan");
+    assert!(report.quarantined_ids.is_empty());
+    assert_eq!(report.warnings.len(), 3);
+    assert!(bash_exe.exists(), "bash.exe must remain untouched");
+    assert!(sh_exe.exists(), "sh.exe must remain untouched");
+    assert!(python_exe.exists(), "python.exe must remain untouched");
+}

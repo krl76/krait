@@ -798,3 +798,88 @@ fn test_linux_applications_and_macos_non_apple_preferences_are_protected() {
         vec![real_orphan_dir.as_path(), real_orphan_plist.as_path()]
     );
 }
+
+#[test]
+fn test_run_app_does_not_match_registry_startup_entries_and_trailing_dot_roots_classify() {
+    let tmp = make_tempdir();
+    let preferences = tmp.path().join("Library").join("Preferences");
+    let caches = tmp.path().join("Library").join("Caches");
+    fs::create_dir_all(&preferences).unwrap_or_else(|e| panic!("mkdir preferences failed: {e}"));
+    fs::create_dir_all(&caches).unwrap_or_else(|e| panic!("mkdir caches failed: {e}"));
+
+    let orphan_plist = preferences.join("com.example.gone.plist");
+    let app_plist = preferences.join("com.example.runonce.plist");
+    let app_cache = caches.join("com.example.runonce");
+    write_sized_file(&orphan_plist, 400);
+    write_sized_file(&app_plist, 300);
+    write_sized_file(&app_cache.join("data.cache"), 700);
+
+    // Passing roots with trailing `/.` must still classify Preferences and Caches via canonical_root.
+    let prefs_dot = preferences.join(".");
+    let caches_dot = caches.join(".");
+
+    let run_app = make_app("app-run", "Run", None, None, None);
+    let runonce_app = make_app(
+        "app-runonce",
+        "RunOnce",
+        None,
+        None,
+        Some("com.example.runonce"),
+    );
+
+    let unrelated_startup = vec![
+        make_startup(
+            "st-unrelated-hkcu",
+            "UnrelatedCloudSync",
+            r#""C:\Apps\CloudSync\sync.exe""#,
+            Some(r"C:\Apps\CloudSync\sync.exe"),
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+        ),
+        make_startup(
+            "st-unrelated-hklm",
+            "UnrelatedHardwareAgent",
+            r#""C:\Apps\HwAgent\agent.exe""#,
+            Some(r"C:\Apps\HwAgent\agent.exe"),
+            r"hklm\Software\Microsoft\Windows\CurrentVersion\RunOnce",
+        ),
+    ];
+
+    let run_footprint =
+        inspect_app_footprint(&run_app, &[], &unrelated_startup, &[]).expect("footprint Run");
+    assert!(
+        run_footprint.startup_entries.is_empty(),
+        "app named 'Run' must NOT match unrelated HKCU\\...\\Run startup entries: {:?}",
+        run_footprint.startup_entries
+    );
+
+    let runonce_footprint = inspect_app_footprint(
+        &runonce_app,
+        &[prefs_dot.clone(), caches_dot.clone()],
+        &unrelated_startup,
+        &[],
+    )
+    .expect("footprint RunOnce");
+    assert!(
+        runonce_footprint.startup_entries.is_empty(),
+        "app named 'RunOnce' must NOT match unrelated HKLM\\...\\RunOnce startup entries: {:?}",
+        runonce_footprint.startup_entries
+    );
+    assert_eq!(runonce_footprint.data_items.len(), 2);
+    assert_eq!(runonce_footprint.data_items[0].kind, LeftoverKind::AppCache);
+    assert_eq!(
+        runonce_footprint.data_items[1].kind,
+        LeftoverKind::AppConfig
+    );
+
+    let orphan_report = scan_orphaned_leftovers(
+        std::slice::from_ref(&runonce_app),
+        &[prefs_dot, caches_dot],
+        &[],
+    )
+    .expect("scan_orphaned_leftovers with trailing dot roots");
+    assert_eq!(orphan_report.orphaned_items.len(), 1);
+    assert_eq!(
+        orphan_report.orphaned_items[0].app_name,
+        "com.example.gone.plist"
+    );
+}

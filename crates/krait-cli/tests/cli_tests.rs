@@ -1735,3 +1735,76 @@ fn test_cli_netwatch_audit_network_privacy_and_leftovers_json() {
         "localized leftovers preview runs must never delete files"
     );
 }
+
+#[test]
+fn test_cli_daemon_stop_waits_for_daemon_ipc_exit() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use krait_ipc::client::IpcClient;
+    use krait_ipc::protocol::{IpcRequest, IpcResponse};
+    use krait_ipc::server::{IpcHandler, IpcServer};
+    use krait_ipc::transport::default_ipc_endpoint;
+
+    struct ShutdownRecordingHandler {
+        shutdown_received: Arc<AtomicBool>,
+    }
+
+    impl IpcHandler for ShutdownRecordingHandler {
+        fn handle(&self, req: IpcRequest) -> IpcResponse {
+            if matches!(req, IpcRequest::Shutdown) {
+                self.shutdown_received.store(true, Ordering::SeqCst);
+            }
+            IpcResponse::Ack
+        }
+    }
+
+    let dir = test_tempdir();
+    let endpoint = default_ipc_endpoint(dir.path());
+    let server = IpcServer::bind(&endpoint).expect("bind mock daemon IPC server");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_received = Arc::new(AtomicBool::new(false));
+    let handler = Arc::new(ShutdownRecordingHandler {
+        shutdown_received: Arc::clone(&shutdown_received),
+    });
+    let server_shutdown = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        server
+            .serve_until_shutdown(handler, server_shutdown)
+            .expect("serve mock daemon IPC")
+    });
+
+    let bin = env!("CARGO_BIN_EXE_krait");
+    let out = Command::new(bin)
+        .env("KRAIT_DATA_DIR", dir.path())
+        .args(["daemon", "stop", "--endpoint", &endpoint, "--json"])
+        .output()
+        .expect("run krait daemon stop --json");
+    assert!(
+        out.status.success(),
+        "daemon stop stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid daemon stop JSON");
+    assert_eq!(parsed.get("stopped").and_then(Value::as_bool), Some(true));
+    assert!(
+        shutdown_received.load(Ordering::SeqCst),
+        "krait daemon stop must deliver IpcRequest::Shutdown"
+    );
+    assert!(
+        IpcClient::new(endpoint.clone())
+            .with_timeout(Duration::from_millis(200))
+            .call(&IpcRequest::Ping)
+            .is_err(),
+        "daemon endpoint must be unreachable once krait daemon stop returns"
+    );
+
+    handle.join().expect("mock daemon server exited cleanly");
+
+    // Rebinding the same endpoint immediately after `krait daemon stop` must succeed cleanly.
+    let rebound = IpcServer::bind(&endpoint).expect("rebind endpoint after daemon stop");
+    drop(rebound);
+}
