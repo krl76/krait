@@ -2788,8 +2788,10 @@ dependencies = [
 name = "krait-telemetry"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "krait-common",
  "krait-platform",
+ "sha2 0.11.3",
 ]
 
 [[package]]
