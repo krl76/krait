@@ -1708,11 +1708,10 @@ fn sync_privacy_watchers_unlocked(
                     let seq = privacy_backend.clipboard_sequence_number();
                     let unchanged =
                         matches!((seq, last_seq), (Some(cur), Some(prev)) if cur == prev);
-                    if !unchanged {
+                    if !unchanged && let Ok(text) = privacy_backend.read_clipboard_text_transient()
+                    {
                         last_seq = seq;
-                        if let Ok(text) = privacy_backend.read_clipboard_text_transient()
-                            && let Some(alert) = detector.observe_owned(text, unix_now_ms())
-                        {
+                        if let Some(alert) = detector.observe_owned(text, unix_now_ms()) {
                             if let Ok(mut buf) = alerts_buf.lock() {
                                 buf.push_clipper(alert.clone());
                             }

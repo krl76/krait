@@ -3786,7 +3786,7 @@ impl PrivacyBackend for WindowsPrivacyBackend {
         let _lock_guard = GlobalLockGuard(hglobal);
 
         let max_units = (byte_size / 2).min(MAX_CLIPBOARD_TRANSIENT_BYTES);
-        let mut units = Zeroizing::new(Vec::with_capacity(max_units.min(1024)));
+        let mut units = Zeroizing::new(Vec::with_capacity(max_units));
         let base = locked_ptr.cast::<u16>();
         for idx in 0..max_units {
             // SAFETY: `idx < byte_size / 2`, so `base.add(idx)` lies within the locked allocation.

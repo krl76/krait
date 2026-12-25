@@ -2402,16 +2402,24 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
             }
         }
         DaemonCommand::Install => {
-            // If a user-session kraitd is running on the user endpoint, shut it down cleanly
-            // and wait for it to exit before installing SystemService. Never shut down an
-            // existing SystemService before elevation.
-            let session_client =
-                IpcClient::new(session_endpoint.clone()).with_timeout(Duration::from_secs(2));
-            if let Ok(IpcResponse::Pong { status }) = session_client.call(&IpcRequest::Ping)
-                && status.mode == DaemonMode::Session
-            {
-                let _ = session_client.call(&IpcRequest::Shutdown);
-                wait_for_daemon_exit(&session_endpoint);
+            // Only stop an active Session daemon BEFORE elevation if it shares the exact same
+            // endpoint as SystemService; otherwise shut it down cleanly AFTER elevation succeeds
+            // so cancelling UAC/pkexec/osascript never kills an active Session Guard.
+            let sys_endpoint = krait_ipc::transport::system_service_ipc_endpoint();
+            let same_endpoint = session_endpoint == sys_endpoint;
+            let stop_session_if_running = || {
+                let session_client =
+                    IpcClient::new(session_endpoint.clone()).with_timeout(Duration::from_secs(2));
+                if let Ok(IpcResponse::Pong { status }) = session_client.call(&IpcRequest::Ping)
+                    && status.mode == DaemonMode::Session
+                {
+                    let _ = session_client.call(&IpcRequest::Shutdown);
+                    wait_for_daemon_exit(&session_endpoint);
+                }
+            };
+
+            if same_endpoint {
+                stop_session_if_running();
             }
 
             if platform.permissions.is_elevated() {
@@ -2432,6 +2440,11 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
                     .context("failed to install kraitd service via krait-elevate")?;
                 handle_service_elevated_response(resp)?;
             }
+
+            if !same_endpoint {
+                stop_session_if_running();
+            }
+
             persist_guard_settings(&data_dir, Some(DaemonMode::SystemService), None)?;
             let status = query_daemon_status(&data_dir, &endpoints, &platform)?;
             if json {

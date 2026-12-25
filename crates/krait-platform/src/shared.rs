@@ -432,7 +432,7 @@ pub fn read_command_stdout_bounded(
     let Ok(reader) = thread::Builder::new()
         .name("krait-cmd-stdout".to_string())
         .spawn(move || {
-            let mut buf = Zeroizing::new(Vec::with_capacity(max_bytes.min(4096)));
+            let mut buf = Zeroizing::new(Vec::with_capacity(max_bytes.min(64 * 1024)));
             let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
             let _ = tx.send(buf);
         })
