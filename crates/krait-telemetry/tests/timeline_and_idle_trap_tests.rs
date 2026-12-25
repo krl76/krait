@@ -826,3 +826,404 @@ fn test_idle_trap_gpu_evasion_and_stale_window_expiry() {
         "update_settings to FocusGame must clear previously armed candidates"
     );
 }
+
+#[test]
+fn test_idle_trap_missing_gpu_telemetry_on_active_return_does_not_false_positive() {
+    let mut correlator = IdleTrapCorrelator::new(GuardSettings::default());
+    let gpu_workload = make_proc(9400, "render_gpu.exe", None, 18.0, 500 * MIB, 0);
+
+    // Arm GPU-only workload while idle.
+    assert!(
+        correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 10_000,
+                    user_idle_secs: 130,
+                    gpu_utilization_percent: Some(85.0),
+                    processes: vec![gpu_workload.clone()],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+    assert!(
+        correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 10_012,
+                    user_idle_secs: 142,
+                    gpu_utilization_percent: Some(86.0),
+                    processes: vec![gpu_workload.clone()],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+
+    // User returns, process is still running, but GPU query transiently fails (`None`).
+    let findings = correlator.observe(
+        &IdleObservation {
+            now_unix_secs: 10_014,
+            user_idle_secs: 0,
+            gpu_utilization_percent: None,
+            processes: vec![gpu_workload],
+        },
+        |_| Vec::new(),
+    );
+    assert!(
+        findings.is_empty(),
+        "transient missing GPU telemetry (None) must not falsely flag a live GPU workload"
+    );
+}
+
+#[test]
+fn test_idle_trap_gpu_only_cpu_dip_while_gpu_stays_high_does_not_trigger() {
+    let mut correlator = IdleTrapCorrelator::new(GuardSettings::default());
+    let gpu_workload = make_proc(9401, "cuda_train.exe", None, 20.0, 600 * MIB, 0);
+
+    assert!(
+        correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 11_000,
+                    user_idle_secs: 130,
+                    gpu_utilization_percent: Some(90.0),
+                    processes: vec![gpu_workload.clone()],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+    assert!(
+        correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 11_012,
+                    user_idle_secs: 142,
+                    gpu_utilization_percent: Some(92.0),
+                    processes: vec![gpu_workload],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+
+    // CPU dips from 20% to 2% (>70% CPU dip), but GPU stays high at 88%.
+    let findings = correlator.observe(
+        &IdleObservation {
+            now_unix_secs: 11_014,
+            user_idle_secs: 0,
+            gpu_utilization_percent: Some(88.0),
+            processes: vec![make_proc(9401, "cuda_train.exe", None, 2.0, 600 * MIB, 0)],
+        },
+        |_| Vec::new(),
+    );
+    assert!(
+        findings.is_empty(),
+        "minor CPU dip on a GPU-only candidate while GPU remains high must not emit a finding"
+    );
+}
+
+#[test]
+fn test_idle_trap_dual_cpu_gpu_evidence_accuracy_and_raised_threshold_vanish() {
+    // Case A: Dual-hot candidate where ONLY GPU drops while CPU stays high.
+    let mut correlator = IdleTrapCorrelator::new(GuardSettings::default());
+    let dual_proc = make_proc(9402, "dual_miner.exe", None, 84.0, 500 * MIB, 0);
+
+    assert!(
+        correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 12_000,
+                    user_idle_secs: 130,
+                    gpu_utilization_percent: Some(86.0),
+                    processes: vec![dual_proc.clone()],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+    assert!(
+        correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 12_012,
+                    user_idle_secs: 142,
+                    gpu_utilization_percent: Some(88.0),
+                    processes: vec![dual_proc],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+
+    let gpu_only_drop = correlator.observe(
+        &IdleObservation {
+            now_unix_secs: 12_014,
+            user_idle_secs: 0,
+            gpu_utilization_percent: Some(2.0),
+            processes: vec![make_proc(9402, "dual_miner.exe", None, 80.0, 500 * MIB, 0)],
+        },
+        |_| Vec::new(),
+    );
+    assert_eq!(gpu_only_drop.len(), 1);
+    let f_gpu = &gpu_only_drop[0];
+    assert_eq!(f_gpu.verdict, VerdictKind::Malicious);
+    assert_eq!(f_gpu.score, 65);
+    assert!(
+        !f_gpu
+            .evidence
+            .iter()
+            .any(|e| e.summary.key == "evidence.idle_trap_evasion"),
+        "must not emit CPU evasion evidence when CPU remained at 80%"
+    );
+    let gpu_ev = f_gpu
+        .evidence
+        .iter()
+        .find(|e| e.summary.key == "evidence.idle_trap_gpu_evasion")
+        .unwrap_or_else(|| panic!("missing GPU evasion evidence: {:?}", f_gpu.evidence));
+    assert_eq!(gpu_ev.layer, DetectionLayer::IdleTrap);
+    assert_eq!(gpu_ev.weight, 65);
+
+    // Case B: Dual-hot candidate where ONLY CPU drops while GPU stays high.
+    let dual_proc_b = make_proc(9403, "dual_cpu_drop.exe", None, 85.0, 500 * MIB, 0);
+    assert!(
+        correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 13_000,
+                    user_idle_secs: 130,
+                    gpu_utilization_percent: Some(84.0),
+                    processes: vec![dual_proc_b.clone()],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+    assert!(
+        correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 13_012,
+                    user_idle_secs: 142,
+                    gpu_utilization_percent: Some(86.0),
+                    processes: vec![dual_proc_b],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+    let cpu_only_drop = correlator.observe(
+        &IdleObservation {
+            now_unix_secs: 13_014,
+            user_idle_secs: 0,
+            gpu_utilization_percent: Some(82.0),
+            processes: vec![make_proc(
+                9403,
+                "dual_cpu_drop.exe",
+                None,
+                4.0,
+                500 * MIB,
+                0,
+            )],
+        },
+        |_| Vec::new(),
+    );
+    assert_eq!(cpu_only_drop.len(), 1);
+    let f_cpu = &cpu_only_drop[0];
+    assert_eq!(f_cpu.verdict, VerdictKind::Malicious);
+    assert_eq!(f_cpu.score, 65);
+    assert!(
+        !f_cpu
+            .evidence
+            .iter()
+            .any(|e| e.summary.key == "evidence.idle_trap_gpu_evasion"),
+        "must not emit GPU evasion evidence when GPU stayed at 82%"
+    );
+    assert!(
+        f_cpu
+            .evidence
+            .iter()
+            .any(|e| e.summary.key == "evidence.idle_trap_evasion" && e.weight == 65)
+    );
+
+    // Case C: Thresholds raised after arming, then armed process vanishes on user input.
+    let mut raised_correlator = IdleTrapCorrelator::new(GuardSettings::default());
+    let armed_proc = make_proc(9404, "raised_vanish.exe", None, 70.0, 200 * MIB, 0);
+    assert!(
+        raised_correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 14_000,
+                    user_idle_secs: 130,
+                    gpu_utilization_percent: None,
+                    processes: vec![armed_proc.clone()],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+    assert!(
+        raised_correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 14_012,
+                    user_idle_secs: 142,
+                    gpu_utilization_percent: None,
+                    processes: vec![armed_proc],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+    raised_correlator.update_settings(GuardSettings {
+        idle_cpu_threshold: 95.0,
+        idle_gpu_threshold: 95.0,
+        ..GuardSettings::default()
+    });
+    let vanished_after_raise = raised_correlator.observe(
+        &IdleObservation {
+            now_unix_secs: 14_014,
+            user_idle_secs: 0,
+            gpu_utilization_percent: None,
+            processes: Vec::new(),
+        },
+        |_| Vec::new(),
+    );
+    assert_eq!(vanished_after_raise.len(), 1);
+    let f_vanish = &vanished_after_raise[0];
+    assert_eq!(f_vanish.verdict, VerdictKind::Malicious);
+    assert!(f_vanish.score >= 65);
+    assert!(
+        f_vanish
+            .evidence
+            .iter()
+            .any(|e| e.layer == DetectionLayer::IdleTrap && e.weight == 65),
+        "every emitted finding must carry a +65 IdleTrap evidence item"
+    );
+}
+
+#[test]
+fn test_idle_trap_detects_pid_reuse_on_active_return_as_vanished() {
+    // Subcase 1: Armed miner exits and OS reuses the exact same PID for a different process name.
+    let mut correlator = IdleTrapCorrelator::new(GuardSettings::default());
+    let miner = make_proc(
+        9500,
+        "stealth_miner.exe",
+        Some(PathBuf::from(
+            r"C:\Users\alice\AppData\Local\stealth_miner.exe",
+        )),
+        85.0,
+        256 * MIB,
+        0,
+    );
+    assert!(
+        correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 15_000,
+                    user_idle_secs: 130,
+                    gpu_utilization_percent: None,
+                    processes: vec![miner.clone()],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+    assert!(
+        correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 15_012,
+                    user_idle_secs: 142,
+                    gpu_utilization_percent: None,
+                    processes: vec![miner],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+
+    // Same PID 9500 is now occupied by a completely different process running at 70% CPU.
+    let findings = correlator.observe(
+        &IdleObservation {
+            now_unix_secs: 15_014,
+            user_idle_secs: 0,
+            gpu_utilization_percent: None,
+            processes: vec![make_proc(
+                9500,
+                "notepad.exe",
+                Some(PathBuf::from(r"C:\Windows\System32\notepad.exe")),
+                70.0,
+                64 * MIB,
+                0,
+            )],
+        },
+        |_| Vec::new(),
+    );
+    assert_eq!(findings.len(), 1);
+    let f1 = &findings[0];
+    assert_eq!(f1.pid, 9500);
+    assert_eq!(f1.process_name, "stealth_miner.exe");
+    assert!((f1.post_input_cpu_percent - 0.0).abs() < 0.01);
+    assert!((f1.drop_percent - 100.0).abs() < 0.01);
+    assert_eq!(f1.verdict, VerdictKind::Malicious);
+
+    // Subcase 2: Same PID and same process name, but different executable path -> also PID reuse.
+    let miner_b = make_proc(
+        9501,
+        "worker.exe",
+        Some(PathBuf::from(r"C:\Users\alice\Downloads\worker.exe")),
+        82.0,
+        200 * MIB,
+        0,
+    );
+    assert!(
+        correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 16_000,
+                    user_idle_secs: 130,
+                    gpu_utilization_percent: None,
+                    processes: vec![miner_b.clone()],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+    assert!(
+        correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 16_012,
+                    user_idle_secs: 142,
+                    gpu_utilization_percent: None,
+                    processes: vec![miner_b],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+
+    let findings_b = correlator.observe(
+        &IdleObservation {
+            now_unix_secs: 16_013,
+            user_idle_secs: 0,
+            gpu_utilization_percent: None,
+            processes: vec![make_proc(
+                9501,
+                "worker.exe",
+                Some(PathBuf::from(r"C:\Program Files\LegitApp\worker.exe")),
+                75.0,
+                100 * MIB,
+                0,
+            )],
+        },
+        |_| Vec::new(),
+    );
+    assert_eq!(findings_b.len(), 1);
+    assert_eq!(findings_b[0].pid, 9501);
+    assert!((findings_b[0].post_input_cpu_percent - 0.0).abs() < 0.01);
+    assert!((findings_b[0].drop_percent - 100.0).abs() < 0.01);
+    assert_eq!(findings_b[0].verdict, VerdictKind::Malicious);
+}

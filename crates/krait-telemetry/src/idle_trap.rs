@@ -194,7 +194,7 @@ impl IdleTrapCorrelator {
 
             if proc_info.is_protected
                 || validate_controllable_process(proc_info.pid, &proc_info.name).is_err()
-                || !cand.process_name.eq_ignore_ascii_case(&proc_info.name)
+                || !matches_candidate_identity(cand, proc_info)
             {
                 to_remove.push(pid);
                 continue;
@@ -339,31 +339,33 @@ impl IdleTrapCorrelator {
             }
 
             let latency_secs = u64::try_from(latency_i64).unwrap_or(0);
-            let live_proc = live_by_pid.get(&pid).copied();
+            let live_proc = live_by_pid
+                .get(&pid)
+                .copied()
+                .filter(|proc_info| matches_candidate_identity(cand, proc_info));
             let vanished = live_proc.is_none();
             let post_cpu = live_proc.map_or(0.0, |p| sanitize_non_negative_f32(p.cpu_percent));
 
-            let cpu_evaded = vanished
-                || (cand.peak_cpu_percent > 0.0
-                    && post_cpu <= cand.peak_cpu_percent * EVASION_POST_CPU_RATIO);
+            let cpu_qualified = cand.peak_cpu_percent >= cpu_threshold;
+            let cpu_evaded = !vanished
+                && cpu_qualified
+                && cand.peak_cpu_percent > 0.0
+                && post_cpu <= cand.peak_cpu_percent * EVASION_POST_CPU_RATIO;
 
             let gpu_drop_percent = match (cand.peak_gpu_percent, sys_gpu) {
                 (Some(peak_g), Some(curr_g)) if peak_g > 0.0 => {
                     (((peak_g - curr_g) / peak_g) * 100.0).clamp(0.0, 100.0)
                 }
-                (Some(peak_g), None) if peak_g > 0.0 => 100.0,
                 _ => 0.0,
             };
-            let gpu_evaded = cand.triggered_by_gpu
+            let gpu_evaded = !vanished
+                && cand.triggered_by_gpu
                 && cand.peak_gpu_percent.is_some_and(|peak_g| {
                     peak_g >= gpu_threshold
-                        && match sys_gpu {
-                            Some(curr_g) => curr_g <= peak_g * EVASION_POST_CPU_RATIO,
-                            None => true,
-                        }
+                        && sys_gpu.is_some_and(|curr_g| curr_g <= peak_g * EVASION_POST_CPU_RATIO)
                 });
 
-            if !cpu_evaded && !gpu_evaded {
+            if !vanished && !cpu_evaded && !gpu_evaded {
                 continue;
             }
 
@@ -375,10 +377,12 @@ impl IdleTrapCorrelator {
             } else {
                 0.0
             };
-            let drop_percent = if cpu_evaded {
+            let drop_percent = if vanished {
+                100.0
+            } else if cpu_evaded {
                 cpu_drop_percent
             } else {
-                gpu_drop_percent.max(cpu_drop_percent)
+                gpu_drop_percent
             };
 
             findings.push(build_finding(
@@ -386,9 +390,11 @@ impl IdleTrapCorrelator {
                 obs.now_unix_secs,
                 post_cpu,
                 drop_percent,
+                cpu_drop_percent,
                 latency_secs,
                 cpu_threshold,
-                gpu_threshold,
+                cpu_evaded,
+                gpu_evaded,
                 vanished,
             ));
             to_remove.push(pid);
@@ -452,9 +458,11 @@ fn build_finding(
     detected_unix_secs: i64,
     post_input_cpu_percent: f32,
     drop_percent: f32,
+    cpu_drop_percent: f32,
     drop_latency_secs: u64,
     cpu_threshold: f32,
-    gpu_threshold: f32,
+    cpu_evaded: bool,
+    gpu_evaded: bool,
     vanished: bool,
 ) -> IdleTrapFinding {
     let forensic = cand.forensic.as_ref();
@@ -467,16 +475,19 @@ fn build_finding(
     let ram_matches = forensic.map_or_else(Vec::new, |f| f.ram_matches.clone());
 
     let mut evidence: Vec<EvidenceItem> = Vec::new();
-    let cpu_primary = cand.peak_cpu_percent >= cpu_threshold || !cand.triggered_by_gpu;
+    let emit_gpu_evidence =
+        cand.peak_gpu_percent.is_some() && (gpu_evaded || (vanished && cand.triggered_by_gpu));
+    let emit_cpu_evidence =
+        cpu_evaded || (vanished && (cand.peak_cpu_percent >= cpu_threshold || !emit_gpu_evidence));
 
-    if cpu_primary {
+    if emit_cpu_evidence {
         evidence.push(EvidenceItem {
             layer: DetectionLayer::IdleTrap,
             weight: IDLE_TRAP_PRIMARY_WEIGHT,
             summary: LocalizedText::new("evidence.idle_trap_evasion")
                 .with_param("peak_cpu", format!("{:.1}", cand.peak_cpu_percent))
                 .with_param("idle_secs", cand.last_idle_secs.to_string())
-                .with_param("drop_percent", format!("{drop_percent:.1}"))
+                .with_param("drop_percent", format!("{cpu_drop_percent:.1}"))
                 .with_param("latency_secs", drop_latency_secs.to_string()),
             technical_detail: format!(
                 "pid={} name={} peak_cpu={:.1}% post_cpu={:.1}% drop={:.1}% latency={}s vanished={}",
@@ -484,17 +495,15 @@ fn build_finding(
                 cand.process_name,
                 cand.peak_cpu_percent,
                 post_input_cpu_percent,
-                drop_percent,
+                cpu_drop_percent,
                 drop_latency_secs,
                 vanished
             ),
         });
     }
 
-    if let Some(peak_gpu) = cand.peak_gpu_percent
-        && peak_gpu >= gpu_threshold
-    {
-        let weight = if cpu_primary {
+    if emit_gpu_evidence && let Some(peak_gpu) = cand.peak_gpu_percent {
+        let weight = if emit_cpu_evidence {
             IDLE_TRAP_SECONDARY_GPU_WEIGHT
         } else {
             IDLE_TRAP_PRIMARY_WEIGHT
@@ -506,8 +515,13 @@ fn build_finding(
                 .with_param("peak_gpu", format!("{peak_gpu:.1}"))
                 .with_param("idle_secs", cand.last_idle_secs.to_string()),
             technical_detail: format!(
-                "pid={} name={} peak_gpu={:.1}% idle_secs={} latency={}s",
-                cand.pid, cand.process_name, peak_gpu, cand.last_idle_secs, drop_latency_secs
+                "pid={} name={} peak_gpu={:.1}% idle_secs={} latency={}s vanished={}",
+                cand.pid,
+                cand.process_name,
+                peak_gpu,
+                cand.last_idle_secs,
+                drop_latency_secs,
+                vanished
             ),
         });
     }
@@ -638,6 +652,32 @@ fn is_temp_or_downloads_path(path: &Path) -> bool {
     segments
         .windows(2)
         .any(|pair| matches!(pair, ["dev", "shm"]))
+}
+
+fn matches_candidate_identity(cand: &Candidate, proc_info: &ProcessInfo) -> bool {
+    if !cand.process_name.eq_ignore_ascii_case(&proc_info.name) {
+        return false;
+    }
+    match (cand.exe_path.as_deref(), proc_info.exe_path.as_deref()) {
+        (Some(cand_exe), Some(live_exe)) => {
+            normalize_exe_identity(cand_exe) == normalize_exe_identity(live_exe)
+        }
+        _ => true,
+    }
+}
+
+fn normalize_exe_identity(path: &Path) -> String {
+    let normalized = path
+        .to_string_lossy()
+        .trim()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        normalized
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn index_live_processes(processes: &[ProcessInfo]) -> HashMap<u32, &ProcessInfo> {
