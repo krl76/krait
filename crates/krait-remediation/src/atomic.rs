@@ -81,6 +81,7 @@ pub fn build_atomic_remediation_plan(
         .exe_path
         .as_deref()
         .filter(|p| !p.as_os_str().is_empty())
+        .filter(|p| !is_generic_interpreter_binary(p))
         .filter(|p| validate_cleanable_path(p, &[]).is_ok())
         .map(normalize_path_key);
 
@@ -142,14 +143,14 @@ pub fn build_atomic_remediation_plan(
         }
     }
 
-    // Deduplicate cleanable non-protected binaries referenced by the collected process tree.
+    // Deduplicate cleanable non-protected, non-interpreter binaries referenced by the collected tree.
     let mut binary_keys: HashSet<String> = HashSet::new();
     let mut binaries_to_quarantine: Vec<PathBuf> = Vec::new();
     for target in &process_tree {
         let Some(exe) = target.exe_path.as_deref() else {
             continue;
         };
-        if exe.as_os_str().is_empty() {
+        if exe.as_os_str().is_empty() || is_generic_interpreter_binary(exe) {
             continue;
         }
         let Ok(validated) = validate_cleanable_path(exe, &[]) else {
@@ -199,8 +200,10 @@ pub fn build_atomic_remediation_plan(
 ///
 /// # Errors
 ///
-/// Returns [`KraitError::InvalidInput`] if `plan.process_tree` is empty or
-/// [`KraitError::SafetyViolation`] if any target in `plan.process_tree` is a critical OS process.
+/// Returns [`KraitError::InvalidInput`] if `plan.process_tree` is empty,
+/// [`KraitError::SafetyViolation`] if any target in `plan.process_tree` is a critical OS process,
+/// or [`KraitError::ElevationRequired`] if Step 1 (`FreezeTree`) requires elevation without a
+/// launcher (after rolling back any already-frozen PIDs).
 pub fn execute_atomic_remediation(
     plan: &AtomicRemediationPlan,
     platform: &PlatformBundle,
@@ -239,6 +242,8 @@ pub fn execute_atomic_remediation(
     let mut controller = ProcessController::new();
 
     // Step 1: Freeze the entire process + watchdog tree.
+    // If any process requires elevation and no launcher was supplied, roll back any PIDs already
+    // frozen during Step 1 and return `ElevationRequired` before Steps 2-5 mutate anything.
     steps_executed.push(AtomicRemediationStep::FreezeTree);
     for target in &unique_targets {
         match controller.control(
@@ -250,6 +255,10 @@ pub fn execute_atomic_remediation(
         ) {
             Ok(()) => frozen_pids.push(target.pid),
             Err(KraitError::NotFound(_)) => {}
+            Err(KraitError::ElevationRequired { action }) => {
+                let _ = controller.unfreeze_all(&*platform.processes, elev);
+                return Err(KraitError::ElevationRequired { action });
+            }
             Err(err) => {
                 warnings.push(step_warning("1", &err));
             }
@@ -283,6 +292,14 @@ pub fn execute_atomic_remediation(
     let mut seen_binaries: HashSet<String> = HashSet::new();
     let mut retry_after_terminate: Vec<(PathBuf, ThreatVerdict)> = Vec::new();
     for raw_binary in &plan.binaries_to_quarantine {
+        if is_generic_interpreter_binary(raw_binary) {
+            let err = KraitError::SafetyViolation {
+                reason: LocalizedText::new("safety.protected_path")
+                    .with_param("target", raw_binary.to_string_lossy()),
+            };
+            warnings.push(step_warning("3", &err));
+            continue;
+        }
         let validated = match validate_cleanable_path(raw_binary, &[]) {
             Ok(path) => path,
             Err(err) => {
@@ -409,6 +426,72 @@ fn is_windows_locked_binary_error(err: &KraitError) -> bool {
 
 #[cfg(not(windows))]
 const fn is_windows_locked_binary_error(_err: &KraitError) -> bool {
+    false
+}
+
+fn is_generic_interpreter_binary(path: &Path) -> bool {
+    const GENERIC_INTERPRETERS: &[&str] = &[
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+        "python",
+        "python3",
+        "python.exe",
+        "pythonw",
+        "pythonw.exe",
+        "node",
+        "node.exe",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "dash",
+        "ruby",
+        "ruby.exe",
+        "perl",
+        "perl.exe",
+        "java",
+        "java.exe",
+        "javaw.exe",
+        "dotnet",
+        "dotnet.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+    ];
+
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    let basename = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if basename.is_empty() {
+        return false;
+    }
+
+    if GENERIC_INTERPRETERS.contains(&basename.as_str()) {
+        return true;
+    }
+
+    // Match versioned interpreter binaries such as `python3.12`, `python3.12.exe`,
+    // `node20`, `ruby3.3`, `perl5.38`, or `pwsh7`, while still allowing malware names
+    // like `python_miner.exe` or `nodeminer.exe`.
+    let stem = basename.strip_suffix(".exe").unwrap_or(&basename);
+    for prefix in ["pythonw", "python", "node", "ruby", "perl", "pwsh"] {
+        if let Some(suffix) = stem.strip_prefix(prefix)
+            && !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+            && suffix.bytes().any(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+
     false
 }
 

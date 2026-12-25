@@ -650,3 +650,247 @@ fn test_atomic_remediation_windows_locked_binary_retries_after_terminate() {
         1
     );
 }
+
+#[test]
+fn test_atomic_remediation_plan_excludes_generic_interpreters_from_siblings_startup_and_quarantine()
+{
+    let dir = test_tempdir();
+    let user_python = dir.path().join("python.exe");
+    let homebrew_python312 = dir.path().join("python3.12");
+    let custom_child_binary = dir.path().join("dropped_miner_helper.bin");
+    fs::write(&user_python, b"synthetic-python-interpreter").expect("write python stub");
+    fs::write(&homebrew_python312, b"synthetic-python312-interpreter")
+        .expect("write python3.12 stub");
+    fs::write(&custom_child_binary, b"synthetic-custom-child-miner")
+        .expect("write custom child binary");
+
+    // Root is a user-installed `python.exe` running a malicious script, with one direct child
+    // running a custom binary and one direct child running `python.exe`, PLUS an unrelated
+    // sibling `python.exe` process and an unrelated enabled startup entry using `python.exe`.
+    let processes = vec![
+        sample_process(6000, Some(500), "python.exe", Some(user_python.clone())),
+        sample_process(6001, Some(6000), "python.exe", Some(user_python.clone())),
+        sample_process(
+            6002,
+            Some(6000),
+            "dropped_miner_helper.bin",
+            Some(custom_child_binary.clone()),
+        ),
+        // Unrelated sibling sharing the exact same user-profile python.exe binary:
+        sample_process(6099, Some(500), "python.exe", Some(user_python.clone())),
+        // Versioned Unix interpreter case:
+        sample_process(
+            6100,
+            Some(500),
+            "python3.12",
+            Some(homebrew_python312.clone()),
+        ),
+        sample_process(
+            6199,
+            Some(500),
+            "python3.12",
+            Some(homebrew_python312.clone()),
+        ),
+    ];
+
+    let unrelated_python_startup =
+        sample_startup("run:jupyter", "JupyterHelper", &user_python, true);
+    let custom_child_startup = sample_startup(
+        "run:dropped_miner",
+        "DroppedMiner",
+        &custom_child_binary,
+        true,
+    );
+
+    let plan = build_atomic_remediation_plan(
+        6000,
+        &processes,
+        &[unrelated_python_startup, custom_child_startup],
+    )
+    .expect("build plan for python root");
+
+    // Targeted root (6000) and its direct descendants (6001, 6002) are included,
+    // while unrelated sibling python.exe (6099) is strictly excluded.
+    let planned_pids: Vec<u32> = plan.process_tree.iter().map(|t| t.pid).collect();
+    assert_eq!(planned_pids, vec![6000, 6001, 6002]);
+    // Only the non-interpreter custom child binary is queued for quarantine, never python.exe.
+    assert_eq!(plan.binaries_to_quarantine, vec![custom_child_binary]);
+    // Only the startup entry matching the custom child binary is matched, never the python.exe entry.
+    assert_eq!(plan.matching_startup_entries.len(), 1);
+    assert_eq!(plan.matching_startup_entries[0].id, "run:dropped_miner");
+
+    // Versioned Unix interpreter (`python3.12`) also skips sibling sweep, startup, and quarantine.
+    let versioned_startup = sample_startup("run:py312", "Py312Task", &homebrew_python312, true);
+    let versioned_plan = build_atomic_remediation_plan(6100, &processes, &[versioned_startup])
+        .expect("build plan for python3.12 root");
+    let versioned_pids: Vec<u32> = versioned_plan.process_tree.iter().map(|t| t.pid).collect();
+    assert_eq!(versioned_pids, vec![6100]);
+    assert!(versioned_plan.binaries_to_quarantine.is_empty());
+    assert!(versioned_plan.matching_startup_entries.is_empty());
+
+    // Defense-in-depth: even a hand-crafted plan placing `python.exe` in `binaries_to_quarantine`
+    // must refuse to quarantine the interpreter binary and leave it intact on disk.
+    let hand_crafted = AtomicRemediationPlan {
+        root_pid: 6000,
+        process_tree: vec![AtomicRemediationTarget {
+            pid: 6000,
+            name: "python.exe".to_string(),
+            exe_path: Some(user_python.clone()),
+        }],
+        matching_startup_entries: Vec::new(),
+        binaries_to_quarantine: vec![user_python.clone()],
+    };
+    let bundle = MockPlatform::new().into_bundle();
+    let store = LocalStore::open(&dir.path().join("krait.db")).expect("open store");
+    let vault =
+        QuarantineVault::open(&dir.path().join("vault"), bundle.secrets.clone()).expect("vault");
+
+    let report = execute_atomic_remediation(&hand_crafted, &bundle, None, &vault, &store)
+        .expect("execute hand-crafted plan");
+    assert!(user_python.exists(), "python.exe must never be quarantined");
+    assert!(report.quarantined_ids.is_empty());
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(
+        report.warnings[0].params.get("step").map(String::as_str),
+        Some("3")
+    );
+}
+
+#[test]
+fn test_atomic_remediation_step1_elevation_required_rolls_back_frozen_pids_without_side_effects() {
+    struct Step1ElevationPlatform {
+        events: Arc<Mutex<Vec<String>>>,
+        elevated_pid: u32,
+    }
+
+    impl ProcessBackend for Step1ElevationPlatform {
+        fn list_processes(&self) -> KraitResult<Vec<ProcessInfo>> {
+            Ok(Vec::new())
+        }
+
+        fn apply_control(
+            &self,
+            pid: u32,
+            _name: &str,
+            action: ProcessControlAction,
+        ) -> KraitResult<()> {
+            if action == ProcessControlAction::Freeze && pid == self.elevated_pid {
+                if let Ok(mut ev) = self.events.lock() {
+                    ev.push(format!("freeze_elevation_required:{pid}"));
+                }
+                return Err(KraitError::ElevationRequired {
+                    action: "control_process".to_string(),
+                });
+            }
+            if let Ok(mut ev) = self.events.lock() {
+                ev.push(format!("{action:?}:{pid}"));
+            }
+            Ok(())
+        }
+
+        fn reveal_path(&self, _path: &Path) -> KraitResult<()> {
+            Ok(())
+        }
+    }
+
+    impl StartupBackend for Step1ElevationPlatform {
+        fn list_startup_entries(&self) -> KraitResult<Vec<StartupEntry>> {
+            Ok(Vec::new())
+        }
+
+        fn set_startup_enabled(&self, entry: &StartupEntry, enabled: bool) -> KraitResult<String> {
+            if let Ok(mut ev) = self.events.lock() {
+                ev.push(format!("startup:{}:{enabled}", entry.id));
+            }
+            Ok("{}".to_string())
+        }
+    }
+
+    impl TamperBackend for Step1ElevationPlatform {
+        fn audit_tampering(&self) -> KraitResult<Vec<TamperFinding>> {
+            if let Ok(mut ev) = self.events.lock() {
+                ev.push("tamper_audit".to_string());
+            }
+            Ok(Vec::new())
+        }
+
+        fn repair_tampering(
+            &self,
+            _kind: TamperKind,
+            target: &str,
+        ) -> KraitResult<TamperRepairResult> {
+            Ok(TamperRepairResult {
+                finding_id: target.to_string(),
+                repaired: false,
+                detail: LocalizedText::new("error.not_found"),
+            })
+        }
+    }
+
+    let dir = test_tempdir();
+    let binary_path = dir.path().join("watchdog_miner.bin");
+    fs::write(&binary_path, b"synthetic-watchdog-payload").expect("write watchdog binary");
+
+    let plan = AtomicRemediationPlan {
+        root_pid: 7000,
+        process_tree: vec![
+            AtomicRemediationTarget {
+                pid: 7000,
+                name: "miner_peer.exe".to_string(),
+                exe_path: Some(binary_path.clone()),
+            },
+            AtomicRemediationTarget {
+                pid: 7001,
+                name: "miner_elevated_watchdog.exe".to_string(),
+                exe_path: Some(binary_path.clone()),
+            },
+        ],
+        matching_startup_entries: vec![sample_startup("run:miner", "Miner", &binary_path, true)],
+        binaries_to_quarantine: vec![binary_path.clone()],
+    };
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let backend = Arc::new(Step1ElevationPlatform {
+        events: events.clone(),
+        elevated_pid: 7001,
+    });
+    let mut bundle = MockPlatform::new().into_bundle();
+    bundle.processes = backend.clone();
+    bundle.startup = backend.clone();
+    bundle.tamper = backend;
+
+    let store = LocalStore::open(&dir.path().join("krait.db")).expect("open store");
+    let vault =
+        QuarantineVault::open(&dir.path().join("vault"), bundle.secrets.clone()).expect("vault");
+
+    let err = execute_atomic_remediation(&plan, &bundle, None, &vault, &store)
+        .expect_err("Step 1 ElevationRequired must propagate to caller");
+    assert!(
+        matches!(err, KraitError::ElevationRequired { .. }),
+        "expected ElevationRequired, got {err:?}"
+    );
+
+    // PID 7000 was frozen, PID 7001 demanded elevation, PID 7000 was immediately unfrozen,
+    // and ZERO persistence/quarantine/terminate/tamper actions occurred.
+    assert_eq!(
+        *events.lock().expect("events lock"),
+        vec![
+            "Freeze:7000".to_string(),
+            "freeze_elevation_required:7001".to_string(),
+            "Unfreeze:7000".to_string(),
+        ]
+    );
+    assert!(binary_path.exists());
+    assert!(
+        store
+            .list_quarantine_entries()
+            .expect("list quarantine")
+            .is_empty()
+    );
+    assert!(
+        store
+            .take_startup_undo("run:miner")
+            .expect("startup undo")
+            .is_none()
+    );
+}
