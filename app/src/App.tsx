@@ -17,6 +17,7 @@ import type {
   AppSettings,
   NavSection,
   ThemeMode,
+  ThreatVerdict,
 } from "./types/krait";
 import { formatErrorDetail, isApiError } from "./utils/format";
 
@@ -57,6 +58,7 @@ export function App() {
   const [frozenExitError, setFrozenExitError] = useState<string | null>(null);
   const [frozenExitNeedsElevation, setFrozenExitNeedsElevation] =
     useState(false);
+  const [guardAlerts, setGuardAlerts] = useState<ThreatVerdict[]>([]);
 
   const committedSettingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
   const settingsSaveSeqRef = useRef(0);
@@ -94,6 +96,7 @@ export function App() {
       });
 
     let unlisten: (() => void) | undefined;
+    let unlistenGuardAlert: (() => void) | undefined;
     void kraitApi
       .onConfirmExitFrozen((payload) => {
         if (active && payload.pids.length > 0) {
@@ -111,9 +114,25 @@ export function App() {
       })
       .catch(() => {});
 
+    void kraitApi
+      .onGuardAlert((verdict) => {
+        if (active) {
+          setGuardAlerts((prev) => [verdict, ...prev].slice(0, 10));
+        }
+      })
+      .then((fn) => {
+        if (active) {
+          unlistenGuardAlert = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
       unlisten?.();
+      unlistenGuardAlert?.();
     };
   }, []);
 
@@ -174,7 +193,11 @@ export function App() {
 
   return (
     <div className="flex h-full min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <Sidebar active={activeSection} onSelect={setActiveSection} />
+      <Sidebar
+        active={activeSection}
+        onSelect={setActiveSection}
+        securityAlertCount={guardAlerts.length}
+      />
 
       <main className="flex-1 overflow-y-auto px-8 py-7">
         <div className="mx-auto max-w-5xl">
@@ -195,7 +218,15 @@ export function App() {
           {activeSection === "overview" ? (
             <OverviewPage onNavigate={setActiveSection} />
           ) : activeSection === "security" ? (
-            <SecurityPage />
+            <SecurityPage
+              guardAlerts={guardAlerts}
+              onClearGuardAlerts={() => setGuardAlerts([])}
+              onRemoveGuardAlertsForPath={(targetPath) =>
+                setGuardAlerts((prev) =>
+                  prev.filter((item) => item.target_path !== targetPath),
+                )
+              }
+            />
           ) : activeSection === "storage" ? (
             <StoragePage />
           ) : activeSection === "processes" ? (

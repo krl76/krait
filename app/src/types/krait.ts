@@ -240,6 +240,11 @@ export interface SecurityScanProgressPayload {
   totalFiles?: number;
 }
 
+export interface ProcessDeepScanReport {
+  findings: ThreatVerdict[];
+  ram_skipped_elevation_count: number;
+}
+
 export interface StartupEntry {
   id: string;
   name: string;

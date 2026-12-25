@@ -103,7 +103,17 @@ function primaryVerdictSummary(verdict: ThreatVerdict): string {
   return i18n.t(VERDICT_META[verdict.verdict].labelKey);
 }
 
-export function SecurityPage() {
+interface SecurityPageProps {
+  guardAlerts?: ThreatVerdict[];
+  onClearGuardAlerts?: () => void;
+  onRemoveGuardAlertsForPath?: (path: string) => void;
+}
+
+export function SecurityPage({
+  guardAlerts: managedGuardAlerts,
+  onClearGuardAlerts,
+  onRemoveGuardAlertsForPath,
+}: SecurityPageProps = {}) {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<SecurityTab>("scanner");
 
@@ -122,7 +132,9 @@ export function SecurityPage() {
   const [findings, setFindings] = useState<ThreatVerdict[]>([]);
   const [includeRam, setIncludeRam] = useState(false);
   const [ramElevationNeeded, setRamElevationNeeded] = useState(false);
-  const [guardAlerts, setGuardAlerts] = useState<ThreatVerdict[]>([]);
+  const [localGuardAlerts, setLocalGuardAlerts] = useState<ThreatVerdict[]>([]);
+  const alertsControlled = managedGuardAlerts !== undefined;
+  const guardAlerts = alertsControlled ? managedGuardAlerts : localGuardAlerts;
 
   const [cloudResults, setCloudResults] = useState<
     Record<string, CloudHashReport[]>
@@ -223,27 +235,29 @@ export function SecurityPage() {
       })
       .catch(() => {});
 
-    void kraitApi
-      .onGuardAlert((verdict) => {
-        if (active) {
-          setGuardAlerts((prev) => [verdict, ...prev].slice(0, 10));
-        }
-      })
-      .then((fn) => {
-        if (active) {
-          unlistenAlert = fn;
-        } else {
-          fn();
-        }
-      })
-      .catch(() => {});
+    if (!alertsControlled) {
+      void kraitApi
+        .onGuardAlert((verdict) => {
+          if (active) {
+            setLocalGuardAlerts((prev) => [verdict, ...prev].slice(0, 10));
+          }
+        })
+        .then((fn) => {
+          if (active) {
+            unlistenAlert = fn;
+          } else {
+            fn();
+          }
+        })
+        .catch(() => {});
+    }
 
     return () => {
       active = false;
       unlistenProgress?.();
       unlistenAlert?.();
     };
-  }, [loadAll]);
+  }, [alertsControlled, loadAll]);
 
   const handleSelectTab = (tab: SecurityTab) => {
     setActiveTab(tab);
@@ -296,17 +310,14 @@ export function SecurityPage() {
     setError(null);
     setNotice(null);
     try {
-      const results = await kraitApi.scanProcessesDeep(
+      const report = await kraitApi.scanProcessesDeep(
         ramEnabled,
         allowElevation,
       );
-      setFindings(results);
-      const skippedForElevation = results.some((item) =>
-        item.evidence.some(
-          (ev) => ev.summary.key === "evidence.process_ram_skipped_elevation",
-        ),
+      setFindings(report.findings);
+      setRamElevationNeeded(
+        report.ram_skipped_elevation_count > 0 && !allowElevation,
       );
-      setRamElevationNeeded(skippedForElevation && !allowElevation);
     } catch (err) {
       setError(
         t("security.scan_error", {
@@ -334,9 +345,13 @@ export function SecurityPage() {
       setFindings((prev) =>
         prev.filter((item) => item.target_path !== verdict.target_path),
       );
-      setGuardAlerts((prev) =>
-        prev.filter((item) => item.target_path !== verdict.target_path),
-      );
+      if (onRemoveGuardAlertsForPath) {
+        onRemoveGuardAlertsForPath(verdict.target_path);
+      } else {
+        setLocalGuardAlerts((prev) =>
+          prev.filter((item) => item.target_path !== verdict.target_path),
+        );
+      }
       setNotice(t("security.quarantined_notice", { name: verdict.target_name }));
     } catch (err) {
       setError(
@@ -773,7 +788,13 @@ export function SecurityPage() {
                 </h2>
                 <button
                   type="button"
-                  onClick={() => setGuardAlerts([])}
+                  onClick={() => {
+                    if (onClearGuardAlerts) {
+                      onClearGuardAlerts();
+                    } else {
+                      setLocalGuardAlerts([]);
+                    }
+                  }}
                   className="text-xs font-medium text-amber-900 underline hover:no-underline dark:text-amber-200"
                 >
                   {t("common.dismiss")}

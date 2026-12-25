@@ -21,6 +21,7 @@ use krait_common::security::{
 use krait_common::store::LocalStore;
 use krait_platform::traits::{ElevationLauncher, MemoryBackend, ProcessBackend, SignatureBackend};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::archives::{ArchiveLimits, inspect_archive_bytes, is_archive_bytes};
@@ -66,6 +67,13 @@ const UNIX_TRUSTED_DIRS: &[&str] = &[
     "/lib",
     "/usr/lib",
 ];
+
+/// Summary returned by deep process and optional RAM inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessDeepScanReport {
+    pub findings: Vec<ThreatVerdict>,
+    pub ram_skipped_elevation_count: u32,
+}
 
 /// Configurable limits and exclusions for [`SecurityScanner`].
 #[derive(Debug, Clone)]
@@ -355,9 +363,24 @@ impl SecurityScanner {
         include_ram: bool,
         elev: Option<&dyn ElevationLauncher>,
     ) -> KraitResult<Vec<ThreatVerdict>> {
+        Ok(self
+            .scan_processes_deep_report(procs, store, include_ram, elev)?
+            .findings)
+    }
+
+    /// Deeply inspects running processes and also counts clean-on-disk processes whose RAM
+    /// could not be scanned without elevation.
+    pub fn scan_processes_deep_report(
+        &self,
+        procs: &dyn ProcessBackend,
+        store: Option<&LocalStore>,
+        include_ram: bool,
+        elev: Option<&dyn ElevationLauncher>,
+    ) -> KraitResult<ProcessDeepScanReport> {
         let allowlist = AllowlistSnapshot::from_store(store)?;
         let processes = procs.list_processes()?;
         let mut findings = Vec::new();
+        let mut ram_skipped_elevation_count = 0_u32;
 
         for proc_info in processes {
             let mut evidence = Vec::new();
@@ -403,6 +426,7 @@ impl SecurityScanner {
                     elev,
                     &mut evidence,
                     &mut has_critical_yara,
+                    &mut ram_skipped_elevation_count,
                 );
             }
 
@@ -442,7 +466,10 @@ impl SecurityScanner {
                 ))
         });
 
-        Ok(findings)
+        Ok(ProcessDeepScanReport {
+            findings,
+            ram_skipped_elevation_count,
+        })
     }
 
     fn inspect_process_ram(
@@ -452,6 +479,7 @@ impl SecurityScanner {
         elev: Option<&dyn ElevationLauncher>,
         evidence: &mut Vec<EvidenceItem>,
         has_critical_yara: &mut bool,
+        ram_skipped_elevation_count: &mut u32,
     ) {
         match self.memory.read_process_memory_regions(
             pid,
@@ -489,6 +517,7 @@ impl SecurityScanner {
             }
             Err(KraitError::ElevationRequired { .. }) => {
                 let Some(launcher) = elev else {
+                    *ram_skipped_elevation_count = ram_skipped_elevation_count.saturating_add(1);
                     evidence.push(EvidenceItem {
                         layer: DetectionLayer::ProcessRam,
                         weight: 0,
@@ -533,6 +562,8 @@ impl SecurityScanner {
                             KraitError::ElevationRequired { .. }
                                 | KraitError::PermissionDenied { .. }
                         ) {
+                            *ram_skipped_elevation_count =
+                                ram_skipped_elevation_count.saturating_add(1);
                             evidence.push(EvidenceItem {
                                 layer: DetectionLayer::ProcessRam,
                                 weight: 0,
@@ -544,6 +575,8 @@ impl SecurityScanner {
                         }
                     }
                     Ok(_) | Err(_) => {
+                        *ram_skipped_elevation_count =
+                            ram_skipped_elevation_count.saturating_add(1);
                         evidence.push(EvidenceItem {
                             layer: DetectionLayer::ProcessRam,
                             weight: 0,

@@ -1167,3 +1167,40 @@ rule Krait_Test_Synthetic_Critical {
         "signature verification error must not poison Clean-File Cache"
     );
 }
+
+#[test]
+fn test_scan_processes_deep_report_counts_clean_on_disk_ram_elevation_skips() {
+    let dir = target_tmpdir();
+    let clean_exe = dir.path().join("clean_worker.exe");
+    fs::write(&clean_exe, b"ordinary clean worker file").expect("write clean worker");
+
+    let mock = MockPlatform::new();
+    mock.configure(|s| {
+        s.default_signature_status = SignatureStatus::Unsigned;
+        s.processes = vec![ProcessInfo {
+            pid: 9001,
+            parent_pid: Some(1),
+            name: "clean_worker.exe".to_owned(),
+            exe_path: Some(clean_exe.clone()),
+            cpu_percent: 0.2,
+            memory_bytes: 16 * 1024,
+            disk_write_bytes_per_sec: 0,
+            disk_written_total_bytes: 0,
+            is_frozen: false,
+            is_throttled: false,
+            is_protected: false,
+            hogs: vec![],
+        }];
+        s.memory_requires_elevation = true;
+    });
+
+    let (scanner, _) = build_scanner(dir.path(), mock.clone(), None);
+    let report = scanner
+        .scan_processes_deep_report(mock.into_bundle().processes.as_ref(), None, true, None)
+        .expect("deep process report");
+    assert!(
+        report.findings.is_empty(),
+        "clean-on-disk protected process stays out of findings"
+    );
+    assert_eq!(report.ram_skipped_elevation_count, 1);
+}

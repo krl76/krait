@@ -117,6 +117,14 @@ impl DownloadUsbGuard {
         Ok(guard)
     }
 
+    /// Non-blocking signal telling background watcher threads to exit promptly.
+    ///
+    /// Call [`Self::stop`] (or drop the guard) off the UI thread to release the OS watcher
+    /// and join worker threads.
+    pub fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
     /// Signals all guard threads to stop, releases the OS watcher, and joins worker threads.
     pub fn stop(mut self) {
         self.shutdown();

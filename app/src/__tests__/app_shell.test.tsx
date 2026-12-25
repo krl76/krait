@@ -11,8 +11,14 @@ const mockApi = vi.hoisted(() => ({
   unfreezeAllAndQuit: vi.fn(),
   forceQuitApp: vi.fn(),
   onConfirmExitFrozen: vi.fn(),
+  onGuardAlert: vi.fn(),
+  onSecurityScanProgress: vi.fn(),
   getOverviewSummary: vi.fn(),
   previewSafeCaches: vi.fn(),
+  getSecuritySettings: vi.fn(),
+  getRuleDbStatus: vi.fn(),
+  listQuarantine: vi.fn(),
+  listAllowlist: vi.fn(),
   listExclusions: vi.fn(),
   addExclusion: vi.fn(),
   removeExclusion: vi.fn(),
@@ -50,6 +56,24 @@ describe("App shell", () => {
     mockApi.unfreezeAllAndQuit.mockResolvedValue([]);
     mockApi.forceQuitApp.mockResolvedValue(undefined);
     mockApi.onConfirmExitFrozen.mockResolvedValue(() => {});
+    mockApi.onGuardAlert.mockResolvedValue(() => {});
+    mockApi.onSecurityScanProgress.mockResolvedValue(() => {});
+    mockApi.getSecuritySettings.mockResolvedValue({
+      download_usb_guard_enabled: true,
+      cloud_lookup_enabled: false,
+      malwarebazaar_enabled: true,
+      virustotal_api_key_configured: false,
+    });
+    mockApi.getRuleDbStatus.mockResolvedValue({
+      version: "starter-0.1.0",
+      rule_count: 14,
+      hash_count: 0,
+      signed_by_key_id: null,
+      updated_unix_secs: 0,
+      using_bundled_starter: true,
+    });
+    mockApi.listQuarantine.mockResolvedValue([]);
+    mockApi.listAllowlist.mockResolvedValue([]);
     mockApi.getOverviewSummary.mockResolvedValue({
       reclaimable_cache_bytes: 0,
       cache_categories_count: 0,
@@ -269,6 +293,62 @@ describe("App shell", () => {
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Resumen" })).toBeInTheDocument();
       expect(screen.getByRole("alert")).toBeInTheDocument();
+    });
+  });
+
+  it("retains guard alerts emitted on OverviewPage, shows sidebar badge, and displays them on SecurityPage", async () => {
+    let alertHandler: ((payload: {
+      target_path: string | null;
+      target_pid: number | null;
+      target_name: string;
+      sha256: string | null;
+      score: number;
+      verdict: "Clean" | "Suspicious" | "Malicious";
+      signature_status: { status: "Unsigned" };
+      evidence: [];
+      scanned_unix_secs: number;
+    }) => void) | undefined;
+
+    mockApi.onGuardAlert.mockImplementation(async (handler) => {
+      alertHandler = handler;
+      return () => {};
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(mockApi.onGuardAlert).toHaveBeenCalledTimes(1);
+    });
+    expect(
+      screen.queryByTestId("sidebar-security-alert-count"),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      alertHandler?.({
+        target_path: "C:\\Users\\alice\\Downloads\\suspicious-drop.ps1",
+        target_pid: null,
+        target_name: "suspicious-drop.ps1",
+        sha256: "b".repeat(64),
+        score: 70,
+        verdict: "Malicious",
+        signature_status: { status: "Unsigned" },
+        evidence: [],
+        scanned_unix_secs: 1766666300,
+      });
+    });
+
+    expect(screen.getByTestId("sidebar-security-alert-count")).toHaveTextContent(
+      "1",
+    );
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /Security & Threats/ }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          'Review "suspicious-drop.ps1" in Security & Threats before opening it.',
+        ),
+      ).toBeInTheDocument();
     });
   });
 });

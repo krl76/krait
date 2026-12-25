@@ -19,6 +19,7 @@ use krait_common::security::{
 use krait_common::store::LocalStore;
 use krait_engine::cloud_lookup::{CloudLookupClient, validate_sha256_hex};
 use krait_engine::guard::DownloadUsbGuard;
+use krait_engine::scanner::ProcessDeepScanReport;
 use krait_engine::updater::SignedDbUpdater;
 use krait_engine::yara_engine::{BUNDLED_STARTER_VERSION, YaraEngine};
 use krait_remediation::caches::{
@@ -770,11 +771,11 @@ pub fn scan_processes_deep_core(
     state: &AppState,
     include_ram: bool,
     allow_elevation: bool,
-) -> Result<Vec<ThreatVerdict>, ApiError> {
+) -> Result<ProcessDeepScanReport, ApiError> {
     let scan_store = LocalStore::open(&state.store_path)?;
     let scanner = state.build_scanner(&scan_store)?;
     let elev = allow_elevation.then_some(state.platform.elevation.as_ref());
-    Ok(scanner.scan_processes_deep(
+    Ok(scanner.scan_processes_deep_report(
         state.platform.processes.as_ref(),
         Some(&scan_store),
         include_ram,
@@ -909,11 +910,21 @@ pub fn apply_signed_db_bundle_core(
     Ok(updated)
 }
 
+fn reconcile_guard_setting(state: &AppState, persisted_enabled: bool) -> bool {
+    if state.is_guard_managed() {
+        state.is_guard_running()
+    } else {
+        persisted_enabled
+    }
+}
+
 pub fn get_security_settings_core(state: &AppState) -> Result<SecuritySettings, ApiError> {
     let mut settings = {
         let store = lock_mutex(&state.store, "store")?;
         store.load_security_settings()?
     };
+    settings.download_usb_guard_enabled =
+        reconcile_guard_setting(state, settings.download_usb_guard_enabled);
     settings.virustotal_api_key_configured = state
         .quarantine_vault
         .load_encrypted_secret(VT_API_KEY_SECRET)?
@@ -929,9 +940,15 @@ pub fn save_security_settings_core(
         .quarantine_vault
         .load_encrypted_secret(VT_API_KEY_SECRET)?
         .is_some();
-    settings.virustotal_api_key_configured = key_configured;
-    let store = lock_mutex(&state.store, "store")?;
-    store.save_security_settings(&settings)?;
+    let persisted_guard_enabled = {
+        let store = lock_mutex(&state.store, "store")?;
+        let current = store.load_security_settings()?;
+        settings.download_usb_guard_enabled = current.download_usb_guard_enabled;
+        settings.virustotal_api_key_configured = key_configured;
+        store.save_security_settings(&settings)?;
+        current.download_usb_guard_enabled
+    };
+    settings.download_usb_guard_enabled = reconcile_guard_setting(state, persisted_guard_enabled);
     Ok(settings)
 }
 
@@ -953,10 +970,15 @@ pub fn set_virustotal_api_key_core(
         true
     };
 
-    let store = lock_mutex(&state.store, "store")?;
-    let mut settings = store.load_security_settings()?;
-    settings.virustotal_api_key_configured = configured;
-    store.save_security_settings(&settings)?;
+    let (mut settings, persisted_guard_enabled) = {
+        let store = lock_mutex(&state.store, "store")?;
+        let mut settings = store.load_security_settings()?;
+        let persisted_guard = settings.download_usb_guard_enabled;
+        settings.virustotal_api_key_configured = configured;
+        store.save_security_settings(&settings)?;
+        (settings, persisted_guard)
+    };
+    settings.download_usb_guard_enabled = reconcile_guard_setting(state, persisted_guard_enabled);
     Ok(settings)
 }
 
@@ -977,11 +999,11 @@ pub fn lookup_cloud_hash_core(
     Ok(client.lookup_hash(&sha256, &settings, vt_key.as_deref().map(String::as_str))?)
 }
 
-pub fn start_download_usb_guard<F>(state: &AppState, on_alert: F) -> Result<(), ApiError>
+fn start_download_usb_guard_unlocked<F>(state: &AppState, on_alert: F) -> Result<(), ApiError>
 where
     F: Fn(ThreatVerdict) + Send + Sync + 'static,
 {
-    state.stop_guard();
+    state.stop_guard_unlocked();
     let scan_store = LocalStore::open(&state.store_path)?;
     let scanner = Arc::new(state.build_scanner(&scan_store)?);
     drop(scan_store);
@@ -990,7 +1012,16 @@ where
     let guard = DownloadUsbGuard::start(watch_dirs, true, scanner, on_alert)?;
     let mut slot = lock_mutex(&state.download_guard, "download_guard")?;
     *slot = Some(guard);
+    state.guard_running.store(true, Ordering::Release);
     Ok(())
+}
+
+pub fn start_download_usb_guard<F>(state: &AppState, on_alert: F) -> Result<(), ApiError>
+where
+    F: Fn(ThreatVerdict) + Send + Sync + 'static,
+{
+    let _lifecycle = lock_mutex(&state.guard_lifecycle_lock, "guard_lifecycle_lock")?;
+    start_download_usb_guard_unlocked(state, on_alert)
 }
 
 pub fn set_download_usb_guard_core<F>(
@@ -1001,19 +1032,27 @@ pub fn set_download_usb_guard_core<F>(
 where
     F: Fn(ThreatVerdict) + Send + Sync + 'static,
 {
-    let mut settings = get_security_settings_core(state)?;
-    settings.download_usb_guard_enabled = enabled;
-    {
+    let _lifecycle = lock_mutex(&state.guard_lifecycle_lock, "guard_lifecycle_lock")?;
+
+    let key_configured = state
+        .quarantine_vault
+        .load_encrypted_secret(VT_API_KEY_SECRET)?
+        .is_some();
+    let mut settings = {
         let store = lock_mutex(&state.store, "store")?;
-        store.save_security_settings(&settings)?;
-    }
+        let mut s = store.load_security_settings()?;
+        s.virustotal_api_key_configured = key_configured;
+        s.download_usb_guard_enabled = enabled;
+        store.save_security_settings(&s)?;
+        s
+    };
 
     if !enabled {
-        state.stop_guard();
+        state.stop_guard_unlocked();
         return Ok(settings);
     }
 
-    if let Err(err) = start_download_usb_guard(state, on_alert) {
+    if let Err(err) = start_download_usb_guard_unlocked(state, on_alert) {
         settings.download_usb_guard_enabled = false;
         if let Ok(store) = state.store.lock() {
             let _ = store.save_security_settings(&settings);
@@ -1293,7 +1332,7 @@ pub async fn scan_processes_deep(
     state: State<'_, Arc<AppState>>,
     include_ram: bool,
     allow_elevation: bool,
-) -> Result<Vec<ThreatVerdict>, ApiError> {
+) -> Result<ProcessDeepScanReport, ApiError> {
     let shared = Arc::clone(state.inner());
     run_blocking(move || scan_processes_deep_core(&shared, include_ram, allow_elevation)).await
 }
@@ -1437,15 +1476,31 @@ pub async fn unfreeze_all_and_quit(
 ) -> Result<Vec<u32>, ApiError> {
     let shared = Arc::clone(state.inner());
     let unfrozen = run_blocking(move || unfreeze_all_core(&shared, allow_elevation)).await?;
-    state.stop_guard();
+    state.signal_guard_stop();
+    let stop_shared = Arc::clone(state.inner());
+    let _ = run_blocking(move || {
+        stop_shared.stop_guard();
+        Ok(())
+    })
+    .await;
     state.allow_close.store(true, Ordering::Release);
     app.exit(0);
     Ok(unfrozen)
 }
 
 #[tauri::command]
-pub fn force_quit_app(app: AppHandle, state: State<'_, Arc<AppState>>) {
-    state.stop_guard();
+pub async fn force_quit_app(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), ApiError> {
+    state.signal_guard_stop();
+    let stop_shared = Arc::clone(state.inner());
+    let _ = run_blocking(move || {
+        stop_shared.stop_guard();
+        Ok(())
+    })
+    .await;
     state.allow_close.store(true, Ordering::Release);
     app.exit(0);
+    Ok(())
 }

@@ -19,7 +19,7 @@ pub use guard::DownloadUsbGuard;
 pub use hash_db::{CleanCacheKey, HashIocDb};
 pub use heuristics::{analyze_binary_bytes, shannon_entropy};
 pub use quarantine::QuarantineVault;
-pub use scanner::{ScanOptions, SecurityScanner};
+pub use scanner::{ProcessDeepScanReport, ScanOptions, SecurityScanner};
 pub use scripts::{analyze_script_or_cmdline, is_script_path};
 pub use updater::{SignedDbUpdater, SignedManifest, canonical_manifest_bytes};
 pub use yara_engine::{BUNDLED_STARTER_VERSION, YaraEngine, YaraRuleHit};

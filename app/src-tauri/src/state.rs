@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use krait_common::error::{KraitError, KraitResult};
@@ -35,7 +35,10 @@ pub struct AppState {
     pub hash_db: Arc<Mutex<HashIocDb>>,
     pub yara_engine: Arc<Mutex<Arc<YaraEngine>>>,
     pub quarantine_vault: Arc<QuarantineVault>,
+    pub guard_lifecycle_lock: Mutex<()>,
     pub download_guard: Mutex<Option<DownloadUsbGuard>>,
+    pub guard_running: AtomicBool,
+    pub guard_managed: AtomicBool,
     pub allow_close: AtomicBool,
     pub app_data_dir: PathBuf,
 }
@@ -78,7 +81,10 @@ impl AppState {
             hash_db: Arc::new(Mutex::new(hash_db)),
             yara_engine: Arc::new(Mutex::new(yara_engine)),
             quarantine_vault,
+            guard_lifecycle_lock: Mutex::new(()),
             download_guard: Mutex::new(None),
+            guard_running: AtomicBool::new(false),
+            guard_managed: AtomicBool::new(false),
             allow_close: AtomicBool::new(false),
             app_data_dir,
         })
@@ -145,9 +151,48 @@ impl AppState {
         ))
     }
 
-    /// Stops and drops the active foreground Download & USB Guard, joining worker threads
-    /// outside the mutex so shutdown never deadlocks and leaves `0%` background footprint.
+    /// Marks that this `AppState` is managed by the desktop runtime, so reported
+    /// `download_usb_guard_enabled` status reflects actual live watcher state.
+    pub fn mark_guard_managed(&self) {
+        self.guard_managed.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` when `get_security_settings` should reflect live guard state.
+    #[must_use]
+    pub fn is_guard_managed(&self) -> bool {
+        self.guard_managed.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when the foreground Download & USB Guard is currently running.
+    #[must_use]
+    pub fn is_guard_running(&self) -> bool {
+        self.guard_running.load(Ordering::Acquire)
+    }
+
+    /// Signals the active Download & USB Guard to stop without blocking or joining threads.
+    /// Safe to invoke on the window event-loop thread during `CloseRequested`.
+    pub fn signal_guard_stop(&self) {
+        self.guard_running.store(false, Ordering::Release);
+        if let Ok(slot) = self.download_guard.try_lock()
+            && let Some(guard) = slot.as_ref()
+        {
+            guard.signal_stop();
+        }
+    }
+
+    /// Stops and joins the active Download & USB Guard while holding `guard_lifecycle_lock`
+    /// so concurrent start/stop transitions never interleave or race.
     pub fn stop_guard(&self) {
+        let _lifecycle = match self.guard_lifecycle_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        self.stop_guard_unlocked();
+    }
+
+    /// Internal helper: caller must hold `guard_lifecycle_lock`.
+    pub(crate) fn stop_guard_unlocked(&self) {
+        self.guard_running.store(false, Ordering::Release);
         let active = match self.download_guard.lock() {
             Ok(mut slot) => slot.take(),
             Err(poisoned) => poisoned.into_inner().take(),

@@ -14,6 +14,7 @@ import type { NavSection } from "../types/krait";
 interface SidebarProps {
   active: NavSection;
   onSelect: (section: NavSection) => void;
+  securityAlertCount?: number;
 }
 
 const NAV_ITEMS: ReadonlyArray<{
@@ -30,7 +31,11 @@ const NAV_ITEMS: ReadonlyArray<{
   { id: "settings", labelKey: "nav.settings", Icon: Settings },
 ];
 
-export function Sidebar({ active, onSelect }: SidebarProps) {
+export function Sidebar({
+  active,
+  onSelect,
+  securityAlertCount = 0,
+}: SidebarProps) {
   const { t } = useTranslation();
 
   return (
@@ -82,7 +87,15 @@ export function Sidebar({ active, onSelect }: SidebarProps) {
                 }`}
                 aria-hidden="true"
               />
-              <span className="truncate">{t(labelKey)}</span>
+              <span className="min-w-0 flex-1 truncate">{t(labelKey)}</span>
+              {id === "security" && securityAlertCount > 0 ? (
+                <span
+                  data-testid="sidebar-security-alert-count"
+                  className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-amber-100 px-1.5 text-[11px] font-semibold tabular-nums text-amber-900 dark:bg-amber-900/50 dark:text-amber-100"
+                >
+                  {securityAlertCount}
+                </span>
+              ) : null}
             </button>
           );
         })}

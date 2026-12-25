@@ -18,6 +18,7 @@ import type {
   HardwareHealthReport,
   OverviewSummary,
   ProcessControlAction,
+  ProcessDeepScanReport,
   ProcessSnapshot,
   QuarantineEntry,
   RuleDbStatus,
@@ -175,8 +176,8 @@ export const kraitApi = {
   scanProcessesDeep: (
     includeRam: boolean,
     allowElevation: boolean,
-  ): Promise<ThreatVerdict[]> =>
-    invoke<ThreatVerdict[]>("scan_processes_deep", {
+  ): Promise<ProcessDeepScanReport> =>
+    invoke<ProcessDeepScanReport>("scan_processes_deep", {
       includeRam,
       allowElevation,
     }),

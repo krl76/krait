@@ -9,8 +9,8 @@ use krait_app_lib::commands::{
     list_frozen_pids_core, list_quarantine_core, list_startup_entries_core, lookup_cloud_hash_core,
     quarantine_threat_core, remove_allowlist_entry_core, remove_exclusion_core,
     restore_quarantine_core, sample_processes_core, save_security_settings_core,
-    save_settings_core, set_download_usb_guard_core, set_virustotal_api_key_core,
-    start_security_scan_core, unfreeze_all_core,
+    save_settings_core, scan_processes_deep_core, set_download_usb_guard_core,
+    set_virustotal_api_key_core, start_security_scan_core, unfreeze_all_core,
 };
 use krait_app_lib::state::AppState;
 use krait_common::i18n::LocaleCode;
@@ -474,4 +474,90 @@ fn test_security_scan_quarantine_restore_allowlist_and_secret_privacy() {
     assert_eq!(usb_report.mode, ScanMode::Usb);
     assert_eq!(usb_report.scanned_files, 0);
     assert!(usb_report.findings.is_empty());
+
+    // When managed by the desktop runtime and the guard is not actually running,
+    // get_security_settings_core & get_overview_summary_core must truthfully report false,
+    // and save_security_settings_core must preserve the persisted preference.
+    let persisted_true = set_download_usb_guard_core(&state, true, |_| {}).expect("enable guard");
+    assert!(persisted_true.download_usb_guard_enabled);
+    assert!(state.is_guard_running());
+    state.signal_guard_stop();
+    assert!(!state.is_guard_running());
+    state.stop_guard();
+
+    state.mark_guard_managed();
+    assert!(
+        !get_security_settings_core(&state)
+            .expect("reconciled settings")
+            .download_usb_guard_enabled
+    );
+    assert!(
+        !get_overview_summary_core(&state)
+            .expect("reconciled overview")
+            .download_usb_guard_enabled
+    );
+    let saved_cloud = save_security_settings_core(
+        &state,
+        SecuritySettings {
+            download_usb_guard_enabled: false,
+            cloud_lookup_enabled: true,
+            malwarebazaar_enabled: true,
+            virustotal_api_key_configured: false,
+        },
+    )
+    .expect("save cloud setting while guard stopped");
+    assert!(!saved_cloud.download_usb_guard_enabled);
+    assert!(saved_cloud.cloud_lookup_enabled);
+
+    // Concurrent enable/disable transitions serialize cleanly and match persisted state.
+    let shared_state = std::sync::Arc::new(state);
+    let mut handles = Vec::new();
+    for idx in 0..4 {
+        let st = std::sync::Arc::clone(&shared_state);
+        handles.push(std::thread::spawn(move || {
+            set_download_usb_guard_core(&st, idx % 2 == 0, |_| {})
+        }));
+    }
+    for h in handles {
+        let _ = h.join().expect("guard thread join");
+    }
+    let final_persisted = shared_state
+        .store
+        .lock()
+        .expect("store lock")
+        .load_security_settings()
+        .expect("persisted settings")
+        .download_usb_guard_enabled;
+    assert_eq!(shared_state.is_guard_running(), final_persisted);
+    shared_state.stop_guard();
+    assert!(!shared_state.is_guard_running());
+
+    // Deep process scan report surfaces RAM elevation skips even for clean-on-disk processes.
+    let clean_exe = tmp.path().join("clean-proc.exe");
+    fs::write(&clean_exe, b"ordinary clean bytes").expect("write clean exe");
+    let mock_ram = MockPlatform::new();
+    mock_ram.configure(|s| {
+        s.default_signature_status = krait_common::security::SignatureStatus::Unsigned;
+        s.processes = vec![ProcessInfo {
+            pid: 7777,
+            parent_pid: Some(1),
+            name: "clean-proc.exe".to_string(),
+            exe_path: Some(clean_exe.clone()),
+            cpu_percent: 0.1,
+            memory_bytes: 4096,
+            disk_write_bytes_per_sec: 0,
+            disk_written_total_bytes: 0,
+            is_frozen: false,
+            is_throttled: false,
+            is_protected: false,
+            hogs: Vec::new(),
+        }];
+        s.memory_requires_elevation = true;
+    });
+    let ram_store_path = tmp.path().join("ram-test").join("krait.db");
+    let ram_state = AppState::new_with_platform(mock_ram.into_bundle(), &ram_store_path)
+        .expect("build ram state");
+    let deep_report = scan_processes_deep_core(&ram_state, true, false).expect("deep report");
+    assert!(deep_report.findings.is_empty());
+    assert_eq!(deep_report.ram_skipped_elevation_count, 1);
 }

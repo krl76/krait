@@ -210,7 +210,10 @@ describe("SecurityPage & Startup cryptographic signatures", () => {
     await i18n.changeLanguage("en");
     mockApi.startSecurityScan.mockResolvedValue(SAMPLE_SCAN_REPORT);
     mockApi.cancelSecurityScan.mockResolvedValue(undefined);
-    mockApi.scanProcessesDeep.mockResolvedValue([]);
+    mockApi.scanProcessesDeep.mockResolvedValue({
+      findings: [],
+      ram_skipped_elevation_count: 0,
+    });
     mockApi.quarantineThreat.mockResolvedValue(SAMPLE_QUARANTINE_ENTRY);
     mockApi.listQuarantine.mockResolvedValue([]);
     mockApi.restoreQuarantine.mockResolvedValue(
@@ -430,5 +433,56 @@ describe("SecurityPage & Startup cryptographic signatures", () => {
     expect(
       screen.queryByText(/cryptographic verification arrives in Wave 2/i),
     ).not.toBeInTheDocument();
+  });
+
+  it("test_ram_elevation_banner_appears_for_clean_on_disk_protected_processes", async () => {
+    mockApi.scanProcessesDeep
+      .mockResolvedValueOnce({
+        findings: [],
+        ram_skipped_elevation_count: 2,
+      })
+      .mockResolvedValueOnce({
+        findings: [],
+        ram_skipped_elevation_count: 0,
+      });
+
+    const user = userEvent.setup();
+    render(<SecurityPage />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Deep Process & RAM Scan" }),
+      ).toBeInTheDocument();
+    });
+
+    await user.click(
+      screen.getByLabelText("Include process memory (RAM) scan"),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Deep Process & RAM Scan" }),
+    );
+
+    await waitFor(() => {
+      expect(mockApi.scanProcessesDeep).toHaveBeenNthCalledWith(1, true, false);
+      expect(
+        screen.getByRole("button", {
+          name: "Scan memory with administrator approval",
+        }),
+      ).toBeInTheDocument();
+    });
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Scan memory with administrator approval",
+      }),
+    );
+    await waitFor(() => {
+      expect(mockApi.scanProcessesDeep).toHaveBeenNthCalledWith(2, true, true);
+      expect(
+        screen.queryByRole("button", {
+          name: "Scan memory with administrator approval",
+        }),
+      ).not.toBeInTheDocument();
+    });
   });
 });

@@ -9,8 +9,7 @@ use std::sync::atomic::Ordering;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 use crate::commands::{
-    EVENT_GUARD_ALERT, FrozenExitPayload, get_security_settings_core, list_frozen_pids_core,
-    start_download_usb_guard,
+    EVENT_GUARD_ALERT, FrozenExitPayload, list_frozen_pids_core, start_download_usb_guard,
 };
 use crate::state::AppState;
 
@@ -22,7 +21,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let state = Arc::new(AppState::native()?);
-            if let Ok(settings) = get_security_settings_core(&state)
+            state.mark_guard_managed();
+            if let Ok(settings) = state
+                .store
+                .lock()
+                .map_err(|_| ())
+                .and_then(|s| s.load_security_settings().map_err(|_| ()))
                 && settings.download_usb_guard_enabled
             {
                 let handle = app.handle().clone();
@@ -49,12 +53,13 @@ pub fn run() {
                         let _ = window.emit(EVENT_CONFIRM_EXIT_FROZEN, FrozenExitPayload { pids });
                         return;
                     }
-                    state.stop_guard();
+                    // Signal non-blockingly on the UI thread; joining happens off CloseRequested in RunEvent::Exit.
+                    state.signal_guard_stop();
                 }
             }
             WindowEvent::Destroyed => {
                 if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
-                    state.stop_guard();
+                    state.signal_guard_stop();
                 }
             }
             _ => {}
@@ -115,7 +120,7 @@ pub fn run() {
     };
 
     app.run(|handle, event| {
-        if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. })
+        if matches!(event, RunEvent::Exit)
             && let Some(state) = handle.try_state::<Arc<AppState>>()
         {
             state.stop_guard();
