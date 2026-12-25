@@ -434,9 +434,31 @@ fn test_is_protected_leftover_name_denylist_coverage() {
         "org.freedesktop.portal",
         "Mozilla Firefox",
         "Google Chrome",
+        "google-chrome",
+        "google-chrome-beta",
+        "google-chrome-unstable",
+        "com.google.Chrome",
+        "com.google.Chrome.plist",
+        "org.mozilla.firefox",
         "Microsoft Edge",
+        "microsoft-edge",
+        "com.microsoft.edgemac",
         "Brave",
+        "brave-browser",
+        "com.brave.browser",
         "Safari",
+        "ByHost",
+        "CloudDocs",
+        "AddressBook",
+        "Dock",
+        "CrashReporter",
+        "MobileSync",
+        "FileProvider",
+        "Knowledge",
+        "SyncServices",
+        "VirtualStore",
+        "Low",
+        "Publishers",
         "Programs",
         "Common",
         "Desktop",
@@ -507,4 +529,195 @@ fn test_default_app_data_roots_has_unique_non_empty_paths() {
             root.display()
         );
     }
+}
+
+#[test]
+fn test_preferences_plist_and_saved_application_state_supported_in_both_scanners() {
+    let tmp = make_tempdir();
+    let library = tmp.path().join("Library");
+    let preferences = library.join("Preferences");
+    let saved_state = library.join("Saved Application State");
+    let app_support = library.join("Application Support");
+    fs::create_dir_all(&preferences).unwrap_or_else(|e| panic!("mkdir preferences failed: {e}"));
+    fs::create_dir_all(&saved_state).unwrap_or_else(|e| panic!("mkdir saved_state failed: {e}"));
+    fs::create_dir_all(&app_support).unwrap_or_else(|e| panic!("mkdir app_support failed: {e}"));
+
+    // Installed app preferences & saved state.
+    let installed_plist = preferences.join("com.acme.focuswriter.plist");
+    let installed_saved = saved_state.join("com.acme.focuswriter.savedState");
+    write_sized_file(&installed_plist, 512);
+    write_sized_file(&installed_saved.join("windows.plist"), 1_024);
+
+    // Orphaned app preferences & saved state.
+    let orphan_plist = preferences.join("com.acme.removedapp.plist");
+    let orphan_saved = saved_state.join("com.acme.removedapp.savedState");
+    write_sized_file(&orphan_plist, 640);
+    write_sized_file(&orphan_saved.join("data.data"), 768);
+
+    // Protected macOS ByHost dir and protected browser/Apple plists must NEVER be flagged.
+    write_sized_file(&preferences.join("ByHost").join("global.plist"), 999);
+    write_sized_file(&preferences.join("com.google.Chrome.plist"), 888);
+    write_sized_file(&preferences.join("com.apple.finder.plist"), 777);
+
+    // Non-plist regular files in Preferences and regular .plist files outside Preferences are ignored.
+    write_sized_file(&preferences.join("readme.txt"), 333);
+    write_sized_file(&app_support.join("com.acme.stray.plist"), 444);
+
+    let focus_app = make_app(
+        "app-focuswriter",
+        "FocusWriter",
+        Some("Acme Labs"),
+        Some("/Applications/FocusWriter.app"),
+        Some("com.acme.focuswriter"),
+    );
+
+    let roots = vec![preferences, saved_state, app_support];
+
+    // 1. Orphan scan flags only removedapp plist + savedState.
+    let orphan_report = scan_orphaned_leftovers(std::slice::from_ref(&focus_app), &roots, &[])
+        .unwrap_or_else(|e| panic!("scan_orphaned_leftovers failed: {e}"));
+    let orphan_paths: Vec<(&Path, u64)> = orphan_report
+        .orphaned_items
+        .iter()
+        .map(|item| (item.path.as_path(), item.size_bytes))
+        .collect();
+    assert_eq!(
+        orphan_paths,
+        vec![(orphan_saved.as_path(), 768), (orphan_plist.as_path(), 640),]
+    );
+    assert_eq!(orphan_report.total_orphaned_bytes, 1_408);
+
+    // 2. Footprint inspector finds focuswriter plist + savedState.
+    let footprint = inspect_app_footprint(&focus_app, &roots, &[], &[])
+        .unwrap_or_else(|e| panic!("inspect_app_footprint failed: {e}"));
+    let footprint_paths: Vec<(&Path, u64, LeftoverKind)> = footprint
+        .data_items
+        .iter()
+        .map(|item| (item.path.as_path(), item.size_bytes, item.kind))
+        .collect();
+    assert_eq!(
+        footprint_paths,
+        vec![
+            (installed_saved.as_path(), 1_024, LeftoverKind::AppConfig),
+            (installed_plist.as_path(), 512, LeftoverKind::AppConfig),
+        ]
+    );
+    assert_eq!(footprint.total_bytes, 1_536);
+}
+
+#[test]
+fn test_three_char_exact_keys_protect_vlc_obs_zed_without_prefix_false_matches() {
+    let tmp = make_tempdir();
+    let roaming = tmp.path().join("AppData").join("Roaming");
+    fs::create_dir_all(&roaming).unwrap_or_else(|e| panic!("mkdir roaming failed: {e}"));
+
+    // Protected by installed 3-char exact keys:
+    write_sized_file(&roaming.join("vlc").join("vlcrc"), 1_000);
+    write_sized_file(&roaming.join("obs").join("global.ini"), 1_000);
+    write_sized_file(&roaming.join("Zed").join("settings.json"), 1_000);
+
+    // Must still be flagged as orphaned (3-char keys must NOT prefix-match longer unrelated names):
+    let orphan_zeditor = roaming.join("ZeditorPro");
+    let orphan_obs_other = roaming.join("obs-unrelated");
+    write_sized_file(&orphan_zeditor.join("a.bin"), 2_000);
+    write_sized_file(&orphan_obs_other.join("b.bin"), 1_500);
+
+    let apps = vec![
+        make_app(
+            "app-vlc",
+            "VLC media player",
+            Some("VideoLAN"),
+            Some(r"C:\Program Files\VideoLAN\VLC"),
+            Some("org.videolan.vlc"),
+        ),
+        make_app("app-obs", "OBS", None, None, None),
+        make_app("app-zed", "Zed", None, None, None),
+    ];
+
+    let report = scan_orphaned_leftovers(&apps, std::slice::from_ref(&roaming), &[])
+        .unwrap_or_else(|e| panic!("scan_orphaned_leftovers failed: {e}"));
+
+    let names: Vec<&str> = report
+        .orphaned_items
+        .iter()
+        .map(|item| item.app_name.as_str())
+        .collect();
+    assert_eq!(names, vec!["ZeditorPro", "obs-unrelated"]);
+}
+
+#[test]
+fn test_inspect_app_footprint_does_not_suggest_sibling_edition_or_other_major_version() {
+    let tmp = make_tempdir();
+    let roaming = tmp.path().join("Roaming");
+    fs::create_dir_all(&roaming).unwrap_or_else(|e| panic!("mkdir roaming failed: {e}"));
+
+    let focus_dir = roaming.join("FocusWriter");
+    let focus_pro_dir = roaming.join("FocusWriter Pro");
+    let py311_dir = roaming.join("Python 3.11");
+    let py312_dir = roaming.join("Python 3.12");
+
+    write_sized_file(&focus_dir.join("prefs.ini"), 1_000);
+    write_sized_file(&focus_pro_dir.join("pro.ini"), 2_000);
+    write_sized_file(&py311_dir.join("pip.ini"), 3_000);
+    write_sized_file(&py312_dir.join("pip.ini"), 4_000);
+
+    let focus_app = make_app("app-focus", "FocusWriter", None, None, None);
+    let focus_report = inspect_app_footprint(&focus_app, std::slice::from_ref(&roaming), &[], &[])
+        .unwrap_or_else(|e| panic!("inspect_app_footprint FocusWriter failed: {e}"));
+    let focus_paths: Vec<&Path> = focus_report
+        .data_items
+        .iter()
+        .map(|i| i.path.as_path())
+        .collect();
+    assert_eq!(focus_paths, vec![focus_dir.as_path()]);
+
+    let py311_app = make_app("app-py311", "Python 3.11", None, None, None);
+    let py_report = inspect_app_footprint(&py311_app, std::slice::from_ref(&roaming), &[], &[])
+        .unwrap_or_else(|e| panic!("inspect_app_footprint Python 3.11 failed: {e}"));
+    let py_paths: Vec<&Path> = py_report
+        .data_items
+        .iter()
+        .map(|i| i.path.as_path())
+        .collect();
+    assert_eq!(py_paths, vec![py311_dir.as_path()]);
+}
+
+#[test]
+fn test_canonicalized_symlink_alias_exclusions_honored_by_both_scanners() {
+    let tmp = make_tempdir();
+    let real_root = tmp.path().join("RealDataRoot");
+    let alias_root = tmp.path().join("AliasDataRoot");
+    fs::create_dir_all(&real_root).unwrap_or_else(|e| panic!("mkdir real_root failed: {e}"));
+    create_dir_link(&alias_root, &real_root);
+
+    let kept_orphan = real_root.join("ExcludedViaAlias");
+    let visible_orphan = real_root.join("VisibleOrphan");
+    write_sized_file(&kept_orphan.join("data.bin"), 4_000);
+    write_sized_file(&visible_orphan.join("data.bin"), 1_000);
+
+    // Exclusion references the folder through the symlink/junction alias rather than real_root.
+    let alias_exclusion = alias_root.join("ExcludedViaAlias");
+
+    let orphan_report = scan_orphaned_leftovers(
+        &[],
+        std::slice::from_ref(&real_root),
+        std::slice::from_ref(&alias_exclusion),
+    )
+    .unwrap_or_else(|e| panic!("scan_orphaned_leftovers failed: {e}"));
+    assert_eq!(orphan_report.orphaned_items.len(), 1);
+    assert_eq!(orphan_report.orphaned_items[0].path, visible_orphan);
+
+    let app = make_app("app-alias", "ExcludedViaAlias", None, None, None);
+    let footprint = inspect_app_footprint(
+        &app,
+        std::slice::from_ref(&real_root),
+        &[],
+        std::slice::from_ref(&alias_exclusion),
+    )
+    .unwrap_or_else(|e| panic!("inspect_app_footprint failed: {e}"));
+    assert!(
+        footprint.data_items.is_empty(),
+        "exclusion supplied via symlink alias must still exclude canonical folder: {:?}",
+        footprint.data_items
+    );
 }

@@ -36,8 +36,8 @@ const MAX_SIZE_DEPTH: usize = 6;
 /// Maximum filesystem entries inspected per candidate leftover directory when sizing.
 const MAX_SIZE_ENTRIES: usize = 25_000;
 
-/// Minimum normalized length for non-exact (basename / bundle-segment / publisher) matching.
-const MIN_STRONG_KEY_LEN: usize = 4;
+/// Minimum normalized length for exact non-generic (basename / bundle-segment / publisher) matching.
+const MIN_STRONG_KEY_LEN: usize = 3;
 
 /// Minimum normalized length for word-bounded prefix matching.
 const MIN_PREFIX_KEY_LEN: usize = 5;
@@ -50,19 +50,28 @@ const PROTECTED_EXACT_NAMES: &[&str] = &[
     "windows defender",
     "windows security",
     "microsoft edge",
+    "microsoft-edge",
     "microsoftedge",
+    "com.microsoft.edgemac",
     "edge",
     "apple",
     "safari",
     "google",
     "google chrome",
+    "google-chrome",
+    "google-chrome-beta",
+    "google-chrome-unstable",
+    "com.google.chrome",
     "chrome",
     "chromium",
     "mozilla",
     "mozilla firefox",
+    "org.mozilla.firefox",
     "firefox",
     "brave",
+    "brave-browser",
     "bravesoftware",
+    "com.brave.browser",
     "krait",
     "kraitd",
     "nvidia",
@@ -96,7 +105,7 @@ const PROTECTED_EXACT_NAMES: &[&str] = &[
     "identities",
     "pki",
     "cryptneturlcache",
-    // System temp, crash dumps, packages, and standard user folders
+    // System temp, crash dumps, packages, macOS/Windows OS app-data, and standard user folders
     "temp",
     "tmp",
     "packages",
@@ -105,6 +114,18 @@ const PROTECTED_EXACT_NAMES: &[&str] = &[
     "elevateddiagnostics",
     "connecteddevicesplatform",
     "comms",
+    "virtualstore",
+    "low",
+    "publishers",
+    "byhost",
+    "clouddocs",
+    "addressbook",
+    "dock",
+    "crashreporter",
+    "mobilesync",
+    "fileprovider",
+    "knowledge",
+    "syncservices",
     "programs",
     "common",
     "common files",
@@ -184,6 +205,10 @@ const PROTECTED_PREFIXES: &[&str] = &[
     "org.kde.",
     "com.krait.",
     "io.krait.",
+    "com.google.chrome.",
+    "org.mozilla.firefox.",
+    "com.microsoft.edgemac.",
+    "com.brave.browser.",
     "windows.",
     "microsoft.windows.",
 ];
@@ -197,7 +222,9 @@ const GENERIC_NON_UNIQUE_TOKENS: &[&str] = &[
     "sbin",
     "cache",
     "caches",
+    "cfg",
     "client",
+    "com",
     "common",
     "commonfiles",
     "config",
@@ -205,24 +232,33 @@ const GENERIC_NON_UNIQUE_TOKENS: &[&str] = &[
     "data",
     "default",
     "desktop",
+    "dev",
+    "doc",
     "driver",
+    "etc",
     "helper",
     "home",
     "lib",
     "local",
+    "log",
     "logs",
+    "net",
     "opt",
+    "org",
     "program",
     "programfiles",
     "programfilesx86",
     "programs",
     "release",
     "roaming",
+    "run",
     "runtime",
     "server",
     "service",
     "share",
+    "src",
     "stable",
+    "sys",
     "system",
     "system32",
     "temp",
@@ -233,6 +269,7 @@ const GENERIC_NON_UNIQUE_TOKENS: &[&str] = &[
     "user",
     "users",
     "usr",
+    "var",
     "windows",
 ];
 
@@ -361,7 +398,18 @@ pub fn is_protected_leftover_name(name: &str) -> bool {
     if normalized.is_empty() {
         return true;
     }
-    if PROTECTED_EXACT_NAMES.contains(&normalized.as_str()) {
+    if is_protected_normalized(&normalized) {
+        return true;
+    }
+    let stripped = strip_known_app_suffixes(&normalized);
+    stripped != normalized && is_protected_normalized(&stripped)
+}
+
+fn is_protected_normalized(normalized: &str) -> bool {
+    if normalized.is_empty() {
+        return true;
+    }
+    if PROTECTED_EXACT_NAMES.contains(&normalized) {
         return true;
     }
     PROTECTED_PREFIXES
@@ -379,6 +427,7 @@ pub fn scan_orphaned_leftovers(
     exclusions: &[PathBuf],
 ) -> KraitResult<LeftoverScanReport> {
     let matchers: Vec<AppMatcher> = apps.iter().map(AppMatcher::from_app).collect();
+    let effective_exclusions = expand_exclusions(exclusions);
 
     let mut scanned_roots = Vec::new();
     let mut warnings = Vec::new();
@@ -403,16 +452,18 @@ pub fn scan_orphaned_leftovers(
         };
 
         scanned_roots.push(root.clone());
+        let allow_plist_files = is_preferences_root(root);
 
         for entry_res in entries {
             let Ok(entry) = entry_res else {
                 continue;
             };
-            let Some(candidate) = validate_candidate_dir(
+            let Some(candidate) = validate_candidate(
                 &entry.path(),
                 &entry.file_name(),
                 &canonical_root,
-                exclusions,
+                &effective_exclusions,
+                allow_plist_files,
                 &mut seen_candidates,
             ) else {
                 continue;
@@ -425,7 +476,7 @@ pub fn scan_orphaned_leftovers(
                 continue;
             }
 
-            let size_bytes = measure_dir_size_bounded(&candidate.path, &candidate.canonical);
+            let size_bytes = candidate.measure_size();
             let id = make_item_id("leftover", &candidate.canonical);
             let summary = LocalizedText::new("leftovers.orphaned_summary")
                 .with_param("name", &candidate.name)
@@ -471,6 +522,7 @@ pub fn inspect_app_footprint(
     exclusions: &[PathBuf],
 ) -> KraitResult<AppFootprintReport> {
     let matcher = AppMatcher::from_app(app);
+    let effective_exclusions = expand_exclusions(exclusions);
 
     let mut warnings_sink = Vec::new();
     let mut warned_sink = HashSet::new();
@@ -490,16 +542,18 @@ pub fn inspect_app_footprint(
         };
 
         let root_is_cache = is_cache_root(root);
+        let allow_plist_files = is_preferences_root(root);
 
         for entry_res in entries {
             let Ok(entry) = entry_res else {
                 continue;
             };
-            let Some(candidate) = validate_candidate_dir(
+            let Some(candidate) = validate_candidate(
                 &entry.path(),
                 &entry.file_name(),
                 &canonical_root,
-                exclusions,
+                &effective_exclusions,
+                allow_plist_files,
                 &mut seen_candidates,
             ) else {
                 continue;
@@ -509,7 +563,7 @@ pub fn inspect_app_footprint(
                 continue;
             }
 
-            let size_bytes = measure_dir_size_bounded(&candidate.path, &candidate.canonical);
+            let size_bytes = candidate.measure_size();
             let kind = classify_footprint_kind(root_is_cache, &candidate.name);
             let id = make_item_id("footprint", &candidate.canonical);
             let summary = LocalizedText::new("leftovers.footprint_item_summary")
@@ -554,6 +608,35 @@ struct ValidatedCandidate {
     name: String,
     path: PathBuf,
     canonical: PathBuf,
+    regular_file_size: Option<u64>,
+}
+
+impl ValidatedCandidate {
+    fn measure_size(&self) -> u64 {
+        match self.regular_file_size {
+            Some(bytes) => bytes,
+            None => measure_dir_size_bounded(&self.path, &self.canonical),
+        }
+    }
+}
+
+fn expand_exclusions(exclusions: &[PathBuf]) -> Vec<PathBuf> {
+    let mut expanded = Vec::with_capacity(exclusions.len().saturating_mul(2));
+    let mut seen = HashSet::new();
+    for path in exclusions {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        if seen.insert(dedup_path_key(path)) {
+            expanded.push(path.clone());
+        }
+        if let Ok(canonical) = fs::canonicalize(path)
+            && seen.insert(dedup_path_key(&canonical))
+        {
+            expanded.push(canonical);
+        }
+    }
+    expanded
 }
 
 fn validate_and_open_root(
@@ -593,19 +676,20 @@ fn validate_and_open_root(
     Some(canonical_root)
 }
 
-fn validate_candidate_dir(
+fn validate_candidate(
     child_path: &Path,
     file_name: &std::ffi::OsStr,
     canonical_root: &Path,
     exclusions: &[PathBuf],
+    allow_plist_files: bool,
     seen_candidates: &mut HashSet<String>,
 ) -> Option<ValidatedCandidate> {
-    let dir_name = file_name.to_str()?.trim();
-    if dir_name.is_empty() {
+    let entry_name = file_name.to_str()?.trim();
+    if entry_name.is_empty() {
         return None;
     }
 
-    if is_protected_leftover_name(dir_name) {
+    if is_protected_leftover_name(entry_name) {
         return None;
     }
 
@@ -614,9 +698,17 @@ fn validate_candidate_dir(
     }
 
     let meta = fs::symlink_metadata(child_path).ok()?;
-    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+    if is_symlink_or_reparse(&meta) {
         return None;
     }
+
+    let regular_file_size = if meta.is_dir() {
+        None
+    } else if allow_plist_files && meta.is_file() && has_plist_extension(entry_name) {
+        Some(meta.len())
+    } else {
+        return None;
+    };
 
     if validate_cleanable_path(child_path, exclusions).is_err() {
         return None;
@@ -637,9 +729,10 @@ fn validate_candidate_dir(
     }
 
     Some(ValidatedCandidate {
-        name: dir_name.to_owned(),
+        name: entry_name.to_owned(),
         path: child_path.to_path_buf(),
         canonical: canonical_child,
+        regular_file_size,
     })
 }
 
@@ -758,7 +851,7 @@ impl AppMatcher {
         }
     }
 
-    fn matches_dir_name(&self, dir_name: &str, include_publisher: bool) -> bool {
+    fn matches_dir_name(&self, dir_name: &str, broad_orphan_protection: bool) -> bool {
         let dir_cleaned = strip_known_app_suffixes(dir_name);
         let dir_lower = dir_cleaned.to_ascii_lowercase();
         let dir_compact = normalize_compact(&dir_lower);
@@ -795,6 +888,7 @@ impl AppMatcher {
             return true;
         }
         if self.display_base_compact.len() >= MIN_STRONG_KEY_LEN
+            && !is_generic_token(&self.display_base_compact)
             && dir_compact == self.display_base_compact
         {
             return true;
@@ -805,8 +899,10 @@ impl AppMatcher {
             return true;
         }
 
-        // 3. Word-boundary prefix match on display name (guarded by MIN_PREFIX_KEY_LEN).
-        if self.display_base_compact.len() >= MIN_PREFIX_KEY_LEN {
+        // 3. Word-boundary prefix match on display name (ONLY in scan_orphaned_leftovers so
+        //    inspect_app_footprint never suggests deleting sibling editions like "FocusWriter Pro"
+        //    or other major versions like "Python 3.12").
+        if broad_orphan_protection && self.display_base_compact.len() >= MIN_PREFIX_KEY_LEN {
             if !self.display_tokens.is_empty()
                 && dir_tokens.len() > self.display_tokens.len()
                 && dir_tokens.starts_with(&self.display_tokens)
@@ -829,7 +925,7 @@ impl AppMatcher {
         }
 
         // 5. Publisher match (ONLY in scan_orphaned_leftovers to avoid false-positive orphans).
-        if include_publisher {
+        if broad_orphan_protection {
             for pub_key in &self.publisher_keys {
                 if dir_compact == *pub_key {
                     return true;
@@ -1213,6 +1309,17 @@ fn is_cache_root(root: &Path) -> bool {
             let lower = name.trim().to_ascii_lowercase();
             matches!(lower.as_str(), "cache" | "caches" | ".cache")
         })
+}
+
+fn is_preferences_root(root: &Path) -> bool {
+    root.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.trim().eq_ignore_ascii_case("preferences"))
+}
+
+fn has_plist_extension(entry_name: &str) -> bool {
+    let lower = entry_name.trim().to_ascii_lowercase();
+    lower.len() > ".plist".len() && lower.ends_with(".plist")
 }
 
 fn classify_footprint_kind(root_is_cache: bool, dir_name: &str) -> LeftoverKind {
