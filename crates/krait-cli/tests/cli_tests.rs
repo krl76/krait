@@ -1038,6 +1038,46 @@ fn test_smart_elevation_launcher_falls_back_on_unprivileged_daemon_but_never_on_
 }
 
 #[test]
+fn test_smart_elevation_launcher_offline_uac_cancel_invokes_fallback_exactly_once() {
+    use std::sync::Arc;
+
+    use krait_common::elevation::ElevatedRequest;
+    use krait_common::error::KraitError;
+    use krait_ipc::transport::default_ipc_endpoint;
+    use krait_platform::mock::MockPlatform;
+    use krait_platform::traits::ElevationLauncher;
+
+    let dir = test_tempdir();
+    let offline_endpoint = default_ipc_endpoint(dir.path());
+
+    let fallback = MockPlatform::new();
+    fallback.configure(|s| {
+        s.elevation_error = Some("uac_cancelled".to_string());
+    });
+
+    let launcher = krait_cli::elevation::SmartElevationLauncher {
+        ipc_endpoint: offline_endpoint,
+        fallback: Arc::new(fallback.clone()),
+    };
+
+    let err = launcher
+        .run_elevated(&ElevatedRequest::QuerySmart)
+        .expect_err("cancelled elevation should propagate ElevationRequired");
+    assert!(
+        matches!(
+            err,
+            KraitError::ElevationRequired { ref action } if action == "uac_cancelled"
+        ),
+        "expected ElevationRequired(uac_cancelled), got: {err:?}"
+    );
+    assert_eq!(
+        fallback.snapshot().elevated_requests.len(),
+        1,
+        "fallback elevation launcher must be called exactly once when kraitd is offline and user cancels elevation"
+    );
+}
+
+#[test]
 fn test_sibling_daemon_binary_rejects_symlink_or_reparse_point() {
     let dir = test_tempdir();
     let name = if cfg!(windows) {
