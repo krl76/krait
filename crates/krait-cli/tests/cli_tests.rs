@@ -517,10 +517,117 @@ fn test_cli_rules_verify_dry_run_apply_and_processes_deep_json() {
             .is_some_and(|count| count >= 9)
     );
 
-    // `krait processes --deep --json` returns raw, groups, and security_findings array.
+    // Scanning rules/ must be excluded so installed .yar patterns do not self-match.
+    let self_scan_out = Command::new(bin)
+        .arg("scan")
+        .arg(fresh_data_dir.join("rules"))
+        .args(["--data-dir"])
+        .arg(&fresh_data_dir)
+        .arg("--json")
+        .output()
+        .expect("run krait scan on data_dir/rules");
+    assert!(
+        self_scan_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&self_scan_out.stderr)
+    );
+    let self_scan_json: Value =
+        serde_json::from_slice(&self_scan_out.stdout).expect("self scan JSON");
+    assert_eq!(
+        self_scan_json.get("scanned_files").and_then(Value::as_u64),
+        Some(0),
+        "data_dir/rules must be excluded from scanning: {self_scan_json}"
+    );
+    assert!(
+        self_scan_json
+            .get("skipped_files")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n >= 1),
+        "expected excluded rules/ root to count as skipped: {self_scan_json}"
+    );
+    assert!(
+        self_scan_json
+            .get("findings")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty),
+        "installed rules/ files must not self-match when scanned: {self_scan_json}"
+    );
+
+    // Dry-run verify against an already-updated data_dir must reject downgrades and same versions.
+    let downgrade_dir = test_tempdir();
+    let downgrade_manifest = SignedManifest {
+        version: "0.9.0".to_string(),
+        key_id: "cli-test-key".to_string(),
+        created_unix_secs: 1_766_668_800,
+        rules_file: Some("cli_extra.yar".to_string()),
+        rules_sha256: Some(hex::encode(Sha256::digest(extra_rule))),
+        hashes_file: None,
+        hashes_sha256: None,
+    };
+    fs::write(downgrade_dir.path().join("cli_extra.yar"), extra_rule)
+        .expect("write downgrade rule");
+    fs::write(
+        downgrade_dir.path().join("manifest.json"),
+        serde_json::to_vec_pretty(&downgrade_manifest).expect("serialize downgrade manifest"),
+    )
+    .expect("write downgrade manifest");
+    let downgrade_sig = signing_key
+        .sign(&canonical_manifest_bytes(&downgrade_manifest).expect("downgrade canonical bytes"));
+    fs::write(
+        downgrade_dir.path().join("manifest.sig"),
+        hex::encode(downgrade_sig.to_bytes()),
+    )
+    .expect("write downgrade sig");
+
+    let downgrade_out = Command::new(bin)
+        .args(["rules", "verify"])
+        .arg(downgrade_dir.path())
+        .args(["--pubkey", &pubkey_hex, "--data-dir"])
+        .arg(&fresh_data_dir)
+        .output()
+        .expect("run dry-run rules verify with downgrade bundle");
+    assert!(
+        !downgrade_out.status.success(),
+        "dry-run verify must reject downgrade when data_dir is already at 1.0.0"
+    );
+    let downgrade_stderr = String::from_utf8_lossy(&downgrade_out.stderr);
+    assert!(
+        downgrade_stderr.contains("downgrade") || downgrade_stderr.contains("0.9.0"),
+        "expected downgrade error detail, got: {downgrade_stderr}"
+    );
+
+    // Verify --deep / --ram / --elevate CLI flag parsing and dependency constraints quickly.
+    let help_out = Command::new(bin)
+        .args(["processes", "--help"])
+        .output()
+        .expect("run krait processes --help");
+    assert!(help_out.status.success());
+    let help_text = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help_text.contains("--deep"));
+    assert!(help_text.contains("--ram"));
+    assert!(help_text.contains("--elevate"));
+
+    let ram_without_deep = Command::new(bin)
+        .args(["processes", "--ram"])
+        .output()
+        .expect("run krait processes --ram without --deep");
+    assert!(!ram_without_deep.status.success());
+
+    let elevate_without_ram = Command::new(bin)
+        .args(["processes", "--deep", "--elevate"])
+        .output()
+        .expect("run krait processes --deep --elevate without --ram");
+    assert!(!elevate_without_ram.status.success());
+}
+
+#[test]
+#[ignore = "scans every live host process binary (~107s on Windows); run manually with --ignored"]
+fn test_cli_processes_deep_live_host_ignored() {
+    let data_dir = test_tempdir();
+    let bin = env!("CARGO_BIN_EXE_krait");
     let proc_out = Command::new(bin)
         .args(["processes", "--deep", "--data-dir"])
-        .arg(&fresh_data_dir)
+        .arg(data_dir.path())
         .arg("--json")
         .output()
         .expect("run krait processes --deep --json");

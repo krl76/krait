@@ -942,15 +942,11 @@ fn run_rules(args: RulesArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()>
             data_dir,
         } => {
             let pubkey_bytes = parse_pubkey_hex(&pubkey)?;
+            let dir = resolve_data_dir(data_dir)?;
             let status = if apply {
-                let dir = resolve_data_dir(data_dir)?;
                 let store = LocalStore::open(&dir.join(STORE_FILE_NAME))
                     .context("failed to open local store")?;
-                let current_version = store
-                    .load_rule_db_status()
-                    .context("failed to read current rule database status")?
-                    .filter(|s| !s.using_bundled_starter)
-                    .map(|s| s.version);
+                let current_version = extract_non_starter_version(&store)?;
                 let mut hash_db = HashIocDb::open(&dir.join(HASH_DB_FILE_NAME))
                     .context("failed to open hash IOC database")?;
                 let rules_dir = dir.join(RULES_DIR_NAME);
@@ -967,7 +963,9 @@ fn run_rules(args: RulesArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()>
                     .context("failed to save updated rule database status")?;
                 updated
             } else {
-                // Verify strictly in an isolated temporary directory without touching data_dir.
+                // Read current version only if krait.db already exists so dry-run never creates
+                // or populates data_dir, while matching --apply downgrade validation.
+                let current_version = read_current_non_starter_version(&dir)?;
                 let staging = TempDirGuard::create()?;
                 let staging_rules = staging.path().join(RULES_DIR_NAME);
                 let mut temp_hash_db = HashIocDb::open(&staging.path().join(HASH_DB_FILE_NAME))
@@ -975,7 +973,7 @@ fn run_rules(args: RulesArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()>
                 SignedDbUpdater::verify_and_apply_bundle(
                     &bundle_dir,
                     &pubkey_bytes,
-                    None,
+                    current_version.as_deref(),
                     &staging_rules,
                     &mut temp_hash_db,
                 )
@@ -1028,6 +1026,7 @@ fn build_scanner(
         .list_exclusions()
         .context("failed to load exclusions")?;
     exclusions.push(data_dir.join(QUARANTINE_DIR_NAME));
+    exclusions.push(data_dir.join(RULES_DIR_NAME));
 
     let options = ScanOptions {
         exclusions,
@@ -1110,6 +1109,23 @@ fn print_rule_db_status(status: &RuleDbStatus, bundle: &Bundle) {
     if let Some(ref key_id) = status.signed_by_key_id {
         println!("  {}: {key_id}", bundle.t("security.db_signer"));
     }
+}
+
+fn extract_non_starter_version(store: &LocalStore) -> anyhow::Result<Option<String>> {
+    Ok(store
+        .load_rule_db_status()
+        .context("failed to read current rule database status")?
+        .filter(|s| !s.using_bundled_starter && s.version != BUNDLED_STARTER_VERSION)
+        .map(|s| s.version))
+}
+
+fn read_current_non_starter_version(data_dir: &Path) -> anyhow::Result<Option<String>> {
+    let store_path = data_dir.join(STORE_FILE_NAME);
+    if !store_path.is_file() {
+        return Ok(None);
+    }
+    let store = LocalStore::open(&store_path).context("failed to open local store")?;
+    extract_non_starter_version(&store)
 }
 
 fn parse_pubkey_hex(raw: &str) -> anyhow::Result<[u8; 32]> {
