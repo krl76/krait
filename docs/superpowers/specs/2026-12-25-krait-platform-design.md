@@ -161,17 +161,19 @@ Simple left sidebar with 6 working sections (no fake locked "Pro" tabs; Wave 2/3
        - *Old Installers & Archives* (`.exe`, `.msi`, `.msix`, `.dmg`, `.pkg`, `.deb`, `.rpm`, `.AppImage`, `.iso`, `.zip`/`.7z`/`.rar` in `Downloads` older than configurable threshold, default 30 days).
        - *Large Untouched Files* (`>= 100 MB` default, configurable, `mtime` older than 30/90/180/365 days).
        - *Abandoned Build/Temp Folders* (`node_modules`, `target`, `.venv`, `dist`, `build` whose parent project has no modified source files in >60 days — shown only if found).
-     - Clearly labeled **"Review before removing"**; supports "Reveal in File Manager", "Add to Exclusions", and **"Move to Trash"**.
+     - Clearly labeled **"Review before removing"**; **nothing is pre-selected automatically** — the user explicitly checks the exact files/folders they want to remove, with "Reveal in File Manager" and "Add to Exclusions" on each item.
+     - **Sticky selection bar & post-action stats:** Shows live selection summary (selected item count + total size) with two explicit actions: primary **"Move to Trash"** and secondary **"Delete Permanently"** (guarded by a confirmation dialog showing exact count & total size and warning that deletion is irreversible). After execution, displays a clear **Cleanup Summary** card (files processed, exact space freed or moved to Trash, skipped/locked count).
    - **Duplicates (`Дубликаты`):**
      - 3-stage exact duplicate detector over user-selected roots (defaults to Downloads/Documents/Pictures, excluding OS/app internals):
        1. Group files by exact byte size (skip files below configurable minimum, default `1 MB`, and skip hardlinks/same inode/file-ID so linked files are never misidentified as duplicates).
        2. Compute fast partial hash (first 4 KiB + middle 4 KiB + last 4 KiB) for same-size groups.
        3. Compute full cryptographic hash (BLAKE3 or SHA-256) only for partial-hash collisions.
-     - UI groups identical files, shows total recoverable space, offers smart selection helper ("Keep oldest" / "Keep newest" / manual checkboxes — always enforcing that **at least 1 copy remains unchecked** by default), and moves selected extras to OS Trash.
+     - UI groups identical files, shows total recoverable space, offers smart selection helper ("Keep oldest" / "Keep newest" / manual checkboxes — always enforcing that **at least 1 copy remains unchecked** by default), and uses the same sticky selection bar with live stats, primary **"Move to Trash"**, secondary **"Delete Permanently"** (with confirmation), and post-action **Cleanup Summary**.
    - **Deletion Safety Contract for User-Owned Files (Stale, Large & Duplicates):**
-     - **OS Trash by default:** Uses OS native Trash / Recycle Bin (`trash` crate / platform API).
+     - **Explicit user selection required:** User chooses exact items and clicks an explicit action button; nothing in Stale/Large Files is auto-checked.
+     - **Two clear actions:** Primary **"Move to Trash"** (OS native Trash / Recycle Bin via `trash` crate / platform API) and secondary **"Delete Permanently"** (always behind an explicit confirmation dialog showing exact count + total size and an irreversible warning).
+     - **Post-cleanup statistics:** Always shows a clear result summary (items removed/trashed, space freed immediately vs. currently held in Trash, skipped items) and writes an entry to local cleanup history.
      - **Hard-protected paths:** Built-in denylist prevents cleaning OS roots, boot partitions, Krait's own config/vault, and sensitive credential dirs (`.ssh`, `.gnupg`, browser profile roots).
-     - Permanent delete is only offered if an oversized file exceeds Trash limits and requires an explicit secondary confirmation dialog.
 3. **Processes & Speed (`Процессы и скорость`)**:
    - Live process list powered by `krait-telemetry` + `krait-platform` (polled every ~2s only while screen is active; paused when inactive).
    - Default view groups child processes by application (e.g., browser tabs grouped under Chrome/Edge/Safari) with a one-click toggle to flat/detailed process list (`@tanstack/react-table` + `@tanstack/react-virtual`).
@@ -248,7 +250,7 @@ Thin wrapper sharing the exact same Rust crates (with `--json` output and 4-lang
 ## 8. Decisions Made During Review & Decisions Left to the Builder
 
 ### Calls Made & Marked for User Check
-1. **Safe Caches default to direct permanent deletion** (while Stale/Large/Duplicate user files strictly default to OS Trash/Recycle Bin), and `Docker build cache` uses `docker builder prune --force` behind an explicit checkbox only if Docker is installed and cache >10 MB.
+1. **Safe Caches default to direct permanent deletion** (while Stale/Large/Duplicate user files require explicit per-item user selection and offer live selection stats, primary **"Move to Trash"**, secondary **"Delete Permanently"** with confirmation, and post-cleanup summary stats); `Docker build cache` uses `docker builder prune --force` behind an explicit checkbox only if Docker is installed and cache >10 MB.
 2. **Wave 1 Startup shows Path Origin + Unverified Metadata only** (never faking a "Verified Signature" badge before real OS cryptographic checks land in Wave 2).
 3. **GRACE 4 (`.grace/`) initialized at the start of Wave 1** per `AGENTS.md`, governing cross-crate contracts and verified in CI.
 
