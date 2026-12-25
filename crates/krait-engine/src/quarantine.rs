@@ -1,7 +1,8 @@
 //! Encrypted local quarantine vault (`ChaCha20-Poly1305` + `Zeroizing` key material).
 
+use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,46 +70,26 @@ impl QuarantineVault {
         }
 
         ensure_private_directory(vault_dir)?;
+        let vault_dir = fs::canonicalize(vault_dir).map_err(|err| map_io_err(vault_dir, err))?;
 
         let key_path = vault_dir.join(KEY_FILE_NAME);
         let key = match fs::symlink_metadata(&key_path) {
-            Ok(link_meta) => {
-                if is_symlink_or_reparse(&link_meta) || !link_meta.file_type().is_file() {
-                    return Err(KraitError::InvalidInput(format!(
-                        "refusing to read symlink, reparse point, or non-regular vault key: {}",
-                        key_path.display()
-                    )));
-                }
-                let protected = Zeroizing::new(read_regular_file_bounded(
-                    &key_path,
-                    &link_meta,
-                    MAX_KEY_FILE_BYTES,
-                )?);
-                let raw = Zeroizing::new(secrets.unprotect_secret(&protected)?);
-                if raw.len() != KEY_LEN {
-                    return Err(KraitError::InvalidInput(format!(
-                        "unprotected vault key has invalid length: expected {KEY_LEN}, got {}",
-                        raw.len()
-                    )));
-                }
-                let mut key = Zeroizing::new([0_u8; KEY_LEN]);
-                key.copy_from_slice(&raw);
-                key
-            }
+            Ok(_) => load_existing_key(&key_path, &*secrets)?,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 let mut key = Zeroizing::new([0_u8; KEY_LEN]);
                 fill_random_bytes(&mut *key)?;
                 let protected = Zeroizing::new(secrets.protect_secret(&*key)?);
-                write_file_atomic_private(vault_dir, &key_path, &protected)?;
-                key
+                if write_file_create_only_private(&vault_dir, &key_path, &protected)? {
+                    key
+                } else {
+                    // Another concurrent `open()` won the race to create `vault.key`.
+                    load_existing_key(&key_path, &*secrets)?
+                }
             }
             Err(err) => return Err(map_io_err(&key_path, err)),
         };
 
-        Ok(Self {
-            vault_dir: vault_dir.to_path_buf(),
-            key,
-        })
+        Ok(Self { vault_dir, key })
     }
 
     /// Encrypts `path` into `<id>.kq`, records metadata in `store`, and removes the original file.
@@ -124,7 +105,7 @@ impl QuarantineVault {
         let mut protected = Vec::with_capacity(protected_extra.len().saturating_add(1));
         protected.extend(protected_extra.iter().cloned());
         protected.push(self.vault_dir.clone());
-        let normalized_path = validate_cleanable_path(path, &protected)?;
+        let normalized_path = resolve_and_validate_path(path, &protected)?;
 
         let link_meta = fs::symlink_metadata(path).map_err(|err| map_io_err(path, err))?;
         if is_symlink_or_reparse(&link_meta) || !link_meta.file_type().is_file() {
@@ -134,8 +115,9 @@ impl QuarantineVault {
             )));
         }
 
-        // Read bounded bytes completely and close handle before removing original (Windows sharing).
-        let plaintext = read_regular_file_bounded(path, &link_meta, MAX_QUARANTINE_FILE_BYTES)?;
+        // Read bounded bytes while keeping a non-Unix identity handle pinned for swap detection.
+        let (plaintext, snapshot) =
+            read_regular_file_with_snapshot(path, &link_meta, MAX_QUARANTINE_FILE_BYTES)?;
         let size_bytes = u64::try_from(plaintext.len()).unwrap_or(u64::MAX);
         let sha256 = hex::encode(Sha256::digest(&plaintext));
 
@@ -160,7 +142,14 @@ impl QuarantineVault {
             return Err(err);
         }
 
-        if let Err(err) = verify_same_regular_file(path, &link_meta) {
+        if let Err(err) = resolve_and_validate_path(path, &protected) {
+            drop(snapshot);
+            let _ = store.delete_quarantine_entry(&id);
+            let _ = fs::remove_file(&blob_path);
+            return Err(err);
+        }
+
+        if let Err(err) = verify_same_regular_file(path, snapshot) {
             let _ = store.delete_quarantine_entry(&id);
             let _ = fs::remove_file(&blob_path);
             return Err(err);
@@ -189,7 +178,7 @@ impl QuarantineVault {
             .ok_or_else(|| KraitError::NotFound(format!("quarantine entry not found: {id}")))?;
 
         let raw_dest = dest_override.unwrap_or(entry.original_path.as_path());
-        let dest = validate_cleanable_path(raw_dest, std::slice::from_ref(&self.vault_dir))?;
+        let dest = resolve_and_validate_path(raw_dest, std::slice::from_ref(&self.vault_dir))?;
 
         // Refuse to overwrite an existing file, directory, symlink, or junction.
         match fs::symlink_metadata(&dest) {
@@ -514,6 +503,108 @@ pub(crate) fn write_new_private_file(path: &Path, bytes: &[u8]) -> KraitResult<(
     Ok(())
 }
 
+fn load_existing_key(
+    key_path: &Path,
+    secrets: &dyn SecretProtectionBackend,
+) -> KraitResult<Zeroizing<[u8; KEY_LEN]>> {
+    let link_meta = fs::symlink_metadata(key_path).map_err(|err| map_io_err(key_path, err))?;
+    if is_symlink_or_reparse(&link_meta) || !link_meta.file_type().is_file() {
+        return Err(KraitError::InvalidInput(format!(
+            "refusing to read symlink, reparse point, or non-regular vault key: {}",
+            key_path.display()
+        )));
+    }
+    let protected = Zeroizing::new(read_regular_file_bounded(
+        key_path,
+        &link_meta,
+        MAX_KEY_FILE_BYTES,
+    )?);
+    let raw = Zeroizing::new(secrets.unprotect_secret(&protected)?);
+    if raw.len() != KEY_LEN {
+        return Err(KraitError::InvalidInput(format!(
+            "unprotected vault key has invalid length: expected {KEY_LEN}, got {}",
+            raw.len()
+        )));
+    }
+    let mut key = Zeroizing::new([0_u8; KEY_LEN]);
+    key.copy_from_slice(&raw);
+    Ok(key)
+}
+
+fn resolve_and_validate_path(path: &Path, protected_extra: &[PathBuf]) -> KraitResult<PathBuf> {
+    let mut all_protected = Vec::with_capacity(protected_extra.len().saturating_mul(2));
+    for extra in protected_extra {
+        all_protected.push(extra.clone());
+        if let Ok(canon) = fs::canonicalize(extra)
+            && canon != *extra
+        {
+            all_protected.push(canon);
+        }
+    }
+
+    let lexical = validate_cleanable_path(path, &all_protected)?;
+    let Some(file_name) = lexical.file_name() else {
+        return Err(KraitError::SafetyViolation {
+            reason: LocalizedText::new("safety.invalid_path")
+                .with_param("target", path.to_string_lossy()),
+        });
+    };
+
+    let mut trailing: Vec<OsString> = vec![file_name.to_os_string()];
+    let mut current = lexical.parent().unwrap_or_else(|| Path::new(""));
+
+    let resolved_base = loop {
+        let probe = if current.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            current
+        };
+        match fs::symlink_metadata(probe) {
+            Ok(_) => {
+                break fs::canonicalize(probe).map_err(|err| map_io_err(probe, err))?;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if current.as_os_str().is_empty() {
+                    break fs::canonicalize(Path::new("."))
+                        .map_err(|canon_err| map_io_err(Path::new("."), canon_err))?;
+                }
+                if let Some(name) = current.file_name() {
+                    trailing.push(name.to_os_string());
+                }
+                match current.parent() {
+                    Some(next) if next != current => current = next,
+                    _ => {
+                        break fs::canonicalize(probe)
+                            .map_err(|canon_err| map_io_err(probe, canon_err))?;
+                    }
+                }
+            }
+            Err(err) => return Err(map_io_err(probe, err)),
+        }
+    };
+
+    let mut resolved = resolved_base;
+    for part in trailing.into_iter().rev() {
+        resolved.push(part);
+    }
+
+    validate_cleanable_path(&resolved, &all_protected)?;
+    Ok(lexical)
+}
+
+fn write_file_create_only_private(dir: &Path, target: &Path, bytes: &[u8]) -> KraitResult<bool> {
+    let nonce_id = generate_entry_id()?;
+    let tmp_path = dir.join(format!(".tmp_{nonce_id}"));
+    write_new_private_file(&tmp_path, bytes)?;
+    let link_res = fs::hard_link(&tmp_path, target);
+    let _ = fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(map_io_err(target, err)),
+    }
+}
+
 pub(crate) fn write_file_atomic_private(
     dir: &Path,
     target: &Path,
@@ -554,34 +645,18 @@ fn remove_regular_if_exists(path: &Path) -> KraitResult<()> {
     }
 }
 
-fn verify_same_regular_file(path: &Path, expected_meta: &fs::Metadata) -> KraitResult<()> {
-    let current = fs::symlink_metadata(path).map_err(|err| map_io_err(path, err))?;
-    if is_symlink_or_reparse(&current) || !current.file_type().is_file() {
-        return Err(KraitError::InvalidInput(format!(
-            "file changed to symlink, reparse point, or non-regular file: {}",
-            path.display()
-        )));
-    }
+struct FileSnapshot {
+    len: u64,
+    modified: Option<SystemTime>,
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if current.dev() != expected_meta.dev() || current.ino() != expected_meta.ino() {
-            return Err(KraitError::InvalidInput(format!(
-                "file replaced during quarantine operation (TOCTOU guard): {}",
-                path.display()
-            )));
-        }
-    }
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
     #[cfg(not(unix))]
-    let _ = expected_meta;
-    Ok(())
+    handle: same_file::Handle,
 }
 
-pub(crate) fn read_regular_file_bounded(
-    path: &Path,
-    expected_link_meta: &fs::Metadata,
-    max_bytes: u64,
-) -> KraitResult<Vec<u8>> {
+fn open_regular_nofollow(path: &Path) -> KraitResult<(File, fs::Metadata)> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -592,7 +667,9 @@ pub(crate) fn read_regular_file_bounded(
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        // Share delete so Windows removes the file cleanly immediately after verification handles drop.
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(0x7);
     }
 
     let file = opts.open(path).map_err(|err| map_io_err(path, err))?;
@@ -603,6 +680,14 @@ pub(crate) fn read_regular_file_bounded(
             path.display()
         )));
     }
+    Ok((file, file_meta))
+}
+
+fn verify_meta_matches_link(
+    path: &Path,
+    file_meta: &fs::Metadata,
+    expected_link_meta: &fs::Metadata,
+) -> KraitResult<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -616,8 +701,25 @@ pub(crate) fn read_regular_file_bounded(
         }
     }
     #[cfg(not(unix))]
-    let _ = expected_link_meta;
+    {
+        if file_meta.len() != expected_link_meta.len()
+            || file_meta.modified().ok() != expected_link_meta.modified().ok()
+        {
+            return Err(KraitError::InvalidInput(format!(
+                "file replaced during open (TOCTOU guard): {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
 
+fn read_file_bytes_bounded(
+    path: &Path,
+    file: &mut File,
+    file_meta: &fs::Metadata,
+    max_bytes: u64,
+) -> KraitResult<Vec<u8>> {
     if file_meta.len() > max_bytes {
         return Err(KraitError::InvalidInput(format!(
             "file exceeds maximum allowed size of {max_bytes} bytes: {}",
@@ -637,6 +739,104 @@ pub(crate) fn read_regular_file_bounded(
         )));
     }
     Ok(buf)
+}
+
+fn read_regular_file_with_snapshot(
+    path: &Path,
+    expected_link_meta: &fs::Metadata,
+    max_bytes: u64,
+) -> KraitResult<(Vec<u8>, FileSnapshot)> {
+    let (mut file, file_meta) = open_regular_nofollow(path)?;
+    verify_meta_matches_link(path, &file_meta, expected_link_meta)?;
+
+    let buf = read_file_bytes_bounded(path, &mut file, &file_meta, max_bytes)?;
+    let post_meta = file.metadata().map_err(|err| map_io_err(path, err))?;
+
+    #[cfg(unix)]
+    let snapshot = {
+        use std::os::unix::fs::MetadataExt;
+        FileSnapshot {
+            len: post_meta.len(),
+            modified: post_meta.modified().ok(),
+            dev: post_meta.dev(),
+            ino: post_meta.ino(),
+        }
+    };
+    #[cfg(not(unix))]
+    let snapshot = FileSnapshot {
+        len: post_meta.len(),
+        modified: post_meta.modified().ok(),
+        handle: same_file::Handle::from_file(file).map_err(|err| map_io_err(path, err))?,
+    };
+
+    Ok((buf, snapshot))
+}
+
+fn verify_same_regular_file(path: &Path, snapshot: FileSnapshot) -> KraitResult<()> {
+    let (current_file, current_meta) = open_regular_nofollow(path)?;
+    let matches_meta =
+        current_meta.len() == snapshot.len && current_meta.modified().ok() == snapshot.modified;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        drop(current_file);
+        if !matches_meta || current_meta.dev() != snapshot.dev || current_meta.ino() != snapshot.ino
+        {
+            return Err(KraitError::InvalidInput(format!(
+                "file replaced during quarantine operation (TOCTOU guard): {}",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let current_handle =
+            same_file::Handle::from_file(current_file).map_err(|err| map_io_err(path, err))?;
+        let same = matches_meta && current_handle == snapshot.handle;
+        drop(current_handle);
+        drop(snapshot);
+        if !same {
+            return Err(KraitError::InvalidInput(format!(
+                "file replaced during quarantine operation (TOCTOU guard): {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_regular_file_bounded(
+    path: &Path,
+    expected_link_meta: &fs::Metadata,
+    max_bytes: u64,
+) -> KraitResult<Vec<u8>> {
+    let (mut file, file_meta) = open_regular_nofollow(path)?;
+    verify_meta_matches_link(path, &file_meta, expected_link_meta)?;
+
+    #[cfg(not(unix))]
+    {
+        // Confirm the opened handle matches the current path target before reading.
+        let cloned = file.try_clone().map_err(|err| map_io_err(path, err))?;
+        let opened_handle =
+            same_file::Handle::from_file(cloned).map_err(|err| map_io_err(path, err))?;
+        let (check_file, check_meta) = open_regular_nofollow(path)?;
+        let check_handle =
+            same_file::Handle::from_file(check_file).map_err(|err| map_io_err(path, err))?;
+        let same = opened_handle == check_handle
+            && check_meta.len() == file_meta.len()
+            && check_meta.modified().ok() == file_meta.modified().ok();
+        drop(check_handle);
+        drop(opened_handle);
+        if !same {
+            return Err(KraitError::InvalidInput(format!(
+                "file replaced during open (TOCTOU guard): {}",
+                path.display()
+            )));
+        }
+    }
+
+    read_file_bytes_bounded(path, &mut file, &file_meta, max_bytes)
 }
 
 pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {

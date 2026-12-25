@@ -860,3 +860,165 @@ rule SynthGuardAlertRule {{
 
     guard.stop();
 }
+
+#[test]
+fn test_quarantine_blocks_intermediate_symlink_to_protected_and_concurrent_open_preserves_key() {
+    let tmp = target_tempdir("krait_q_r1_");
+    let vault_dir = tmp.path().join("vault");
+    let store_path = tmp.path().join("krait.db");
+    let samples_dir = tmp.path().join("samples");
+    let fake_ssh_dir = tmp.path().join("fake_home").join(".ssh");
+    fs::create_dir_all(&samples_dir).expect("create samples");
+    fs::create_dir_all(&fake_ssh_dir).expect("create fake .ssh");
+
+    let secret_in_ssh = fake_ssh_dir.join("id_test_dummy");
+    fs::write(&secret_in_ssh, b"dummy-ssh-key-bytes").expect("write dummy ssh file");
+
+    let store = LocalStore::open(&store_path).expect("open store");
+    let mock = MockPlatform::new();
+    mock.configure(|state| {
+        state.secret_xor_key = Some(0x5A);
+    });
+    let secrets = Arc::new(mock);
+
+    // Concurrent QuarantineVault::open race must preserve one single vault.key for all callers.
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let vdir = vault_dir.clone();
+            let sec = secrets.clone();
+            let bar = barrier.clone();
+            thread::spawn(move || {
+                bar.wait();
+                QuarantineVault::open(&vdir, sec).expect("concurrent open")
+            })
+        })
+        .collect();
+    let vaults: Vec<QuarantineVault> = handles
+        .into_iter()
+        .map(|h| h.join().expect("join open thread"))
+        .collect();
+
+    vaults[0]
+        .save_encrypted_secret("shared", "consistent-key-check")
+        .expect("save secret from vault 0");
+    for (idx, v) in vaults.iter().enumerate().skip(1) {
+        let loaded = v
+            .load_encrypted_secret("shared")
+            .expect("load secret")
+            .expect("secret exists");
+        assert_eq!(
+            loaded.as_str(),
+            "consistent-key-check",
+            "vault {idx} must share the exact same vault.key"
+        );
+    }
+
+    let vault = &vaults[0];
+    let sample_path = samples_dir.join("normal_sample.bin");
+    let payload = b"harmless-restore-test-payload";
+    let sha = hex::encode(Sha256::digest(payload));
+    fs::write(&sample_path, payload).expect("write normal sample");
+    let verdict = synthetic_verdict(sample_path.clone(), sha, "normal_sample.bin");
+    let entry = vault
+        .quarantine_file(&sample_path, &verdict, &store, &[])
+        .expect("quarantine normal sample");
+
+    // Create intermediate symlink (Unix) / NTFS junction (Windows) to fake_home/.ssh and vault_dir.
+    let link_to_ssh = samples_dir.join("link_to_ssh");
+    let link_to_vault = samples_dir.join("link_to_vault");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&fake_ssh_dir, &link_to_ssh).expect("symlink to fake .ssh");
+        std::os::unix::fs::symlink(&vault_dir, &link_to_vault).expect("symlink to vault");
+    }
+    #[cfg(windows)]
+    {
+        for (link, target) in [(&link_to_ssh, &fake_ssh_dir), (&link_to_vault, &vault_dir)] {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .status()
+                .expect("run mklink /J");
+            assert!(status.success(), "mklink /J must succeed");
+        }
+    }
+
+    // Both quarantine_file and restore_file must reject intermediate links pointing to `.ssh`.
+    let q_ssh_err =
+        vault.quarantine_file(&link_to_ssh.join("id_test_dummy"), &verdict, &store, &[]);
+    assert!(
+        matches!(
+            q_ssh_err,
+            Err(krait_common::error::KraitError::SafetyViolation { .. })
+        ),
+        "quarantine through parent link to .ssh must fail with SafetyViolation, got {q_ssh_err:?}"
+    );
+    assert!(
+        secret_in_ssh.exists(),
+        "file inside .ssh must remain untouched"
+    );
+
+    let r_ssh_err = vault.restore_file(
+        &entry.id,
+        Some(&link_to_ssh.join("restored_into_ssh.bin")),
+        &store,
+    );
+    assert!(
+        matches!(
+            r_ssh_err,
+            Err(krait_common::error::KraitError::SafetyViolation { .. })
+        ),
+        "restore through parent link to .ssh must fail with SafetyViolation, got {r_ssh_err:?}"
+    );
+    assert!(!fake_ssh_dir.join("restored_into_ssh.bin").exists());
+
+    // Even with a non-existent child directory under the linked parent, restore must reject it.
+    let r_nested_err = vault.restore_file(
+        &entry.id,
+        Some(&link_to_ssh.join("new_sub").join("restored.bin")),
+        &store,
+    );
+    assert!(
+        matches!(
+            r_nested_err,
+            Err(krait_common::error::KraitError::SafetyViolation { .. })
+        ),
+        "restore through grandparent link to .ssh must fail with SafetyViolation, got {r_nested_err:?}"
+    );
+    assert!(!fake_ssh_dir.join("new_sub").exists());
+
+    // Intermediate link pointing to vault_dir must also be rejected.
+    let q_vault_err =
+        vault.quarantine_file(&link_to_vault.join("vault.key"), &verdict, &store, &[]);
+    assert!(
+        matches!(
+            q_vault_err,
+            Err(krait_common::error::KraitError::SafetyViolation { .. })
+        ),
+        "quarantine through parent link to vault_dir must fail with SafetyViolation, got {q_vault_err:?}"
+    );
+    let r_vault_err =
+        vault.restore_file(&entry.id, Some(&link_to_vault.join("escape.bin")), &store);
+    assert!(
+        matches!(
+            r_vault_err,
+            Err(krait_common::error::KraitError::SafetyViolation { .. })
+        ),
+        "restore through parent link to vault_dir must fail with SafetyViolation, got {r_vault_err:?}"
+    );
+    assert!(vault_dir.join(format!("{}.kq", entry.id)).exists());
+    assert!(vault_dir.join("vault.key").exists());
+
+    // Cleanly restore original file afterwards.
+    let restored = vault
+        .restore_file(&entry.id, None, &store)
+        .expect("restore normal sample");
+    assert_eq!(fs::read(restored).expect("read restored"), payload);
+}

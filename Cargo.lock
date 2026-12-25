@@ -1908,6 +1908,7 @@ dependencies = [
  "rayon",
  "redb",
  "reqwest",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.11.3",
