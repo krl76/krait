@@ -9,6 +9,7 @@ import { i18n } from "./i18n";
 import { HardwarePage } from "./pages/HardwarePage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ProcessesPage } from "./pages/ProcessesPage";
+import { SecurityPage } from "./pages/SecurityPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { StartupPage } from "./pages/StartupPage";
 import { StoragePage } from "./pages/StoragePage";
@@ -29,6 +30,7 @@ const DEFAULT_SETTINGS: AppSettings = {
 
 const SECTION_TITLES: Record<NavSection, string> = {
   overview: "nav.overview",
+  security: "nav.security",
   storage: "nav.storage",
   processes: "nav.processes",
   startup: "nav.startup",
@@ -192,6 +194,8 @@ export function App() {
 
           {activeSection === "overview" ? (
             <OverviewPage onNavigate={setActiveSection} />
+          ) : activeSection === "security" ? (
+            <SecurityPage />
           ) : activeSection === "storage" ? (
             <StoragePage />
           ) : activeSection === "processes" ? (

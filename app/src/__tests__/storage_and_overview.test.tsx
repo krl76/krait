@@ -73,6 +73,10 @@ const BASE_OVERVIEW: OverviewSummary = {
     full_charge_capacity_mwh: 56400,
   },
   has_critical_issue: false,
+  security_rule_count: 14,
+  security_using_bundled_starter: true,
+  download_usb_guard_enabled: true,
+  quarantine_count: 0,
 };
 
 const SAMPLE_DISK_REPORT: DiskScanReport = {
@@ -230,6 +234,7 @@ describe("OverviewPage & StoragePage", () => {
     expect(
       screen.getByText("Reclaimable Cache & Clutter"),
     ).toBeInTheDocument();
+    expect(screen.getByText("Security & Protection")).toBeInTheDocument();
     expect(screen.getByText("Current CPU / RAM Load")).toBeInTheDocument();
     expect(screen.getByText("Active Startup Items")).toBeInTheDocument();
     expect(screen.getByText("Disk & Battery Health")).toBeInTheDocument();

@@ -1,25 +1,41 @@
 //! Managed application state shared across Tauri IPC commands.
 
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use krait_common::error::{KraitError, KraitResult};
 use krait_common::store::LocalStore;
+use krait_engine::guard::DownloadUsbGuard;
+use krait_engine::hash_db::HashIocDb;
+use krait_engine::quarantine::QuarantineVault;
+use krait_engine::scanner::{ScanOptions, SecurityScanner};
+use krait_engine::yara_engine::{BUNDLED_STARTER_VERSION, YaraEngine};
 use krait_platform::{PlatformBundle, native_platform};
 use krait_remediation::processes::ProcessController;
 use krait_telemetry::processes::ProcessMonitor;
 use sysinfo::System;
 
+pub const HASH_DB_FILE_NAME: &str = "hash_ioc.redb";
+pub const RULES_DIR_NAME: &str = "rules";
+pub const QUARANTINE_DIR_NAME: &str = "quarantine";
+
 /// Thread-safe application state managed by Tauri.
 pub struct AppState {
     pub platform: PlatformBundle,
     pub store: Mutex<LocalStore>,
+    pub store_path: PathBuf,
     pub process_monitor: Mutex<ProcessMonitor>,
     pub process_controller: Mutex<ProcessController>,
     pub sys_metrics: Mutex<Option<System>>,
-    pub disk_scan_cancel: std::sync::Arc<AtomicBool>,
-    pub dup_scan_cancel: std::sync::Arc<AtomicBool>,
+    pub disk_scan_cancel: Arc<AtomicBool>,
+    pub dup_scan_cancel: Arc<AtomicBool>,
+    pub security_scan_cancel: Arc<AtomicBool>,
+    pub hash_db: Arc<Mutex<HashIocDb>>,
+    pub yara_engine: Arc<Mutex<Arc<YaraEngine>>>,
+    pub quarantine_vault: Arc<QuarantineVault>,
+    pub download_guard: Mutex<Option<DownloadUsbGuard>>,
     pub allow_close: AtomicBool,
     pub app_data_dir: PathBuf,
 }
@@ -30,7 +46,8 @@ impl AppState {
     ///
     /// # Errors
     ///
-    /// Returns [`KraitError`] if opening or migrating the local SQLite store fails.
+    /// Returns [`KraitError`] if opening or migrating the local SQLite store, IOC database,
+    /// YARA-X ruleset, or encrypted quarantine vault fails.
     pub fn new_with_platform(platform: PlatformBundle, store_path: &Path) -> KraitResult<Self> {
         let store = LocalStore::open(store_path)?;
         let app_data_dir = store_path
@@ -39,14 +56,29 @@ impl AppState {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
 
+        let hash_db = HashIocDb::open(&app_data_dir.join(HASH_DB_FILE_NAME))?;
+        let rules_dir = app_data_dir.join(RULES_DIR_NAME);
+        let extra_rules_dir = is_real_directory(&rules_dir).then_some(rules_dir.as_path());
+        let yara_engine = Arc::new(YaraEngine::compile_with_extra_dir(extra_rules_dir)?);
+        let quarantine_vault = Arc::new(QuarantineVault::open(
+            &app_data_dir.join(QUARANTINE_DIR_NAME),
+            Arc::clone(&platform.secrets),
+        )?);
+
         Ok(Self {
             platform,
             store: Mutex::new(store),
+            store_path: store_path.to_path_buf(),
             process_monitor: Mutex::new(ProcessMonitor::new()),
             process_controller: Mutex::new(ProcessController::new()),
             sys_metrics: Mutex::new(System::new().ok()),
-            disk_scan_cancel: std::sync::Arc::new(AtomicBool::new(false)),
-            dup_scan_cancel: std::sync::Arc::new(AtomicBool::new(false)),
+            disk_scan_cancel: Arc::new(AtomicBool::new(false)),
+            dup_scan_cancel: Arc::new(AtomicBool::new(false)),
+            security_scan_cancel: Arc::new(AtomicBool::new(false)),
+            hash_db: Arc::new(Mutex::new(hash_db)),
+            yara_engine: Arc::new(Mutex::new(yara_engine)),
+            quarantine_vault,
+            download_guard: Mutex::new(None),
             allow_close: AtomicBool::new(false),
             app_data_dir,
         })
@@ -58,16 +90,95 @@ impl AppState {
     ///
     /// # Errors
     ///
-    /// Returns [`KraitError`] if the local data directory cannot be resolved or the
-    /// SQLite store cannot be opened.
+    /// Returns [`KraitError`] if the local data directory cannot be resolved or local
+    /// stores fail to initialize.
     pub fn native() -> KraitResult<Self> {
         let data_dir = resolve_app_data_dir()?;
         let store_path = data_dir.join("krait.db");
         Self::new_with_platform(native_platform(), &store_path)
     }
+
+    /// Returns the path to Krait's local external YARA-X rules directory.
+    #[must_use]
+    pub fn rules_dir(&self) -> PathBuf {
+        self.app_data_dir.join(RULES_DIR_NAME)
+    }
+
+    /// Returns the path to Krait's encrypted quarantine vault directory.
+    #[must_use]
+    pub fn quarantine_dir(&self) -> PathBuf {
+        self.app_data_dir.join(QUARANTINE_DIR_NAME)
+    }
+
+    /// Builds a [`SecurityScanner`] that excludes Krait's quarantine vault, rules directory,
+    /// and all user-configured storage exclusions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KraitError`] if loading rule metadata or exclusions fails, or if the
+    /// compiled YARA-X engine lock is poisoned.
+    pub fn build_scanner(&self, store: &LocalStore) -> KraitResult<SecurityScanner> {
+        let db_version = store
+            .load_rule_db_status()?
+            .map_or_else(|| BUNDLED_STARTER_VERSION.to_owned(), |s| s.version);
+        let yara = self
+            .yara_engine
+            .lock()
+            .map_err(|_| KraitError::Store("yara_engine lock poisoned".to_owned()))?
+            .clone();
+
+        let mut exclusions = store.list_exclusions()?;
+        exclusions.push(self.quarantine_dir());
+        exclusions.push(self.rules_dir());
+
+        let options = ScanOptions {
+            exclusions,
+            ..ScanOptions::default()
+        };
+        Ok(SecurityScanner::new(
+            yara,
+            Arc::clone(&self.hash_db),
+            Arc::clone(&self.platform.signatures),
+            Arc::clone(&self.platform.memory),
+            db_version,
+            options,
+        ))
+    }
+
+    /// Stops and drops the active foreground Download & USB Guard, joining worker threads
+    /// outside the mutex so shutdown never deadlocks and leaves `0%` background footprint.
+    pub fn stop_guard(&self) {
+        let active = match self.download_guard.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(guard) = active {
+            guard.stop();
+        }
+    }
 }
 
-/// Resolves the canonical single user-local data directory for Krait Wave 1.
+/// Returns `true` only when `path` is an existing real directory (not a symlink or reparse point).
+#[must_use]
+pub fn is_real_directory(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.file_type().is_dir()
+}
+
+/// Resolves the canonical single user-local data directory for Krait.
 fn resolve_app_data_dir() -> KraitResult<PathBuf> {
     #[cfg(target_os = "windows")]
     {

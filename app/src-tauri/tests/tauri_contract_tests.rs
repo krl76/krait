@@ -2,11 +2,15 @@ use std::fs;
 use std::path::PathBuf;
 
 use krait_app_lib::commands::{
-    add_exclusion_core, control_process_core, execute_user_file_cleanup_core,
-    get_hardware_health_core, get_macos_fda_status_core, get_settings_core,
-    list_cleanup_history_core, list_exclusions_core, list_frozen_pids_core,
-    list_startup_entries_core, remove_exclusion_core, sample_processes_core, save_settings_core,
-    unfreeze_all_core,
+    add_allowlist_entry_core, add_exclusion_core, control_process_core, delete_quarantine_core,
+    execute_user_file_cleanup_core, get_hardware_health_core, get_macos_fda_status_core,
+    get_overview_summary_core, get_rule_db_status_core, get_security_settings_core,
+    get_settings_core, list_allowlist_core, list_cleanup_history_core, list_exclusions_core,
+    list_frozen_pids_core, list_quarantine_core, list_startup_entries_core, lookup_cloud_hash_core,
+    quarantine_threat_core, remove_allowlist_entry_core, remove_exclusion_core,
+    restore_quarantine_core, sample_processes_core, save_security_settings_core,
+    save_settings_core, set_download_usb_guard_core, set_virustotal_api_key_core,
+    start_security_scan_core, unfreeze_all_core,
 };
 use krait_app_lib::state::AppState;
 use krait_common::i18n::LocaleCode;
@@ -14,6 +18,7 @@ use krait_common::models::{
     AppSettings, BatteryInfo, CleanupActionMode, DriveInfo, ProcessControlAction, ProcessInfo,
     SmartHealth, StartupEntry, StartupImpact, StartupOrigin, StartupScope, ThemeMode,
 };
+use krait_common::security::{AllowlistKind, ScanMode, SecuritySettings, VerdictKind};
 use krait_platform::mock::MockPlatform;
 use serde_json::Value;
 
@@ -313,4 +318,160 @@ fn test_command_core_handlers_with_mock_platform() {
     .expect_err("excluded file must be blocked from cleanup");
     assert_eq!(excl_err.code, "safety_violation");
     assert!(excluded_file.exists());
+}
+
+#[test]
+fn test_security_scan_quarantine_restore_allowlist_and_secret_privacy() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let store_path = tmp.path().join("krait-data").join("krait.db");
+    let scan_dir = tmp.path().join("scan-target");
+    fs::create_dir_all(&scan_dir).expect("create scan dir");
+
+    let synthetic_fixture = scan_dir.join("miner-config.json");
+    let fixture_bytes = br#"{"donate-level":1,"pools":[{"url":"stratum+tcp://pool.example.invalid:3333","user":"synthetic-wallet"}]}"#;
+    fs::write(&synthetic_fixture, fixture_bytes).expect("write synthetic xmrig fixture");
+
+    let mock = MockPlatform::new();
+    let state = AppState::new_with_platform(mock.into_bundle(), &store_path)
+        .expect("build AppState with security state");
+
+    // Starter DB status is populated offline without external bundles.
+    let db_status = get_rule_db_status_core(&state).expect("rule db status");
+    assert!(db_status.using_bundled_starter);
+    assert!(db_status.rule_count > 0);
+
+    // Overview includes Wave 2 security summary fields.
+    let overview = get_overview_summary_core(&state).expect("overview summary");
+    assert_eq!(overview.security_rule_count, db_status.rule_count);
+    assert!(overview.security_using_bundled_starter);
+    assert!(overview.download_usb_guard_enabled);
+    assert_eq!(overview.quarantine_count, 0);
+
+    // Custom scan finds the synthetic XMRig config fixture.
+    let progress_seen = std::sync::atomic::AtomicBool::new(false);
+    let report = start_security_scan_core(
+        &state,
+        ScanMode::Custom,
+        vec![scan_dir.clone()],
+        |done, _total| {
+            if done > 0 {
+                progress_seen.store(true, std::sync::atomic::Ordering::Release);
+            }
+        },
+    )
+    .expect("run custom security scan");
+    assert!(progress_seen.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!report.cancelled);
+    assert_eq!(report.findings.len(), 1);
+    let finding = &report.findings[0];
+    assert_eq!(finding.verdict, VerdictKind::Malicious);
+    assert!(finding.score >= 65);
+    assert!(finding.sha256.as_ref().is_some_and(|h| h.len() == 64));
+
+    // Quarantine removes original, persists encrypted entry, and refuses protected app_data_dir.
+    let protected_err =
+        quarantine_threat_core(&state, state.app_data_dir.join("krait.db"), finding.clone())
+            .expect_err("app_data_dir must be protected from quarantine");
+    assert_eq!(protected_err.code, "safety_violation");
+
+    let q_entry = quarantine_threat_core(&state, synthetic_fixture.clone(), finding.clone())
+        .expect("quarantine synthetic fixture");
+    assert!(!synthetic_fixture.exists());
+    assert_eq!(q_entry.score, finding.score);
+
+    let listed = list_quarantine_core(&state).expect("list quarantine");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, q_entry.id);
+
+    // Restore brings back exact fixture bytes cleanly.
+    let restored =
+        restore_quarantine_core(&state, q_entry.id.clone(), None).expect("restore quarantine");
+    assert_eq!(fs::read(&restored).expect("read restored"), fixture_bytes);
+    assert!(list_quarantine_core(&state).expect("list empty").is_empty());
+
+    // Delete permanently works cleanly after re-quarantining.
+    let q_entry2 = quarantine_threat_core(&state, synthetic_fixture.clone(), finding.clone())
+        .expect("re-quarantine synthetic fixture");
+    delete_quarantine_core(&state, q_entry2.id).expect("delete quarantine");
+    assert!(
+        list_quarantine_core(&state)
+            .expect("list empty 2")
+            .is_empty()
+    );
+
+    // Allowlist validates SHA-256 and round-trips entries.
+    assert!(
+        add_allowlist_entry_core(&state, AllowlistKind::Sha256, "not-a-hash".into(), None).is_err()
+    );
+    let sha = finding.sha256.clone().expect("sha256 present");
+    let allow_entry = add_allowlist_entry_core(
+        &state,
+        AllowlistKind::Sha256,
+        sha.clone(),
+        Some("synthetic test".into()),
+    )
+    .expect("add allowlist entry");
+    assert_eq!(
+        list_allowlist_core(&state).expect("list allowlist").len(),
+        1
+    );
+    remove_allowlist_entry_core(&state, allow_entry.id).expect("remove allowlist entry");
+    assert!(
+        list_allowlist_core(&state)
+            .expect("empty allowlist")
+            .is_empty()
+    );
+
+    // Cloud lookup fails closed when disabled by default.
+    let initial_sec = get_security_settings_core(&state).expect("initial security settings");
+    assert!(!initial_sec.cloud_lookup_enabled);
+    assert!(!initial_sec.virustotal_api_key_configured);
+    let cloud_err =
+        lookup_cloud_hash_core(&state, sha.clone()).expect_err("cloud lookup must fail closed");
+    assert_eq!(cloud_err.code, "invalid_input");
+
+    // VirusTotal API key is stored encrypted and never exposed in plaintext.
+    let secret_value = "vt-super-secret-contract-test-key";
+    let after_key =
+        set_virustotal_api_key_core(&state, secret_value.into()).expect("save encrypted VT key");
+    assert!(after_key.virustotal_api_key_configured);
+    let serialized = serde_json::to_string(&after_key).expect("serialize security settings");
+    assert!(!serialized.contains(secret_value));
+
+    let reloaded = get_security_settings_core(&state).expect("reload security settings");
+    assert!(reloaded.virustotal_api_key_configured);
+    assert!(
+        !serde_json::to_string(&reloaded)
+            .expect("serialize reloaded")
+            .contains(secret_value)
+    );
+
+    // save_security_settings cannot spoof virustotal_api_key_configured to false while key exists.
+    let spoofed = save_security_settings_core(
+        &state,
+        SecuritySettings {
+            download_usb_guard_enabled: true,
+            cloud_lookup_enabled: false,
+            malwarebazaar_enabled: true,
+            virustotal_api_key_configured: false,
+        },
+    )
+    .expect("save settings");
+    assert!(spoofed.virustotal_api_key_configured);
+
+    // Clearing key resets flag to false.
+    let cleared = set_virustotal_api_key_core(&state, "   ".into()).expect("clear VT key");
+    assert!(!cleared.virustotal_api_key_configured);
+
+    // Guard toggle persists and stops cleanly without lingering threads.
+    let guard_off = set_download_usb_guard_core(&state, false, |_| {}).expect("disable guard");
+    assert!(!guard_off.download_usb_guard_enabled);
+    state.stop_guard();
+
+    // USB scan with no removable drives returns clean empty report.
+    let usb_report =
+        start_security_scan_core(&state, ScanMode::Usb, Vec::new(), |_, _| {}).expect("usb scan");
+    assert_eq!(usb_report.mode, ScanMode::Usb);
+    assert_eq!(usb_report.scanned_files, 0);
+    assert!(usb_report.findings.is_empty());
 }

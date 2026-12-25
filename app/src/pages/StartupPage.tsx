@@ -10,6 +10,7 @@ import { useTranslation } from "react-i18next";
 
 import { kraitApi } from "../api/tauri";
 import { ConfirmModal } from "../components/ConfirmModal";
+import { SignatureBadge } from "../components/SignatureBadge";
 import { i18n } from "../i18n";
 import type {
   StartupEntry,
@@ -346,9 +347,12 @@ export function StartupPage() {
                         : t("startup.publisher_unknown")}
                     </p>
 
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      {t("startup.unverified_metadata")}
-                    </p>
+                    <div className="pt-0.5">
+                      <SignatureBadge
+                        status={entry.signature_status}
+                        showAuthority
+                      />
+                    </div>
                   </div>
 
                   <div className="flex items-center gap-3">
@@ -423,6 +427,13 @@ export function StartupPage() {
                       </span>
                       <span>{`${entry.source_kind} · ${entry.source_location}`}</span>
                     </div>
+                    {entry.signature_status.status === "InvalidOrTampered" ? (
+                      <div className="text-rose-800 dark:text-rose-200">
+                        {t("signature.invalid_reason", {
+                          reason: entry.signature_status.reason,
+                        })}
+                      </div>
+                    ) : null}
                   </div>
                 </details>
               </article>

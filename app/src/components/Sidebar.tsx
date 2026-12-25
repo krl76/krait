@@ -5,6 +5,7 @@ import {
   Home,
   Power,
   Settings,
+  ShieldCheck,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
@@ -21,6 +22,7 @@ const NAV_ITEMS: ReadonlyArray<{
   Icon: typeof Home;
 }> = [
   { id: "overview", labelKey: "nav.overview", Icon: Home },
+  { id: "security", labelKey: "nav.security", Icon: ShieldCheck },
   { id: "storage", labelKey: "nav.storage", Icon: HardDrive },
   { id: "processes", labelKey: "nav.processes", Icon: Activity },
   { id: "startup", labelKey: "nav.startup", Icon: Power },

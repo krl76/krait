@@ -166,6 +166,7 @@ const SAMPLE_STARTUP_ENTRIES: StartupEntry[] = [
     executable_path: "C:\\Users\\alice\\Downloads\\quick-helper.exe",
     declared_publisher: "Example Studio",
     verified_signature: false,
+    signature_status: { status: "Unsigned" },
     origin: "UserTempOrDownloads",
     impact: "High",
     impact_is_estimate: true,
@@ -181,7 +182,12 @@ const SAMPLE_STARTUP_ENTRIES: StartupEntry[] = [
     command: "C:\\Program Files\\AudioVendor\\tray.exe",
     executable_path: "C:\\Program Files\\AudioVendor\\tray.exe",
     declared_publisher: "AudioVendor Inc.",
-    verified_signature: false,
+    verified_signature: true,
+    signature_status: {
+      status: "Verified",
+      publisher: "AudioVendor Inc.",
+      authority: "DigiCert",
+    },
     origin: "StandardInstallDir",
     impact: "Low",
     impact_is_estimate: true,
@@ -406,7 +412,7 @@ describe("Processes, Startup, Hardware & Settings pages", () => {
     expect(mockApi.sampleProcesses).toHaveBeenCalledTimes(2);
   });
 
-  it("test_startup_displays_unverified_metadata_and_toggles_reversibly", async () => {
+  it("test_startup_displays_real_signature_statuses_and_toggles_reversibly", async () => {
     const user = userEvent.setup();
     render(<StartupPage />);
 
@@ -415,19 +421,16 @@ describe("Processes, Startup, Hardware & Settings pages", () => {
       expect(screen.getByText("AudioTray")).toBeInTheDocument();
     });
 
-    // Path origin + explicit unverified metadata label; NEVER claim verified signature
+    // Path origin + real cryptographic signature badges
     expect(
       screen.getByText("User Temp / Downloads — review"),
     ).toBeInTheDocument();
     expect(screen.getByText("Standard Program Folder")).toBeInTheDocument();
+    expect(screen.getByText("Unsigned")).toBeInTheDocument();
+    expect(screen.getByText("Verified: AudioVendor Inc.")).toBeInTheDocument();
+    expect(screen.getByText("Authority: DigiCert")).toBeInTheDocument();
     expect(
-      screen.getAllByText(
-        "Unverified metadata (cryptographic verification arrives in Wave 2)",
-      ),
-    ).toHaveLength(2);
-    expect(screen.queryByText(/verified signature/i)).not.toBeInTheDocument();
-    expect(
-      screen.queryByText(/cryptographically verified/i),
+      screen.queryByText(/cryptographic verification arrives in Wave 2/i),
     ).not.toBeInTheDocument();
 
     // Estimated impact copy

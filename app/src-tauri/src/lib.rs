@@ -6,32 +6,58 @@ pub mod state;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
-use crate::commands::{FrozenExitPayload, list_frozen_pids_core};
+use crate::commands::{
+    EVENT_GUARD_ALERT, FrozenExitPayload, get_security_settings_core, list_frozen_pids_core,
+    start_download_usb_guard,
+};
 use crate::state::AppState;
 
 const EVENT_CONFIRM_EXIT_FROZEN: &str = "krait://confirm-exit-frozen";
 
 /// Builds and runs the Krait Tauri 2 desktop application.
 pub fn run() {
-    let result = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let state = AppState::native()?;
-            app.manage(Arc::new(state));
+            let state = Arc::new(AppState::native()?);
+            if let Ok(settings) = get_security_settings_core(&state)
+                && settings.download_usb_guard_enabled
+            {
+                let handle = app.handle().clone();
+                if let Err(err) = start_download_usb_guard(&state, move |verdict| {
+                    let _ = handle.emit(EVENT_GUARD_ALERT, verdict);
+                }) {
+                    eprintln!(
+                        "warning: failed to start Download & USB Guard: {}",
+                        err.message.key
+                    );
+                }
+            }
+            app.manage(state);
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event
-                && let Some(state) = window.app_handle().try_state::<Arc<AppState>>()
-                && !state.allow_close.load(Ordering::Acquire)
-                && let Ok(pids) = list_frozen_pids_core(state.inner())
-                && !pids.is_empty()
-            {
-                api.prevent_close();
-                let _ = window.emit(EVENT_CONFIRM_EXIT_FROZEN, FrozenExitPayload { pids });
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
+                    if !state.allow_close.load(Ordering::Acquire)
+                        && let Ok(pids) = list_frozen_pids_core(state.inner())
+                        && !pids.is_empty()
+                    {
+                        api.prevent_close();
+                        let _ = window.emit(EVENT_CONFIRM_EXIT_FROZEN, FrozenExitPayload { pids });
+                        return;
+                    }
+                    state.stop_guard();
+                }
             }
+            WindowEvent::Destroyed => {
+                if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
+                    state.stop_guard();
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_overview_summary,
@@ -59,13 +85,40 @@ pub fn run() {
             commands::remove_exclusion,
             commands::list_cleanup_history,
             commands::get_app_data_info,
+            commands::start_security_scan,
+            commands::cancel_security_scan,
+            commands::scan_processes_deep,
+            commands::quarantine_threat,
+            commands::list_quarantine,
+            commands::restore_quarantine,
+            commands::delete_quarantine,
+            commands::list_allowlist,
+            commands::add_allowlist_entry,
+            commands::remove_allowlist_entry,
+            commands::get_rule_db_status,
+            commands::apply_signed_db_bundle,
+            commands::get_security_settings,
+            commands::save_security_settings,
+            commands::set_virustotal_api_key,
+            commands::lookup_cloud_hash,
+            commands::set_download_usb_guard,
             commands::unfreeze_all_and_quit,
             commands::force_quit_app,
-        ])
-        .run(tauri::generate_context!());
+        ]);
 
-    if let Err(err) = result {
-        eprintln!("fatal: failed to run Krait desktop application: {err}");
-        std::process::exit(1);
-    }
+    let app = match builder.build(tauri::generate_context!()) {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("fatal: failed to build Krait desktop application: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    app.run(|handle, event| {
+        if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. })
+            && let Some(state) = handle.try_state::<Arc<AppState>>()
+        {
+            state.stop_guard();
+        }
+    });
 }

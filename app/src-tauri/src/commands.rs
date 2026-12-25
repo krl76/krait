@@ -12,6 +12,15 @@ use krait_common::models::{
     CleanupHistoryEntry, CleanupSummary, DiskNode, DriveInfo, DuplicateGroup, HardwareHealthReport,
     ProcessControlAction, ProcessInfo, StaleFileItem, StartupEntry,
 };
+use krait_common::security::{
+    AllowlistEntry, AllowlistKind, CloudHashReport, QuarantineEntry, RuleDbStatus, ScanMode,
+    SecurityScanReport, SecuritySettings, ThreatVerdict,
+};
+use krait_common::store::LocalStore;
+use krait_engine::cloud_lookup::{CloudLookupClient, validate_sha256_hex};
+use krait_engine::guard::DownloadUsbGuard;
+use krait_engine::updater::SignedDbUpdater;
+use krait_engine::yara_engine::{BUNDLED_STARTER_VERSION, YaraEngine};
 use krait_remediation::caches::{
     CacheTargetConfig, apply_safe_caches as remediate_apply_safe_caches,
     preview_safe_caches as remediate_preview_safe_caches,
@@ -24,15 +33,19 @@ use krait_telemetry::hardware::collect_hardware_health;
 use krait_telemetry::processes::ProcessSnapshot;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
+use zeroize::Zeroizing;
 
-use crate::state::AppState;
+use crate::state::{AppState, is_real_directory};
 
 const MIB: u64 = 1024 * 1024;
 const DEFAULT_HISTORY_LIMIT: usize = 50;
 const MAX_HISTORY_LIMIT: usize = 500;
 const MAX_KIND_LEN: usize = 64;
+const VT_API_KEY_SECRET: &str = "virustotal_api_key";
 const EVENT_DISK_SCAN_PROGRESS: &str = "krait://disk-scan-progress";
 const EVENT_DUPLICATE_SCAN_PROGRESS: &str = "krait://duplicate-scan-progress";
+pub const EVENT_SECURITY_SCAN_PROGRESS: &str = "krait://security-scan-progress";
+pub const EVENT_GUARD_ALERT: &str = "krait://guard-alert";
 
 /// Structured, localized error payload returned by all Tauri commands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +122,10 @@ pub struct OverviewSummary {
     pub drives: Vec<DriveInfo>,
     pub battery: Option<BatteryInfo>,
     pub has_critical_issue: bool,
+    pub security_rule_count: u64,
+    pub security_using_bundled_starter: bool,
+    pub download_usb_guard_enabled: bool,
+    pub quarantine_count: usize,
 }
 
 /// Serializable DTO mirroring [`DiskScanReport`].
@@ -167,6 +184,16 @@ pub struct AppDataInfo {
 pub struct ScanProgressPayload {
     pub scanned_files: u64,
     pub scanned_bytes: u64,
+}
+
+/// Progress event payload emitted during security malware scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityScanProgressPayload {
+    pub scanned_files: u64,
+    pub scanned_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_files: Option<u64>,
 }
 
 /// Event payload emitted when the user tries to close the window with frozen processes.
@@ -294,6 +321,9 @@ pub fn get_overview_summary_core(state: &AppState) -> Result<OverviewSummary, Ap
     let drives = state.platform.hardware.list_drives()?;
     let battery = state.platform.hardware.query_battery()?;
     let has_critical_issue = drives.iter().any(drive_has_critical_issue);
+    let rule_status = get_rule_db_status_core(state)?;
+    let sec_settings = get_security_settings_core(state)?;
+    let quarantine_count = list_quarantine_core(state)?.len();
 
     Ok(OverviewSummary {
         reclaimable_cache_bytes,
@@ -307,6 +337,10 @@ pub fn get_overview_summary_core(state: &AppState) -> Result<OverviewSummary, Ap
         drives,
         battery,
         has_critical_issue,
+        security_rule_count: rule_status.rule_count,
+        security_using_bundled_starter: rule_status.using_bundled_starter,
+        download_usb_guard_enabled: sec_settings.download_usb_guard_enabled,
+        quarantine_count,
     })
 }
 
@@ -585,6 +619,411 @@ pub fn get_app_data_info_core(state: &AppState) -> AppDataInfo {
     }
 }
 
+fn parse_pubkey_hex(raw: &str) -> Result<[u8; 32], ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::invalid_input(
+            "Ed25519 public key must be exactly 64 hexadecimal characters",
+        ));
+    }
+    let decoded = hex::decode(trimmed)
+        .map_err(|err| ApiError::invalid_input(format!("invalid public key hex: {err}")))?;
+    let bytes: [u8; 32] = decoded
+        .as_slice()
+        .try_into()
+        .map_err(|_| ApiError::invalid_input("Ed25519 public key must decode to 32 bytes"))?;
+    Ok(bytes)
+}
+
+fn resolve_guard_watch_dirs() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            let base = PathBuf::from(profile);
+            candidates.push(base.join("Downloads"));
+            candidates.push(base.join("Desktop"));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let base = PathBuf::from(home);
+            candidates.push(base.join("Downloads"));
+            candidates.push(base.join("Desktop"));
+        }
+    }
+
+    let mut seen = HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|dir| is_real_directory(dir) && seen.insert(dir.clone()))
+        .collect()
+}
+
+fn resolve_quick_scan_roots() -> Vec<PathBuf> {
+    let mut candidates = resolve_guard_watch_dirs();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            candidates.push(
+                PathBuf::from(appdata)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs")
+                    .join("Startup"),
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(home).join("Library").join("LaunchAgents"));
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(home).join(".config").join("autostart"));
+        }
+    }
+
+    let mut seen = HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|dir| is_real_directory(dir) && seen.insert(dir.clone()))
+        .collect()
+}
+
+fn resolve_drive_scan_roots(
+    state: &AppState,
+    removable_only: bool,
+) -> Result<Vec<PathBuf>, ApiError> {
+    let drives = state.platform.hardware.list_drives()?;
+    let mut seen = HashSet::new();
+    Ok(drives
+        .into_iter()
+        .filter(|d| d.is_removable == removable_only)
+        .map(|d| d.mount_point)
+        .filter(|path| !path.as_os_str().is_empty() && path.exists() && seen.insert(path.clone()))
+        .collect())
+}
+
+pub fn start_security_scan_core<F>(
+    state: &AppState,
+    mode: ScanMode,
+    roots: Vec<PathBuf>,
+    on_progress: F,
+) -> Result<SecurityScanReport, ApiError>
+where
+    F: Fn(u64, u64) + Send + Sync,
+{
+    let effective_roots = match mode {
+        ScanMode::Custom => {
+            if roots.is_empty() {
+                return Err(ApiError::invalid_input(
+                    "custom security scan requires at least one path",
+                ));
+            }
+            for root in &roots {
+                validate_non_empty_path(root, "root")?;
+            }
+            roots
+        }
+        ScanMode::Quick => resolve_quick_scan_roots(),
+        ScanMode::Full => resolve_drive_scan_roots(state, false)?,
+        ScanMode::Usb => resolve_drive_scan_roots(state, true)?,
+    };
+
+    if effective_roots.is_empty() {
+        return Ok(SecurityScanReport {
+            mode,
+            scanned_files: 0,
+            skipped_files: 0,
+            cached_clean_files: 0,
+            findings: Vec::new(),
+            duration_ms: 0,
+            cancelled: false,
+        });
+    }
+
+    state.security_scan_cancel.store(false, Ordering::Release);
+
+    // Open a short-lived WAL handle so long filesystem walks never hold `state.store`.
+    let scan_store = LocalStore::open(&state.store_path)?;
+    let scanner = state.build_scanner(&scan_store)?;
+    Ok(scanner.scan_paths(
+        &effective_roots,
+        mode,
+        Some(&scan_store),
+        &state.security_scan_cancel,
+        on_progress,
+    )?)
+}
+
+pub fn cancel_security_scan_core(state: &AppState) {
+    state.security_scan_cancel.store(true, Ordering::Release);
+}
+
+pub fn scan_processes_deep_core(
+    state: &AppState,
+    include_ram: bool,
+    allow_elevation: bool,
+) -> Result<Vec<ThreatVerdict>, ApiError> {
+    let scan_store = LocalStore::open(&state.store_path)?;
+    let scanner = state.build_scanner(&scan_store)?;
+    let elev = allow_elevation.then_some(state.platform.elevation.as_ref());
+    Ok(scanner.scan_processes_deep(
+        state.platform.processes.as_ref(),
+        Some(&scan_store),
+        include_ram,
+        elev,
+    )?)
+}
+
+pub fn quarantine_threat_core(
+    state: &AppState,
+    path: PathBuf,
+    verdict: ThreatVerdict,
+) -> Result<QuarantineEntry, ApiError> {
+    validate_non_empty_path(&path, "path")?;
+    let store = lock_mutex(&state.store, "store")?;
+    let mut protected_extra = store.list_exclusions()?;
+    protected_extra.push(state.app_data_dir.clone());
+    Ok(state
+        .quarantine_vault
+        .quarantine_file(&path, &verdict, &store, &protected_extra)?)
+}
+
+pub fn list_quarantine_core(state: &AppState) -> Result<Vec<QuarantineEntry>, ApiError> {
+    let store = lock_mutex(&state.store, "store")?;
+    Ok(store.list_quarantine_entries()?)
+}
+
+pub fn restore_quarantine_core(
+    state: &AppState,
+    id: String,
+    dest_override: Option<PathBuf>,
+) -> Result<PathBuf, ApiError> {
+    if let Some(ref dest) = dest_override {
+        validate_non_empty_path(dest, "dest_override")?;
+    }
+    let store = lock_mutex(&state.store, "store")?;
+    Ok(state
+        .quarantine_vault
+        .restore_file(&id, dest_override.as_deref(), &store)?)
+}
+
+pub fn delete_quarantine_core(state: &AppState, id: String) -> Result<(), ApiError> {
+    let store = lock_mutex(&state.store, "store")?;
+    Ok(state.quarantine_vault.delete_entry(&id, &store)?)
+}
+
+pub fn list_allowlist_core(state: &AppState) -> Result<Vec<AllowlistEntry>, ApiError> {
+    let store = lock_mutex(&state.store, "store")?;
+    Ok(store.list_allowlist()?)
+}
+
+pub fn add_allowlist_entry_core(
+    state: &AppState,
+    kind: AllowlistKind,
+    value: String,
+    note: Option<String>,
+) -> Result<AllowlistEntry, ApiError> {
+    let normalized_value = match kind {
+        AllowlistKind::Sha256 => validate_sha256_hex(&value)?,
+        AllowlistKind::Path => {
+            let trimmed = value.trim();
+            validate_non_empty_path(Path::new(trimmed), "allowlist path")?;
+            trimmed.to_owned()
+        }
+    };
+    let store = lock_mutex(&state.store, "store")?;
+    Ok(store.add_allowlist(kind, &normalized_value, note.as_deref())?)
+}
+
+pub fn remove_allowlist_entry_core(state: &AppState, id: i64) -> Result<(), ApiError> {
+    let store = lock_mutex(&state.store, "store")?;
+    Ok(store.remove_allowlist(id)?)
+}
+
+pub fn get_rule_db_status_core(state: &AppState) -> Result<RuleDbStatus, ApiError> {
+    let stored = {
+        let store = lock_mutex(&state.store, "store")?;
+        store.load_rule_db_status()?
+    };
+    let hash_count = lock_mutex(&state.hash_db, "hash_db")?.hash_count();
+    if let Some(mut status) = stored {
+        status.hash_count = hash_count;
+        return Ok(status);
+    }
+    let rule_count = lock_mutex(&state.yara_engine, "yara_engine")?.rule_count();
+    Ok(RuleDbStatus {
+        version: BUNDLED_STARTER_VERSION.to_owned(),
+        rule_count,
+        hash_count,
+        signed_by_key_id: None,
+        updated_unix_secs: 0,
+        using_bundled_starter: true,
+    })
+}
+
+pub fn apply_signed_db_bundle_core(
+    state: &AppState,
+    bundle_dir: PathBuf,
+    trusted_pubkey_hex: String,
+) -> Result<RuleDbStatus, ApiError> {
+    validate_non_empty_path(&bundle_dir, "bundle_dir")?;
+    let pubkey = parse_pubkey_hex(&trusted_pubkey_hex)?;
+
+    let current_version = {
+        let store = lock_mutex(&state.store, "store")?;
+        store
+            .load_rule_db_status()?
+            .filter(|s| !s.using_bundled_starter && s.version != BUNDLED_STARTER_VERSION)
+            .map(|s| s.version)
+    };
+
+    let rules_dir = state.rules_dir();
+    let updated = {
+        let mut hash_db = lock_mutex(&state.hash_db, "hash_db")?;
+        SignedDbUpdater::verify_and_apply_bundle(
+            &bundle_dir,
+            &pubkey,
+            current_version.as_deref(),
+            &rules_dir,
+            &mut hash_db,
+        )?
+    };
+
+    let extra_dir = is_real_directory(&rules_dir).then_some(rules_dir.as_path());
+    let recompiled = Arc::new(YaraEngine::compile_with_extra_dir(extra_dir)?);
+    {
+        let mut engine_slot = lock_mutex(&state.yara_engine, "yara_engine")?;
+        *engine_slot = recompiled;
+    }
+
+    let store = lock_mutex(&state.store, "store")?;
+    store.save_rule_db_status(&updated)?;
+    Ok(updated)
+}
+
+pub fn get_security_settings_core(state: &AppState) -> Result<SecuritySettings, ApiError> {
+    let mut settings = {
+        let store = lock_mutex(&state.store, "store")?;
+        store.load_security_settings()?
+    };
+    settings.virustotal_api_key_configured = state
+        .quarantine_vault
+        .load_encrypted_secret(VT_API_KEY_SECRET)?
+        .is_some();
+    Ok(settings)
+}
+
+pub fn save_security_settings_core(
+    state: &AppState,
+    mut settings: SecuritySettings,
+) -> Result<SecuritySettings, ApiError> {
+    let key_configured = state
+        .quarantine_vault
+        .load_encrypted_secret(VT_API_KEY_SECRET)?
+        .is_some();
+    settings.virustotal_api_key_configured = key_configured;
+    let store = lock_mutex(&state.store, "store")?;
+    store.save_security_settings(&settings)?;
+    Ok(settings)
+}
+
+pub fn set_virustotal_api_key_core(
+    state: &AppState,
+    api_key: String,
+) -> Result<SecuritySettings, ApiError> {
+    let secret = Zeroizing::new(api_key);
+    let trimmed = secret.trim();
+    let configured = if trimmed.is_empty() {
+        state
+            .quarantine_vault
+            .delete_encrypted_secret(VT_API_KEY_SECRET)?;
+        false
+    } else {
+        state
+            .quarantine_vault
+            .save_encrypted_secret(VT_API_KEY_SECRET, trimmed)?;
+        true
+    };
+
+    let store = lock_mutex(&state.store, "store")?;
+    let mut settings = store.load_security_settings()?;
+    settings.virustotal_api_key_configured = configured;
+    store.save_security_settings(&settings)?;
+    Ok(settings)
+}
+
+pub fn lookup_cloud_hash_core(
+    state: &AppState,
+    sha256: String,
+) -> Result<Vec<CloudHashReport>, ApiError> {
+    let settings = get_security_settings_core(state)?;
+    if !settings.cloud_lookup_enabled {
+        return Err(ApiError::invalid_input(
+            "cloud hash lookup is disabled in security settings",
+        ));
+    }
+    let vt_key = state
+        .quarantine_vault
+        .load_encrypted_secret(VT_API_KEY_SECRET)?;
+    let client = CloudLookupClient::new();
+    Ok(client.lookup_hash(&sha256, &settings, vt_key.as_deref().map(String::as_str))?)
+}
+
+pub fn start_download_usb_guard<F>(state: &AppState, on_alert: F) -> Result<(), ApiError>
+where
+    F: Fn(ThreatVerdict) + Send + Sync + 'static,
+{
+    state.stop_guard();
+    let scan_store = LocalStore::open(&state.store_path)?;
+    let scanner = Arc::new(state.build_scanner(&scan_store)?);
+    drop(scan_store);
+
+    let watch_dirs = resolve_guard_watch_dirs();
+    let guard = DownloadUsbGuard::start(watch_dirs, true, scanner, on_alert)?;
+    let mut slot = lock_mutex(&state.download_guard, "download_guard")?;
+    *slot = Some(guard);
+    Ok(())
+}
+
+pub fn set_download_usb_guard_core<F>(
+    state: &AppState,
+    enabled: bool,
+    on_alert: F,
+) -> Result<SecuritySettings, ApiError>
+where
+    F: Fn(ThreatVerdict) + Send + Sync + 'static,
+{
+    let mut settings = get_security_settings_core(state)?;
+    settings.download_usb_guard_enabled = enabled;
+    {
+        let store = lock_mutex(&state.store, "store")?;
+        store.save_security_settings(&settings)?;
+    }
+
+    if !enabled {
+        state.stop_guard();
+        return Ok(settings);
+    }
+
+    if let Err(err) = start_download_usb_guard(state, on_alert) {
+        settings.download_usb_guard_enabled = false;
+        if let Ok(store) = state.store.lock() {
+            let _ = store.save_security_settings(&settings);
+        }
+        return Err(err);
+    }
+
+    Ok(settings)
+}
+
 // -----------------------------------------------------------------------------
 // Tauri IPC command wrappers
 // -----------------------------------------------------------------------------
@@ -822,6 +1261,175 @@ pub fn get_app_data_info(state: State<'_, Arc<AppState>>) -> AppDataInfo {
 }
 
 #[tauri::command]
+pub async fn start_security_scan(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mode: ScanMode,
+    roots: Vec<PathBuf>,
+) -> Result<SecurityScanReport, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || {
+        start_security_scan_core(&shared, mode, roots, move |scanned_files, total_files| {
+            let _ = app.emit(
+                EVENT_SECURITY_SCAN_PROGRESS,
+                SecurityScanProgressPayload {
+                    scanned_files,
+                    scanned_bytes: 0,
+                    total_files: Some(total_files),
+                },
+            );
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn cancel_security_scan(state: State<'_, Arc<AppState>>) {
+    cancel_security_scan_core(state.inner());
+}
+
+#[tauri::command]
+pub async fn scan_processes_deep(
+    state: State<'_, Arc<AppState>>,
+    include_ram: bool,
+    allow_elevation: bool,
+) -> Result<Vec<ThreatVerdict>, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || scan_processes_deep_core(&shared, include_ram, allow_elevation)).await
+}
+
+#[tauri::command]
+pub async fn quarantine_threat(
+    state: State<'_, Arc<AppState>>,
+    path: PathBuf,
+    verdict: ThreatVerdict,
+) -> Result<QuarantineEntry, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || quarantine_threat_core(&shared, path, verdict)).await
+}
+
+#[tauri::command]
+pub async fn list_quarantine(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<QuarantineEntry>, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || list_quarantine_core(&shared)).await
+}
+
+#[tauri::command]
+pub async fn restore_quarantine(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    dest_override: Option<PathBuf>,
+) -> Result<PathBuf, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || restore_quarantine_core(&shared, id, dest_override)).await
+}
+
+#[tauri::command]
+pub async fn delete_quarantine(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<(), ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || delete_quarantine_core(&shared, id)).await
+}
+
+#[tauri::command]
+pub async fn list_allowlist(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<AllowlistEntry>, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || list_allowlist_core(&shared)).await
+}
+
+#[tauri::command]
+pub async fn add_allowlist_entry(
+    state: State<'_, Arc<AppState>>,
+    kind: AllowlistKind,
+    value: String,
+    note: Option<String>,
+) -> Result<AllowlistEntry, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || add_allowlist_entry_core(&shared, kind, value, note)).await
+}
+
+#[tauri::command]
+pub async fn remove_allowlist_entry(
+    state: State<'_, Arc<AppState>>,
+    id: i64,
+) -> Result<(), ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || remove_allowlist_entry_core(&shared, id)).await
+}
+
+#[tauri::command]
+pub async fn get_rule_db_status(state: State<'_, Arc<AppState>>) -> Result<RuleDbStatus, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || get_rule_db_status_core(&shared)).await
+}
+
+#[tauri::command]
+pub async fn apply_signed_db_bundle(
+    state: State<'_, Arc<AppState>>,
+    bundle_dir: PathBuf,
+    trusted_pubkey_hex: String,
+) -> Result<RuleDbStatus, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || apply_signed_db_bundle_core(&shared, bundle_dir, trusted_pubkey_hex)).await
+}
+
+#[tauri::command]
+pub async fn get_security_settings(
+    state: State<'_, Arc<AppState>>,
+) -> Result<SecuritySettings, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || get_security_settings_core(&shared)).await
+}
+
+#[tauri::command]
+pub async fn save_security_settings(
+    state: State<'_, Arc<AppState>>,
+    settings: SecuritySettings,
+) -> Result<SecuritySettings, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || save_security_settings_core(&shared, settings)).await
+}
+
+#[tauri::command]
+pub async fn set_virustotal_api_key(
+    state: State<'_, Arc<AppState>>,
+    api_key: String,
+) -> Result<SecuritySettings, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || set_virustotal_api_key_core(&shared, api_key)).await
+}
+
+#[tauri::command]
+pub async fn lookup_cloud_hash(
+    state: State<'_, Arc<AppState>>,
+    sha256: String,
+) -> Result<Vec<CloudHashReport>, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || lookup_cloud_hash_core(&shared, sha256)).await
+}
+
+#[tauri::command]
+pub async fn set_download_usb_guard(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<SecuritySettings, ApiError> {
+    let shared = Arc::clone(state.inner());
+    run_blocking(move || {
+        set_download_usb_guard_core(&shared, enabled, move |verdict| {
+            let _ = app.emit(EVENT_GUARD_ALERT, verdict);
+        })
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn unfreeze_all_and_quit(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -829,6 +1437,7 @@ pub async fn unfreeze_all_and_quit(
 ) -> Result<Vec<u32>, ApiError> {
     let shared = Arc::clone(state.inner());
     let unfrozen = run_blocking(move || unfreeze_all_core(&shared, allow_elevation)).await?;
+    state.stop_guard();
     state.allow_close.store(true, Ordering::Release);
     app.exit(0);
     Ok(unfrozen)
@@ -836,6 +1445,7 @@ pub async fn unfreeze_all_and_quit(
 
 #[tauri::command]
 pub fn force_quit_app(app: AppHandle, state: State<'_, Arc<AppState>>) {
+    state.stop_guard();
     state.allow_close.store(true, Ordering::Release);
     app.exit(0);
 }

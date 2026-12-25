@@ -3,12 +3,15 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 
 import type {
+  AllowlistEntry,
+  AllowlistKind,
   AppDataInfo,
   AppSettings,
   CachePreview,
   CleanupActionMode,
   CleanupHistoryEntry,
   CleanupSummary,
+  CloudHashReport,
   DiskScanReport,
   DuplicateGroup,
   FrozenExitPayload,
@@ -16,8 +19,15 @@ import type {
   OverviewSummary,
   ProcessControlAction,
   ProcessSnapshot,
+  QuarantineEntry,
+  RuleDbStatus,
+  ScanMode,
   ScanProgressPayload,
+  SecurityScanProgressPayload,
+  SecurityScanReport,
+  SecuritySettings,
   StartupEntry,
+  ThreatVerdict,
 } from "../types/krait";
 
 export const kraitApi = {
@@ -152,6 +162,101 @@ export const kraitApi = {
     }
     return null;
   },
+
+  startSecurityScan: (
+    mode: ScanMode,
+    roots: string[],
+  ): Promise<SecurityScanReport> =>
+    invoke<SecurityScanReport>("start_security_scan", { mode, roots }),
+
+  cancelSecurityScan: (): Promise<void> =>
+    invoke<void>("cancel_security_scan"),
+
+  scanProcessesDeep: (
+    includeRam: boolean,
+    allowElevation: boolean,
+  ): Promise<ThreatVerdict[]> =>
+    invoke<ThreatVerdict[]>("scan_processes_deep", {
+      includeRam,
+      allowElevation,
+    }),
+
+  quarantineThreat: (
+    path: string,
+    verdict: ThreatVerdict,
+  ): Promise<QuarantineEntry> =>
+    invoke<QuarantineEntry>("quarantine_threat", { path, verdict }),
+
+  listQuarantine: (): Promise<QuarantineEntry[]> =>
+    invoke<QuarantineEntry[]>("list_quarantine"),
+
+  restoreQuarantine: (
+    id: string,
+    destOverride: string | null,
+  ): Promise<string> =>
+    invoke<string>("restore_quarantine", { id, destOverride }),
+
+  deleteQuarantine: (id: string): Promise<void> =>
+    invoke<void>("delete_quarantine", { id }),
+
+  listAllowlist: (): Promise<AllowlistEntry[]> =>
+    invoke<AllowlistEntry[]>("list_allowlist"),
+
+  addAllowlistEntry: (
+    kind: AllowlistKind,
+    value: string,
+    note: string | null,
+  ): Promise<AllowlistEntry> =>
+    invoke<AllowlistEntry>("add_allowlist_entry", { kind, value, note }),
+
+  removeAllowlistEntry: (id: number): Promise<void> =>
+    invoke<void>("remove_allowlist_entry", { id }),
+
+  getRuleDbStatus: (): Promise<RuleDbStatus> =>
+    invoke<RuleDbStatus>("get_rule_db_status"),
+
+  applySignedDbBundle: (
+    bundleDir: string,
+    trustedPubkeyHex: string,
+  ): Promise<RuleDbStatus> =>
+    invoke<RuleDbStatus>("apply_signed_db_bundle", {
+      bundleDir,
+      trustedPubkeyHex,
+    }),
+
+  getSecuritySettings: (): Promise<SecuritySettings> =>
+    invoke<SecuritySettings>("get_security_settings"),
+
+  saveSecuritySettings: (
+    settings: SecuritySettings,
+  ): Promise<SecuritySettings> =>
+    invoke<SecuritySettings>("save_security_settings", { settings }),
+
+  setVirustotalApiKey: (apiKey: string): Promise<SecuritySettings> =>
+    invoke<SecuritySettings>("set_virustotal_api_key", { apiKey }),
+
+  lookupCloudHash: (sha256: string): Promise<CloudHashReport[]> =>
+    invoke<CloudHashReport[]>("lookup_cloud_hash", { sha256 }),
+
+  setDownloadUsbGuard: (enabled: boolean): Promise<SecuritySettings> =>
+    invoke<SecuritySettings>("set_download_usb_guard", { enabled }),
+
+  onSecurityScanProgress: (
+    handler: (payload: SecurityScanProgressPayload) => void,
+  ): Promise<UnlistenFn> =>
+    listen<SecurityScanProgressPayload>(
+      "krait://security-scan-progress",
+      (event) => {
+        handler(event.payload);
+      },
+    ),
+
+  onGuardAlert: (
+    handler: (payload: ThreatVerdict) => void,
+  ): Promise<UnlistenFn> =>
+    listen<ThreatVerdict>("krait://guard-alert", (event) => {
+      handler(event.payload);
+    }),
 
   unfreezeAllAndQuit: (allowElevation: boolean): Promise<number[]> =>
     invoke<number[]>("unfreeze_all_and_quit", { allowElevation }),

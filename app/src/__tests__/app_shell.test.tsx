@@ -62,6 +62,10 @@ describe("App shell", () => {
       drives: [],
       battery: null,
       has_critical_issue: false,
+      security_rule_count: 14,
+      security_using_bundled_starter: true,
+      download_usb_guard_enabled: true,
+      quarantine_count: 0,
     });
     mockApi.previewSafeCaches.mockResolvedValue([]);
     mockApi.listExclusions.mockResolvedValue([]);
@@ -75,7 +79,7 @@ describe("App shell", () => {
     });
   });
 
-  it("renders all 6 nav sections with no locked/Pro tabs and switches across all 4 locales", async () => {
+  it("renders all 7 nav sections with no locked/Pro tabs and switches across all 4 locales", async () => {
     render(<App />);
 
     await waitFor(() => {
@@ -84,7 +88,8 @@ describe("App shell", () => {
 
     const nav = screen.getByRole("navigation");
     const buttons = nav.querySelectorAll("button");
-    expect(buttons).toHaveLength(6);
+    expect(buttons).toHaveLength(7);
+    expect(screen.getByRole("button", { name: "Security & Threats" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Storage & Cleanup" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Processes & Speed" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Startup" })).toBeInTheDocument();

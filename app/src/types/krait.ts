@@ -139,6 +139,107 @@ export type StartupImpact = "Low" | "Medium" | "High";
 
 export type StartupScope = "User" | "System";
 
+export type SignatureStatus =
+  | { status: "Verified"; publisher: string | null; authority: string }
+  | { status: "Unsigned" }
+  | { status: "InvalidOrTampered"; reason: string }
+  | { status: "Unknown" };
+
+export type DetectionLayer =
+  | "HashIoc"
+  | "YaraX"
+  | "StaticHeuristics"
+  | "ScriptCmdline"
+  | "ProcessRam"
+  | "TrustGuard"
+  | "CloudHash";
+
+export interface EvidenceItem {
+  layer: DetectionLayer;
+  weight: number;
+  summary: LocalizedText;
+  technical_detail: string;
+}
+
+export type VerdictKind = "Clean" | "Suspicious" | "Malicious";
+
+export interface ThreatVerdict {
+  target_path: string | null;
+  target_pid: number | null;
+  target_name: string;
+  sha256: string | null;
+  score: number;
+  verdict: VerdictKind;
+  signature_status: SignatureStatus;
+  evidence: EvidenceItem[];
+  scanned_unix_secs: number;
+}
+
+export interface QuarantineEntry {
+  id: string;
+  original_path: string;
+  sha256: string;
+  size_bytes: number;
+  score: number;
+  verdict: VerdictKind;
+  summary: LocalizedText;
+  quarantined_unix_secs: number;
+}
+
+export type AllowlistKind = "Path" | "Sha256";
+
+export interface AllowlistEntry {
+  id: number;
+  kind: AllowlistKind;
+  value: string;
+  note: string | null;
+  created_unix_secs: number;
+}
+
+export interface RuleDbStatus {
+  version: string;
+  rule_count: number;
+  hash_count: number;
+  signed_by_key_id: string | null;
+  updated_unix_secs: number;
+  using_bundled_starter: boolean;
+}
+
+export interface SecuritySettings {
+  download_usb_guard_enabled: boolean;
+  cloud_lookup_enabled: boolean;
+  malwarebazaar_enabled: boolean;
+  virustotal_api_key_configured: boolean;
+}
+
+export interface CloudHashReport {
+  provider: string;
+  sha256: string;
+  found: boolean;
+  detections: number | null;
+  total_engines: number | null;
+  family: string | null;
+  permalink: string | null;
+}
+
+export type ScanMode = "Quick" | "Full" | "Custom" | "Usb";
+
+export interface SecurityScanReport {
+  mode: ScanMode;
+  scanned_files: number;
+  skipped_files: number;
+  cached_clean_files: number;
+  findings: ThreatVerdict[];
+  duration_ms: number;
+  cancelled: boolean;
+}
+
+export interface SecurityScanProgressPayload {
+  scannedFiles: number;
+  scannedBytes: number;
+  totalFiles?: number;
+}
+
 export interface StartupEntry {
   id: string;
   name: string;
@@ -146,6 +247,7 @@ export interface StartupEntry {
   executable_path: string | null;
   declared_publisher: string | null;
   verified_signature: boolean;
+  signature_status: SignatureStatus;
   origin: StartupOrigin;
   impact: StartupImpact;
   impact_is_estimate: boolean;
@@ -234,6 +336,10 @@ export interface OverviewSummary {
   drives: DriveInfo[];
   battery: BatteryInfo | null;
   has_critical_issue: boolean;
+  security_rule_count: number;
+  security_using_bundled_starter: boolean;
+  download_usb_guard_enabled: boolean;
+  quarantine_count: number;
 }
 
 export interface AppDataInfo {
@@ -253,6 +359,7 @@ export interface FrozenExitPayload {
 
 export type NavSection =
   | "overview"
+  | "security"
   | "storage"
   | "processes"
   | "startup"
