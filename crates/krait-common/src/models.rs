@@ -170,6 +170,7 @@ pub enum StartupScope {
 
 /// Cross-platform startup entry with explicit unverified metadata in Wave 1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StartupEntry {
     pub id: String,
     pub name: String,

@@ -124,28 +124,37 @@ fn normalize_win_component(segment: &str) -> String {
     segment.trim_end_matches(['.', ' ']).to_ascii_lowercase()
 }
 
+fn is_drive_letter_root(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    matches!(
+        (bytes.first(), bytes.get(1), bytes.get(2)),
+        (Some(drive), Some(b':'), Some(b'\\' | b'/')) if drive.is_ascii_alphabetic()
+    )
+}
+
+fn is_separator(b: u8) -> bool {
+    b == b'\\' || b == b'/'
+}
+
 fn strip_windows_extended_prefix(raw: &str) -> Result<&str, &'static str> {
-    if let Some(rest) = raw
-        .strip_prefix(r"\\?\GLOBALROOT\")
-        .or_else(|| raw.strip_prefix("//?/GLOBALROOT/"))
-        .or_else(|| raw.strip_prefix(r"\\.\"))
-        .or_else(|| raw.strip_prefix("//./"))
-    {
-        let _ = rest;
-        return Err("safety.protected_path");
-    }
-    if let Some(rest) = raw
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| raw.strip_prefix("//?/UNC/"))
-    {
-        let _ = rest;
-        return Err("safety.protected_path");
-    }
-    if let Some(rest) = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix("//?/"))
-    {
-        return Ok(rest);
+    let bytes = raw.as_bytes();
+    let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) =
+        (bytes.first(), bytes.get(1), bytes.get(2), bytes.get(3))
+    else {
+        return Ok(raw);
+    };
+
+    if is_separator(b0) && is_separator(b1) && is_separator(b3) {
+        if b2 == b'.' {
+            return Err("safety.protected_path");
+        }
+        if b2 == b'?' {
+            let rest = raw.get(4..).unwrap_or("");
+            if is_drive_letter_root(rest) {
+                return Ok(rest);
+            }
+            return Err("safety.protected_path");
+        }
     }
     Ok(raw)
 }
@@ -175,7 +184,10 @@ fn parse_normalized_path(raw: &str) -> KraitResult<NormalizedPath> {
         && bytes.get(1) == Some(&b':')
     {
         return Err(safety_error("safety.path_traversal", raw));
-    } else if stripped.starts_with(r"\\") || stripped.starts_with("//") {
+    } else if matches!(
+        (bytes.first(), bytes.get(1)),
+        (Some(&a), Some(&b)) if is_separator(a) && is_separator(b)
+    ) {
         (PathStyle::WindowsUnc, stripped.get(2..).unwrap_or(""))
     } else if stripped.starts_with('/') {
         (PathStyle::UnixAbsolute, stripped.get(1..).unwrap_or(""))
@@ -237,13 +249,7 @@ fn is_protected_system_path(norm: &NormalizedPath) -> Option<&'static str> {
             }
             None
         }
-        PathStyle::WindowsUnc => {
-            if norm.components.is_empty() {
-                Some("safety.protected_path")
-            } else {
-                None
-            }
-        }
+        PathStyle::WindowsUnc => Some("safety.protected_path"),
         PathStyle::UnixAbsolute => {
             let Some(first) = norm.components.first() else {
                 return Some("safety.protected_path");

@@ -22,6 +22,13 @@ fn test_protected_paths_rejected() {
         r"C:\Program Files (x86)\Vendor",
         r"C:\ProgramData\Microsoft\Windows",
         r"\\?\C:\Windows\System32\cmd.exe",
+        r"\\?\globalroot\Device\HarddiskVolume1\Windows\System32",
+        r"\\?\unc\127.0.0.1\c$\Windows\System32",
+        r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\Windows\System32",
+        r"\\?/C:\Windows\System32",
+        r"\\./C:\Windows\System32",
+        r"\\localhost\c$\Windows\System32",
+        r"\\127.0.0.1\admin$\System32",
         r"C:\Users\alice\Downloads\..\..\..\Windows\System32",
         "/",
         "/System/Library",
@@ -88,6 +95,16 @@ fn test_protected_paths_rejected() {
     assert_eq!(
         allowed_normalized,
         PathBuf::from("/home/alice/Downloads/old.iso")
+    );
+
+    let allowed_win_extended = validate_cleanable_path(
+        Path::new(r"\\?\C:\Users\alice\Downloads\old.iso"),
+        &extra_win,
+    )
+    .expect("expected valid extended-length drive path to normalize and pass");
+    assert_eq!(
+        allowed_win_extended,
+        PathBuf::from(r"C:\Users\alice\Downloads\old.iso")
     );
 }
 
@@ -200,6 +217,35 @@ fn test_local_store_sqlite_wal_roundtrip() {
         None
     );
 
+    // Concurrent connections racing take_startup_undo must yield the payload exactly once.
+    reopened
+        .save_startup_undo("race-entry", r#"{"enabled":false}"#)
+        .expect("save race undo");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let path_clone = db_path.clone();
+        let barrier_clone = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let store = LocalStore::open(&path_clone).expect("open concurrent store");
+            barrier_clone.wait();
+            store
+                .take_startup_undo("race-entry")
+                .expect("concurrent take undo")
+        }));
+    }
+    let results: Vec<Option<String>> = handles
+        .into_iter()
+        .map(|h| h.join().expect("thread join"))
+        .collect();
+    let some_count = results.iter().filter(|r| r.is_some()).count();
+    let none_count = results.iter().filter(|r| r.is_none()).count();
+    assert_eq!(
+        some_count, 1,
+        "expected exactly one winner, got {results:?}"
+    );
+    assert_eq!(none_count, 1, "expected exactly one None, got {results:?}");
+
     let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite inspect");
     let journal_mode: String = conn
         .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
@@ -223,6 +269,7 @@ fn test_elevation_schema_denies_unknown_fields() {
         r#"{"type":"QuerySleepBlockers","cmd":"whoami"}"#,
         r#"{"type":"ControlProcess","pid":4242,"name":"app","action":"Freeze","extra":true}"#,
         r#"{"type":"SetStartupEnabled","entry":{"id":"1","name":"a","command":"b","executable_path":null,"declared_publisher":null,"verified_signature":false,"origin":"Unknown","impact":"Low","impact_is_estimate":true,"scope":"User","source_kind":"run","source_location":"hkcu","enabled":true,"requires_elevation":false},"enabled":false,"extra":1}"#,
+        r#"{"type":"SetStartupEnabled","entry":{"id":"1","name":"a","command":"b","executable_path":null,"declared_publisher":null,"verified_signature":false,"origin":"Unknown","impact":"Low","impact_is_estimate":true,"scope":"User","source_kind":"run","source_location":"hkcu","enabled":true,"requires_elevation":false,"rogue":"inject"},"enabled":false}"#,
         r#"{"type":"RunShell","cmd":"id"}"#,
         r#"{"type":"QuerySmart","type":"QuerySleepBlockers"}"#,
     ];

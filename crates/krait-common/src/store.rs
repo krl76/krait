@@ -281,26 +281,16 @@ impl LocalStore {
     ///
     /// # Errors
     ///
-    /// Returns [`KraitError::Store`] if the transaction fails.
+    /// Returns [`KraitError::Store`] if the statement fails.
     pub fn take_startup_undo(&self, entry_id: &str) -> KraitResult<Option<String>> {
-        let tx = self.conn.unchecked_transaction().map_err(store_err)?;
-        let payload: Option<String> = tx
+        self.conn
             .query_row(
-                "SELECT undo_payload FROM startup_undo WHERE entry_id = ?1;",
+                "DELETE FROM startup_undo WHERE entry_id = ?1 RETURNING undo_payload;",
                 params![entry_id],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(store_err)?;
-        if payload.is_some() {
-            tx.execute(
-                "DELETE FROM startup_undo WHERE entry_id = ?1;",
-                params![entry_id],
-            )
-            .map_err(store_err)?;
-        }
-        tx.commit().map_err(store_err)?;
-        Ok(payload)
+            .map_err(store_err)
     }
 }
 
