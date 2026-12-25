@@ -442,10 +442,10 @@ fn test_daemon_elevation_launcher_uses_ipc_when_up_and_falls_back_when_offline()
         thread::spawn(move || server.serve_until_shutdown(handler_ref, server_shutdown));
 
     let fallback = Arc::new(MockFallbackElevation::new());
-    let launcher = DaemonElevationLauncher {
-        ipc_endpoint: endpoint.clone(),
-        fallback: Arc::clone(&fallback) as Arc<dyn ElevationLauncher>,
-    };
+    let launcher = DaemonElevationLauncher::new(
+        endpoint.clone(),
+        Arc::clone(&fallback) as Arc<dyn ElevationLauncher>,
+    );
 
     // 1. Daemon is UP -> dispatches via IPC, fallback is NOT invoked.
     let resp = launcher
@@ -575,4 +575,121 @@ fn test_ipc_server_survives_immediate_client_disconnect_without_bytes() {
     if let Some(dir) = temp_dir {
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+#[test]
+fn test_daemon_elevation_launcher_with_endpoints_probes_second_live_endpoint() {
+    let (offline_dir, offline_ep) = test_endpoint("offline-session");
+    let (service_dir, service_ep) = test_endpoint("live-service");
+
+    let server = IpcServer::bind(&service_ep).expect("bind live second endpoint");
+    let handler = Arc::new(MockHandler::new(service_ep.clone()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server_shutdown = Arc::clone(&shutdown);
+    let server_handle =
+        thread::spawn(move || server.serve_until_shutdown(handler, server_shutdown));
+
+    // IpcClient::call_first_available skips offline first endpoint and hits live second endpoint.
+    let (used_ep, pong) = IpcClient::call_first_available(
+        &[offline_ep.clone(), service_ep.clone()],
+        Duration::from_secs(5),
+        &IpcRequest::Ping,
+    )
+    .expect("call_first_available must succeed via second endpoint");
+    assert_eq!(used_ep, service_ep);
+    assert!(matches!(pong, IpcResponse::Pong { .. }));
+
+    // DaemonElevationLauncher::with_endpoints skips offline Session endpoint and uses live SystemService endpoint.
+    let fallback = Arc::new(MockFallbackElevation::new());
+    let launcher = DaemonElevationLauncher::with_endpoints(
+        vec![offline_ep, service_ep.clone()],
+        Arc::clone(&fallback) as Arc<dyn ElevationLauncher>,
+    );
+
+    let resp = launcher
+        .run_elevated(&ElevatedRequest::QuerySmart)
+        .expect("with_endpoints must dispatch to live second endpoint");
+    match resp {
+        ElevatedResponse::Smart { items } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].device_id, "daemon-nvme0");
+        }
+        other => panic!("expected daemon SMART response, got {other:?}"),
+    }
+    assert_eq!(
+        fallback.call_count(),
+        0,
+        "fallback must NOT run when second candidate endpoint is live"
+    );
+
+    assert_eq!(
+        IpcClient::new(service_ep)
+            .call(&IpcRequest::Shutdown)
+            .expect("Shutdown must succeed"),
+        IpcResponse::Ack
+    );
+    server_handle
+        .join()
+        .expect("server thread must not panic")
+        .expect("server must exit cleanly");
+
+    if let Some(dir) = offline_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    if let Some(dir) = service_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn test_system_service_paths_and_authorized_peer_file_roundtrip() {
+    use krait_ipc::transport::{
+        AllowedPeer, candidate_ipc_endpoints, read_authorized_peer_file,
+        remove_authorized_peer_file, system_service_data_dir, system_service_ipc_endpoint,
+        validate_windows_pipe_endpoint, write_authorized_peer_file,
+    };
+
+    let sys_dir = system_service_data_dir();
+    assert!(!sys_dir.as_os_str().is_empty());
+    let sys_ep = system_service_ipc_endpoint();
+    #[cfg(windows)]
+    {
+        assert_eq!(sys_ep, r"\\.\pipe\kraitd-system");
+        assert!(validate_windows_pipe_endpoint(&sys_ep).is_ok());
+    }
+    #[cfg(unix)]
+    {
+        assert!(
+            sys_ep.len() < 104,
+            "Unix system service socket path must stay below 104 bytes: {sys_ep}"
+        );
+        assert!(sys_ep.ends_with("kraitd.sock"));
+    }
+
+    let user_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("krait-candidate-ep");
+    let candidates = candidate_ipc_endpoints(&user_dir);
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[1], sys_ep);
+    assert_ne!(candidates[0], candidates[1]);
+
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("krait-auth-peer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+
+    let sid_peer =
+        AllowedPeer::WindowsSid("S-1-5-21-3623811015-3361044348-30300820-1001".to_string());
+    write_authorized_peer_file(&base, &sid_peer).expect("write SID peer");
+    assert_eq!(read_authorized_peer_file(&base), Some(sid_peer));
+
+    let uid_peer = AllowedPeer::UnixUid(1000);
+    write_authorized_peer_file(&base, &uid_peer).expect("write UID peer");
+    assert_eq!(read_authorized_peer_file(&base), Some(uid_peer));
+
+    assert!(write_authorized_peer_file(&base, &AllowedPeer::WindowsSid("WD".to_string())).is_err());
+
+    remove_authorized_peer_file(&base).expect("remove peer file");
+    assert_eq!(read_authorized_peer_file(&base), None);
+    remove_authorized_peer_file(&base).expect("second remove is no-op");
+
+    let _ = std::fs::remove_dir_all(&base);
 }

@@ -113,12 +113,11 @@ krait processes --deep
 krait quarantine list
 krait rules status
 
-# Wave 3A：可选后台守护、Chameleon 救援、24 小时时间线、系统篡改审计与 5 步原子级处置
+# Wave 3A：可选后台守护、Chameleon 救援、24 小时时间线与系统篡改审计
 krait daemon status
 krait rescue --chameleon
-krait timeline --idle-anomalies
+krait timeline --hours 24
 krait audit --system
-krait remediate --pid 1234 --preview
 ```
 
 ---

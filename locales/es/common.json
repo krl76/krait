@@ -518,7 +518,7 @@
   "guard.mode_session": "Modo sesión",
   "guard.mode_session_desc": "Se ejecuta solo durante tu sesión de usuario actual; no instala ningún servicio del sistema.",
   "guard.mode_service": "Servicio del sistema",
-  "guard.mode_service_desc": "Instala un servicio local del SO con una única aprobación de administrador para protección continua.",
+  "guard.mode_service_desc": "Instala un servicio local del SO con una única aprobación de administrador para protección continua. Nota: el Idle-Trap interactivo funciona mejor en Modo Sesión debido al aislamiento de sesiones de servicios del SO (como la Sesión 0 de Windows).",
   "guard.uninstall_service": "Detener y desinstalar servicio limpiamente",
   "guard.uninstalled_notice": "Guardia en segundo plano detenida y eliminada limpiamente sin residuos.",
   "guard.idle_trap_toggle": "Activar detección Idle-Trap de mineros ocultos",

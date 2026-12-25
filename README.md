@@ -132,12 +132,11 @@ krait processes --deep
 krait quarantine list
 krait rules status
 
-# Wave 3A: Opt-in background guard, Chameleon Rescue, 24h timeline, OS tamper audit & 5-step atomic remediation
+# Wave 3A: Opt-in background guard, Chameleon Rescue, 24h timeline & OS tamper audit
 krait daemon status
 krait rescue --chameleon
-krait timeline --idle-anomalies
+krait timeline --hours 24
 krait audit --system
-krait remediate --pid 1234 --preview
 ```
 
 ---

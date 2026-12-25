@@ -136,6 +136,14 @@ const STARTUP_APPROVED_RUN32_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32";
 const DISABLED_RUN_ONCE_SUBKEY: &str = r"Software\Krait\DisabledRunOnce";
 const DISABLED_SUFFIX: &str = ".krait-disabled";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
 
 struct OwnedHandle(HANDLE);
 
@@ -779,7 +787,7 @@ impl WindowsStartupBackend {
     }
 
     fn read_scheduled_tasks(out: &mut Vec<StartupEntry>) {
-        let Ok(output) = Command::new("schtasks").args(["/query", "/xml"]).output() else {
+        let Ok(output) = hidden_command("schtasks").args(["/query", "/xml"]).output() else {
             return;
         };
         if !output.status.success() {
@@ -1199,7 +1207,7 @@ impl StartupBackend for WindowsStartupBackend {
             "scheduled_task" => {
                 validate_scheduled_task_uri(&entry.source_location)?;
                 let flag = if enabled { "/enable" } else { "/disable" };
-                let output = Command::new("schtasks")
+                let output = hidden_command("schtasks")
                     .args(["/change", "/tn", &entry.source_location, flag])
                     .output()?;
                 if !output.status.success() {
@@ -1624,7 +1632,7 @@ impl HardwareBackend for WindowsHardwareBackend {
     }
 
     fn query_sleep_blockers(&self) -> KraitResult<Vec<SleepBlocker>> {
-        let output = Command::new("powercfg").arg("/requests").output()?;
+        let output = hidden_command("powercfg").arg("/requests").output()?;
         let stdout = decode_windows_output_with_oem(&output.stdout);
         let stderr = decode_windows_output_with_oem(&output.stderr);
         let combined = if stdout.trim().is_empty() {
@@ -2458,7 +2466,7 @@ impl GpuBackend for WindowsGpuBackend {
             if program.is_absolute() && !program.is_file() {
                 continue;
             }
-            let output = Command::new(program)
+            let output = hidden_command(program)
                 .args([
                     "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
                     "--format=csv,noheader,nounits",
@@ -2598,7 +2606,7 @@ impl WindowsTamperBackend {
                 continue;
             };
             let ps_cmd = format!("Remove-MpPreference {ps_param} $env:KRAIT_EXCLUSION_TARGET");
-            let output = Command::new(&ps_exe)
+            let output = hidden_command(&ps_exe)
                 .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
                 .env("KRAIT_EXCLUSION_TARGET", exact_val)
                 .output()?;
@@ -2753,7 +2761,7 @@ impl WindowsServiceBackend {
 
 impl ServiceBackend for WindowsServiceBackend {
     fn service_status(&self) -> KraitResult<(bool, bool)> {
-        let output = Command::new(windows_sc_exe())
+        let output = hidden_command(windows_sc_exe())
             .args(["query", WINDOWS_SERVICE_NAME])
             .output()?;
         let combined = format!(
@@ -2776,7 +2784,7 @@ impl ServiceBackend for WindowsServiceBackend {
         let bin_path = render_windows_service_bin_path(&validated)?;
         let (installed, running) = self.service_status()?;
         if !installed {
-            let create_out = Command::new(&sc_exe)
+            let create_out = hidden_command(&sc_exe)
                 .args([
                     "create",
                     WINDOWS_SERVICE_NAME,
@@ -2795,7 +2803,7 @@ impl ServiceBackend for WindowsServiceBackend {
                 ));
             }
         } else {
-            let cfg_out = Command::new(&sc_exe)
+            let cfg_out = hidden_command(&sc_exe)
                 .args([
                     "config",
                     WINDOWS_SERVICE_NAME,
@@ -2811,7 +2819,7 @@ impl ServiceBackend for WindowsServiceBackend {
         }
 
         if !running {
-            let start_out = Command::new(&sc_exe)
+            let start_out = hidden_command(&sc_exe)
                 .args(["start", WINDOWS_SERVICE_NAME])
                 .output()?;
             // 1056 = ERROR_SERVICE_ALREADY_RUNNING
@@ -2837,7 +2845,7 @@ impl ServiceBackend for WindowsServiceBackend {
         }
         let sc_exe = windows_sc_exe();
         if running {
-            let stop_out = Command::new(&sc_exe)
+            let stop_out = hidden_command(&sc_exe)
                 .args(["stop", WINDOWS_SERVICE_NAME])
                 .output()?;
             // 1062 = ERROR_SERVICE_NOT_ACTIVE
@@ -2848,7 +2856,7 @@ impl ServiceBackend for WindowsServiceBackend {
                 ));
             }
         }
-        let del_out = Command::new(&sc_exe)
+        let del_out = hidden_command(&sc_exe)
             .args(["delete", WINDOWS_SERVICE_NAME])
             .output()?;
         // 1060 = ERROR_SERVICE_DOES_NOT_EXIST

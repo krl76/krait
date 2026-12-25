@@ -894,3 +894,123 @@ fn test_atomic_remediation_step1_elevation_required_rolls_back_frozen_pids_witho
             .is_none()
     );
 }
+
+#[test]
+fn test_atomic_remediation_step1_rollback_never_reprompts_elevation_and_reconciles_controller() {
+    use krait_platform::traits::ElevationLauncher;
+    use krait_remediation::processes::ProcessController;
+
+    struct AlwaysElevatePlatform;
+
+    impl ProcessBackend for AlwaysElevatePlatform {
+        fn list_processes(&self) -> KraitResult<Vec<ProcessInfo>> {
+            Ok(Vec::new())
+        }
+
+        fn apply_control(
+            &self,
+            _pid: u32,
+            _name: &str,
+            _action: ProcessControlAction,
+        ) -> KraitResult<()> {
+            Err(KraitError::ElevationRequired {
+                action: "process_control".to_string(),
+            })
+        }
+
+        fn reveal_path(&self, _path: &Path) -> KraitResult<()> {
+            Ok(())
+        }
+    }
+
+    struct CountingCancelLauncher {
+        calls: Arc<Mutex<Vec<(u32, ProcessControlAction)>>>,
+        fail_pid: u32,
+    }
+
+    impl ElevationLauncher for CountingCancelLauncher {
+        fn run_elevated(&self, req: &ElevatedRequest) -> KraitResult<ElevatedResponse> {
+            if let ElevatedRequest::ControlProcess { pid, action, .. } = req {
+                if let Ok(mut guard) = self.calls.lock() {
+                    guard.push((*pid, *action));
+                }
+                if *pid == self.fail_pid {
+                    return Err(KraitError::ElevationRequired {
+                        action: "uac_cancelled".to_string(),
+                    });
+                }
+                return Ok(ElevatedResponse::ProcessControlled);
+            }
+            Ok(ElevatedResponse::ProcessControlled)
+        }
+    }
+
+    let dir = test_tempdir();
+    let plan = AtomicRemediationPlan {
+        root_pid: 7100,
+        process_tree: vec![
+            AtomicRemediationTarget {
+                pid: 7100,
+                name: "elev_peer_1.exe".to_string(),
+                exe_path: None,
+            },
+            AtomicRemediationTarget {
+                pid: 7101,
+                name: "elev_peer_2.exe".to_string(),
+                exe_path: None,
+            },
+        ],
+        matching_startup_entries: Vec::new(),
+        binaries_to_quarantine: Vec::new(),
+    };
+
+    let mut bundle = MockPlatform::new().into_bundle();
+    bundle.processes = Arc::new(AlwaysElevatePlatform);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let launcher = CountingCancelLauncher {
+        calls: Arc::clone(&calls),
+        fail_pid: 7101,
+    };
+
+    let store = LocalStore::open(&dir.path().join("krait.db")).expect("open store");
+    let vault =
+        QuarantineVault::open(&dir.path().join("vault"), bundle.secrets.clone()).expect("vault");
+
+    let err = execute_atomic_remediation(&plan, &bundle, Some(&launcher), &vault, &store)
+        .expect_err("cancelled elevation must propagate");
+    assert!(matches!(err, KraitError::ElevationRequired { .. }));
+
+    // Rollback must pass `None` for elevation so cancelling PID 7101 NEVER triggers a 3rd UAC
+    // prompt to unfreeze PID 7100.
+    let recorded = calls.lock().expect("calls lock").clone();
+    assert_eq!(
+        recorded,
+        vec![
+            (7100, ProcessControlAction::Freeze),
+            (7101, ProcessControlAction::Freeze),
+        ],
+        "rollback must never re-invoke elevation launcher"
+    );
+
+    // Verify ProcessController::reconcile_remediation clears terminated PIDs and retains unfrozen.
+    let mock = MockPlatform::new();
+    let mut ctrl = ProcessController::new();
+    ctrl.control(&mock, None, 8100, "a.exe", ProcessControlAction::Freeze)
+        .expect("freeze 8100");
+    ctrl.control(
+        &mock,
+        None,
+        8101,
+        "b.exe",
+        ProcessControlAction::EcoThrottle,
+    )
+    .expect("throttle 8101");
+
+    ctrl.reconcile_remediation(&[8100, 8101, 8102], &[8100, 8101]);
+    assert!(!ctrl.frozen_pids().contains(&8100));
+    assert!(!ctrl.throttled_pids().contains(&8101));
+    assert!(
+        ctrl.frozen_pids().contains(&8102),
+        "frozen PID that failed to terminate stays tracked"
+    );
+}

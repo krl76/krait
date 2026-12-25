@@ -987,10 +987,10 @@ fn test_smart_elevation_launcher_falls_back_on_unprivileged_daemon_but_never_on_
         });
     });
 
-    let launcher = krait_cli::elevation::SmartElevationLauncher {
-        ipc_endpoint: endpoint.clone(),
-        fallback: Arc::new(fallback.clone()),
-    };
+    let launcher = krait_cli::elevation::SmartElevationLauncher::new(
+        endpoint.clone(),
+        Arc::new(fallback.clone()),
+    );
 
     // Wait briefly for server loop to enter accept.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1055,10 +1055,10 @@ fn test_smart_elevation_launcher_offline_uac_cancel_invokes_fallback_exactly_onc
         s.elevation_error = Some("uac_cancelled".to_string());
     });
 
-    let launcher = krait_cli::elevation::SmartElevationLauncher {
-        ipc_endpoint: offline_endpoint,
-        fallback: Arc::new(fallback.clone()),
-    };
+    let launcher = krait_cli::elevation::SmartElevationLauncher::new(
+        offline_endpoint,
+        Arc::new(fallback.clone()),
+    );
 
     let err = launcher
         .run_elevated(&ElevatedRequest::QuerySmart)
@@ -1186,4 +1186,95 @@ fn test_chameleon_arg_builder_and_reexec_handle_hyphen_prefixed_paths() {
         .flatten()
         .collect();
     assert!(leftover.is_empty(), "zero leftover chameleon temp dirs");
+}
+
+#[test]
+fn test_chameleon_ram_elevation_selects_ipc_when_live_and_returns_none_when_offline() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+    use krait_common::guard::{DaemonMode, DaemonStatus, SmartProfile};
+    use krait_ipc::protocol::{IpcRequest, IpcResponse};
+    use krait_ipc::server::{IpcHandler, IpcServer};
+    use krait_ipc::transport::default_ipc_endpoint;
+
+    struct LiveDaemonHandler {
+        endpoint: String,
+    }
+
+    impl IpcHandler for LiveDaemonHandler {
+        fn handle(&self, req: IpcRequest) -> IpcResponse {
+            match req {
+                IpcRequest::Ping => IpcResponse::Pong {
+                    status: DaemonStatus {
+                        mode: DaemonMode::SystemService,
+                        running: true,
+                        service_installed: true,
+                        pid: Some(std::process::id()),
+                        profile: SmartProfile::Standard,
+                        ipc_endpoint: self.endpoint.clone(),
+                        uptime_secs: 10,
+                    },
+                },
+                IpcRequest::RunElevated { .. } => IpcResponse::Elevated {
+                    response: ElevatedResponse::ProcessMemoryMatches {
+                        matches: Vec::new(),
+                        scanned_bytes: 4096,
+                        regions_scanned: 1,
+                    },
+                },
+                IpcRequest::Shutdown => IpcResponse::Ack,
+                _ => IpcResponse::Ack,
+            }
+        }
+    }
+
+    let offline_dir = test_tempdir();
+    let offline_ep = default_ipc_endpoint(offline_dir.path());
+    assert!(
+        krait_cli::elevation::select_chameleon_ram_elevation(std::slice::from_ref(&offline_ep))
+            .is_none(),
+        "offline kraitd must return None instead of attempting sibling krait-elevate lookup"
+    );
+
+    let live_dir = test_tempdir();
+    let live_ep = default_ipc_endpoint(live_dir.path());
+    let server = IpcServer::bind(&live_ep).expect("bind live mock daemon");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = Arc::clone(&shutdown);
+    let handler = Arc::new(LiveDaemonHandler {
+        endpoint: live_ep.clone(),
+    });
+    let handle = thread::spawn(move || {
+        server
+            .serve_until_shutdown(handler, shutdown_clone)
+            .expect("serve live mock daemon")
+    });
+
+    let launcher =
+        krait_cli::elevation::select_chameleon_ram_elevation(&[offline_ep, live_ep.clone()])
+            .expect("live kraitd on second endpoint must return IPC-only elevation launcher");
+
+    let resp = launcher
+        .run_elevated(&ElevatedRequest::ScanProcessMemory {
+            pid: 1234,
+            name: "sample.exe".to_string(),
+            max_region_bytes: 4096,
+            max_total_bytes: 8192,
+        })
+        .expect("chameleon IPC elevation must dispatch to live kraitd");
+    assert!(matches!(
+        resp,
+        ElevatedResponse::ProcessMemoryMatches {
+            scanned_bytes: 4096,
+            regions_scanned: 1,
+            ..
+        }
+    ));
+
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = krait_ipc::client::IpcClient::new(live_ep).call(&IpcRequest::Shutdown);
+    handle.join().expect("join mock daemon");
 }

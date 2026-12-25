@@ -766,4 +766,143 @@ describe("Wave 3A Background Guard, 24h Timeline, Tamper Audit & Atomic Remediat
     expect(finalBars).toHaveLength(1);
     expect(finalBars[0]).toHaveAttribute("data-peak-cpu", "33");
   });
+
+  it("test_settings_running_null_pid_badge_and_non_stale_mount_closure", async () => {
+    const { SettingsPage } = await import("../pages/SettingsPage");
+
+    let resolveGuardSettings!: (settings: GuardSettings) => void;
+    const slowGuardSettings = new Promise<GuardSettings>((resolve) => {
+      resolveGuardSettings = resolve;
+    });
+    mockApi.getGuardSettings.mockReturnValueOnce(slowGuardSettings);
+
+    const initialStatus: DaemonStatus = {
+      ...DEFAULT_DAEMON_STATUS,
+      mode: "SystemService",
+      running: true,
+      service_installed: true,
+      pid: null,
+      profile: "Standard",
+    };
+
+    const { rerender } = render(
+      <SettingsPage
+        settings={{
+          locale: "en",
+          theme: "System",
+          stale_days_threshold: 30,
+          large_file_min_mb: 100,
+          duplicate_min_mb: 1,
+        }}
+        macosFdaStatus={null}
+        daemonStatus={initialStatus}
+        onSettingsChange={vi.fn()}
+        onOpenMacosFdaSettings={vi.fn()}
+      />,
+    );
+
+    // Running daemon with pid === null must render Guard active (service), NEVER "Not running".
+    expect(screen.getByText("Guard active (service)")).toBeInTheDocument();
+    expect(screen.queryByText("Not running")).not.toBeInTheDocument();
+
+    // Update daemonStatus prop BEFORE getGuardSettings resolves.
+    rerender(
+      <SettingsPage
+        settings={{
+          locale: "en",
+          theme: "System",
+          stale_days_threshold: 30,
+          large_file_min_mb: 100,
+          duplicate_min_mb: 1,
+        }}
+        macosFdaStatus={null}
+        daemonStatus={{
+          ...initialStatus,
+          mode: "Session",
+          service_installed: false,
+          profile: "AfkGuard",
+        }}
+        onSettingsChange={vi.fn()}
+        onOpenMacosFdaSettings={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Guard active (session)")).toBeInTheDocument();
+
+    // Now resolve the mount-time getGuardSettings with stale Off/Standard values -> must NOT clobber latest prop!
+    await act(async () => {
+      resolveGuardSettings({
+        ...DEFAULT_GUARD_SETTINGS,
+        daemon_mode: "Off",
+        active_profile: "Standard",
+      });
+    });
+
+    const sessionRadio = screen.getByRole("radio", { name: /^Session Mode/i });
+    expect(sessionRadio).toBeChecked();
+  });
+
+  it("test_security_page_atomic_remediation_removes_all_terminated_watchdog_siblings", async () => {
+    mockApi.scanProcessesDeep.mockResolvedValueOnce({
+      findings: [
+        {
+          target_path: "C:\\Users\\alice\\AppData\\Local\\Temp\\stealth-miner.exe",
+          target_pid: 7070,
+          target_name: "stealth-miner.exe",
+          sha256: "a".repeat(64),
+          score: 95,
+          verdict: "Malicious",
+          signature_status: { status: "Unsigned" },
+          evidence: [],
+          scanned_unix_secs: 1766665000,
+        },
+        {
+          target_path: "C:\\Users\\alice\\AppData\\Local\\Temp\\stealth-miner.exe",
+          target_pid: 7071,
+          target_name: "stealth-watchdog.exe",
+          sha256: "a".repeat(64),
+          score: 90,
+          verdict: "Malicious",
+          signature_status: { status: "Unsigned" },
+          evidence: [],
+          scanned_unix_secs: 1766665000,
+        },
+      ],
+      ram_skipped_elevation_count: 0,
+    });
+
+    const user = userEvent.setup();
+    render(<SecurityPage />);
+
+    await user.click(
+      await screen.findByRole("button", { name: "Deep Process & RAM Scan" }),
+    );
+    await waitFor(() => {
+      expect(screen.getByText("stealth-miner.exe")).toBeInTheDocument();
+      expect(screen.getByText("stealth-watchdog.exe")).toBeInTheDocument();
+    });
+
+    const atomicButtons = screen.getAllByRole("button", {
+      name: "5-Step Atomic Cleanup",
+    });
+    await user.click(atomicButtons[0]!);
+    await waitFor(() => {
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: "Run Atomic Remediation" }),
+    );
+    await waitFor(() => {
+      expect(mockApi.executeAtomicRemediation).toHaveBeenCalledWith(7070, false);
+    });
+
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => {
+      expect(screen.queryByText("stealth-miner.exe")).not.toBeInTheDocument();
+      expect(
+        screen.queryByText("stealth-watchdog.exe"),
+      ).not.toBeInTheDocument();
+    });
+  });
 });

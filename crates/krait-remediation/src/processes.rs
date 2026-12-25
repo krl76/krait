@@ -104,6 +104,21 @@ impl ProcessController {
         self.throttled_pids.clone()
     }
 
+    /// Reconciles local freeze/throttle tracking after an atomic remediation run:
+    /// removes every terminated PID from frozen/throttled tracking, and retains any PID
+    /// that was frozen during Step 1 but did not terminate in Step 4 so exit guards remain accurate.
+    pub fn reconcile_remediation(&mut self, frozen: &[u32], terminated: &[u32]) {
+        for &pid in frozen {
+            self.frozen
+                .entry(pid)
+                .or_insert_with(|| format!("pid-{pid}"));
+        }
+        for &pid in terminated {
+            self.frozen.remove(&pid);
+            self.throttled_pids.remove(&pid);
+        }
+    }
+
     /// Attempts to resume every tracked frozen PID and returns those successfully unfrozen.
     ///
     /// Processes that have already exited ([`KraitError::NotFound`]) are cleanly dropped

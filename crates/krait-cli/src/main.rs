@@ -17,7 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use krait_cli::chameleon::{build_chameleon_rescue_args, run_chameleon_reexec};
-use krait_cli::elevation::{SmartElevationLauncher, validate_sibling_daemon_binary_in_dir};
+use krait_cli::elevation::{
+    SmartElevationLauncher, select_chameleon_ram_elevation, validate_sibling_daemon_binary_in_dir,
+};
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse, map_elevated_error};
 use krait_common::guard::{
     DaemonMode, DaemonStatus, GpuMetrics, IdleTrapFinding, ServiceAction, SmartProfile,
@@ -40,7 +42,10 @@ use krait_engine::updater::SignedDbUpdater;
 use krait_engine::yara_engine::{BUNDLED_STARTER_VERSION, YaraEngine};
 use krait_ipc::client::IpcClient;
 use krait_ipc::protocol::{IpcRequest, IpcResponse};
-use krait_ipc::transport::default_ipc_endpoint;
+use krait_ipc::transport::{
+    candidate_ipc_endpoints, current_user_allowed_peer, default_ipc_endpoint,
+    remove_authorized_peer_file, system_service_data_dir, write_authorized_peer_file,
+};
 use krait_platform::native_platform;
 use krait_platform::traits::{ElevationLauncher, HardwareBackend};
 use krait_remediation::caches::{
@@ -752,10 +757,10 @@ fn run_processes(args: ProcessesArgs, json: bool, bundle: &Bundle) -> anyhow::Re
             LocalStore::open(&data_dir.join(STORE_FILE_NAME)).context("failed to open store")?;
         let scanner = build_scanner(&data_dir, &store, &platform)?;
         let elev_launcher: Option<Box<dyn ElevationLauncher>> = if args.ram && args.elevate {
-            Some(Box::new(SmartElevationLauncher {
-                ipc_endpoint: default_ipc_endpoint(&data_dir),
-                fallback: platform.elevation.clone(),
-            }))
+            Some(Box::new(SmartElevationLauncher::with_endpoints(
+                candidate_ipc_endpoints(&data_dir),
+                platform.elevation.clone(),
+            )))
         } else {
             None
         };
@@ -1514,9 +1519,7 @@ fn run_rescue(
 
     let platform = native_platform();
     let data_dir = resolve_data_dir(args.data_dir)?;
-    let endpoint = args
-        .endpoint
-        .unwrap_or_else(|| default_ipc_endpoint(&data_dir));
+    let endpoints = resolve_candidate_endpoints(&data_dir, args.endpoint);
     let store =
         LocalStore::open(&data_dir.join(STORE_FILE_NAME)).context("failed to open local store")?;
     let scanner = build_scanner(&data_dir, &store, &platform)?;
@@ -1533,10 +1536,20 @@ fn run_rescue(
 
     let process_findings = if args.deep_processes || args.ram {
         let elev_launcher: Option<Box<dyn ElevationLauncher>> = if args.ram && args.elevate {
-            Some(Box::new(SmartElevationLauncher {
-                ipc_endpoint: endpoint,
-                fallback: platform.elevation.clone(),
-            }))
+            if chameleon_child {
+                let ipc_only = select_chameleon_ram_elevation(&endpoints);
+                if ipc_only.is_none() {
+                    eprintln!(
+                        "warning: kraitd is offline; Chameleon rescue cannot launch krait-elevate from its ephemeral temp directory and will proceed with unprivileged RAM inspection"
+                    );
+                }
+                ipc_only
+            } else {
+                Some(Box::new(SmartElevationLauncher::with_endpoints(
+                    endpoints,
+                    platform.elevation.clone(),
+                )))
+            }
         } else {
             None
         };
@@ -1593,15 +1606,15 @@ fn run_timeline(args: TimelineArgs, json: bool, bundle: &Bundle) -> anyhow::Resu
     let window_hours = args.hours.clamp(1, 24);
     let window_secs = u64::from(window_hours).saturating_mul(3600);
     let data_dir = resolve_data_dir(args.data_dir)?;
-    let endpoint = args
-        .endpoint
-        .unwrap_or_else(|| default_ipc_endpoint(&data_dir));
+    let endpoints = resolve_candidate_endpoints(&data_dir, args.endpoint);
 
-    let client = IpcClient::new(endpoint).with_timeout(Duration::from_secs(2));
-    let (source, samples, spikes, idle_trap_findings) = match client
-        .call(&IpcRequest::GetTimeline { window_secs })
-    {
-        Ok(IpcResponse::Timeline { samples, spikes }) => {
+    let (source, samples, spikes, idle_trap_findings) = match IpcClient::call_first_available(
+        &endpoints,
+        Duration::from_secs(2),
+        &IpcRequest::GetTimeline { window_secs },
+    ) {
+        Ok((used_ep, IpcResponse::Timeline { samples, spikes })) => {
+            let client = IpcClient::new(used_ep).with_timeout(Duration::from_secs(2));
             let findings = match client.call(&IpcRequest::ListIdleTrapFindings { limit: 50 }) {
                 Ok(IpcResponse::IdleTrapFindings { findings }) => findings,
                 _ => Vec::new(),
@@ -1726,13 +1739,11 @@ fn run_audit(args: AuditArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()>
         };
         let elev_launcher: Option<Box<dyn ElevationLauncher>> = if args.elevate {
             let data_dir = resolve_data_dir(args.data_dir)?;
-            let endpoint = args
-                .endpoint
-                .unwrap_or_else(|| default_ipc_endpoint(&data_dir));
-            Some(Box::new(SmartElevationLauncher {
-                ipc_endpoint: endpoint,
-                fallback: platform.elevation.clone(),
-            }))
+            let endpoints = resolve_candidate_endpoints(&data_dir, args.endpoint);
+            Some(Box::new(SmartElevationLauncher::with_endpoints(
+                endpoints,
+                platform.elevation.clone(),
+            )))
         } else {
             None
         };
@@ -1764,16 +1775,25 @@ fn run_audit(args: AuditArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()>
     Ok(())
 }
 
+fn resolve_candidate_endpoints(data_dir: &Path, explicit: Option<String>) -> Vec<String> {
+    match explicit {
+        Some(ep) => vec![ep],
+        None => candidate_ipc_endpoints(data_dir),
+    }
+}
+
 fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<()> {
     let data_dir = resolve_data_dir(args.data_dir)?;
-    let endpoint = args
+    let session_endpoint = args
         .endpoint
+        .clone()
         .unwrap_or_else(|| default_ipc_endpoint(&data_dir));
+    let endpoints = resolve_candidate_endpoints(&data_dir, args.endpoint);
     let platform = native_platform();
 
     match args.command {
         DaemonCommand::Status => {
-            let status = query_daemon_status(&data_dir, &endpoint, &platform)?;
+            let status = query_daemon_status(&data_dir, &endpoints, &platform)?;
             if json {
                 print_json(&status)?;
             } else {
@@ -1781,7 +1801,8 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
             }
         }
         DaemonCommand::StartSession => {
-            let client = IpcClient::new(endpoint.clone()).with_timeout(Duration::from_secs(2));
+            let client =
+                IpcClient::new(session_endpoint.clone()).with_timeout(Duration::from_secs(2));
             let status = match client.call(&IpcRequest::GetStatus) {
                 Ok(IpcResponse::Status { status }) => status,
                 _ => {
@@ -1792,7 +1813,7 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
                     let _child = Command::new(&daemon_bin)
                         .args(["--foreground", "--data-dir"])
                         .arg(&data_dir)
-                        .args(["--endpoint", &endpoint])
+                        .args(["--endpoint", &session_endpoint])
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
@@ -1826,13 +1847,16 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
             }
         }
         DaemonCommand::Stop => {
-            let client = IpcClient::new(endpoint.clone()).with_timeout(Duration::from_secs(2));
-            let stopped = match client.call(&IpcRequest::Shutdown) {
-                Ok(IpcResponse::Ack) => true,
-                Ok(IpcResponse::Error { message, .. }) => {
+            let (stopped, stopped_ep) = match IpcClient::call_first_available(
+                &endpoints,
+                Duration::from_secs(2),
+                &IpcRequest::Shutdown,
+            ) {
+                Ok((ep, IpcResponse::Ack)) => (true, ep),
+                Ok((_, IpcResponse::Error { message, .. })) => {
                     bail!("kraitd rejected shutdown request: {message}");
                 }
-                _ => false,
+                _ => (false, session_endpoint.clone()),
             };
             if data_dir.join(STORE_FILE_NAME).is_file() {
                 persist_guard_settings(&data_dir, Some(DaemonMode::Off), None)?;
@@ -1841,7 +1865,7 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
             if json {
                 print_json(&DaemonStopJsonOutput {
                     stopped,
-                    ipc_endpoint: endpoint,
+                    ipc_endpoint: stopped_ep,
                 })?;
             } else {
                 println!("{}", bundle.t("guard.stopped"));
@@ -1850,6 +1874,9 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
         DaemonCommand::Install => {
             if platform.permissions.is_elevated() {
                 let daemon_bin = resolve_sibling_daemon_binary()?;
+                if let Some(peer) = current_user_allowed_peer() {
+                    let _ = write_authorized_peer_file(&system_service_data_dir(), &peer);
+                }
                 platform
                     .service
                     .install_and_start_service(&daemon_bin)
@@ -1864,7 +1891,7 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
                 handle_service_elevated_response(resp)?;
             }
             persist_guard_settings(&data_dir, Some(DaemonMode::SystemService), None)?;
-            let status = query_daemon_status(&data_dir, &endpoint, &platform)?;
+            let status = query_daemon_status(&data_dir, &endpoints, &platform)?;
             if json {
                 print_json(&status)?;
             } else {
@@ -1872,27 +1899,46 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
             }
         }
         DaemonCommand::Uninstall => {
-            let client = IpcClient::new(endpoint.clone()).with_timeout(Duration::from_secs(2));
-            let _ = client.call(&IpcRequest::Shutdown);
-
-            if platform.permissions.is_elevated() {
-                platform
-                    .service
-                    .stop_and_uninstall_service()
-                    .context("failed to stop and uninstall kraitd service")?;
-            } else {
-                let resp = platform
-                    .elevation
-                    .run_elevated(&ElevatedRequest::ManageDaemonService {
-                        action: ServiceAction::StopAndUninstall,
-                    })
-                    .context("failed to uninstall kraitd service via krait-elevate")?;
-                handle_service_elevated_response(resp)?;
+            // Check OS service status FIRST and invoke elevated StopAndUninstall directly
+            // BEFORE sending IPC Shutdown to any Session daemon, so cancelling elevation
+            // never leaves a running SystemService broken/stopped.
+            let (service_installed, service_running) =
+                platform.service.service_status().unwrap_or((false, false));
+            let mut service_uninstalled = false;
+            if service_installed || service_running {
+                if platform.permissions.is_elevated() {
+                    platform
+                        .service
+                        .stop_and_uninstall_service()
+                        .context("failed to stop and uninstall kraitd service")?;
+                    let _ = remove_authorized_peer_file(&system_service_data_dir());
+                } else {
+                    let resp = platform
+                        .elevation
+                        .run_elevated(&ElevatedRequest::ManageDaemonService {
+                            action: ServiceAction::StopAndUninstall,
+                        })
+                        .context("failed to uninstall kraitd service via krait-elevate")?;
+                    handle_service_elevated_response(resp)?;
+                }
+                service_uninstalled = true;
             }
+
+            if let Ok((ep, IpcResponse::Pong { status })) = IpcClient::call_first_available(
+                &endpoints,
+                Duration::from_secs(2),
+                &IpcRequest::Ping,
+            ) && (status.mode == DaemonMode::Session || service_uninstalled)
+            {
+                let _ = IpcClient::new(ep)
+                    .with_timeout(Duration::from_secs(2))
+                    .call(&IpcRequest::Shutdown);
+            }
+
             if data_dir.join(STORE_FILE_NAME).is_file() {
                 persist_guard_settings(&data_dir, Some(DaemonMode::Off), None)?;
             }
-            let status = query_daemon_status(&data_dir, &endpoint, &platform)?;
+            let status = query_daemon_status(&data_dir, &endpoints, &platform)?;
             if json {
                 print_json(&status)?;
             } else {
@@ -1906,17 +1952,20 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
                 ProfileArg::Afk => SmartProfile::AfkGuard,
                 ProfileArg::Focus => SmartProfile::FocusGame,
             };
-            let client = IpcClient::new(endpoint.clone()).with_timeout(Duration::from_secs(2));
-            let status = match client.call(&IpcRequest::SetProfile {
-                profile: smart_profile,
-            }) {
-                Ok(IpcResponse::Status { status }) => status,
-                Ok(IpcResponse::Error { message, .. }) => {
+            let status = match IpcClient::call_first_available(
+                &endpoints,
+                Duration::from_secs(2),
+                &IpcRequest::SetProfile {
+                    profile: smart_profile,
+                },
+            ) {
+                Ok((_, IpcResponse::Status { status })) => status,
+                Ok((_, IpcResponse::Error { message, .. })) => {
                     bail!("kraitd failed to update profile: {message}");
                 }
                 _ => {
                     persist_guard_settings(&data_dir, None, Some(smart_profile))?;
-                    query_daemon_status(&data_dir, &endpoint, &platform)?
+                    query_daemon_status(&data_dir, &endpoints, &platform)?
                 }
             };
 
@@ -1933,19 +1982,17 @@ fn run_daemon(args: DaemonArgs, json: bool, bundle: &Bundle) -> anyhow::Result<(
 
 fn query_daemon_status(
     data_dir: &Path,
-    endpoint: &str,
+    endpoints: &[String],
     platform: &krait_platform::PlatformBundle,
 ) -> anyhow::Result<DaemonStatus> {
-    let client = IpcClient::new(endpoint.to_string()).with_timeout(Duration::from_secs(2));
-    if let Ok(IpcResponse::Status { status }) = client.call(&IpcRequest::GetStatus) {
+    if let Ok((_, IpcResponse::Status { status })) =
+        IpcClient::call_first_available(endpoints, Duration::from_secs(2), &IpcRequest::GetStatus)
+    {
         return Ok(status);
     }
 
-    let service_installed = platform
-        .service
-        .service_status()
-        .map(|(installed, _)| installed)
-        .unwrap_or(false);
+    let (service_installed, service_running) =
+        platform.service.service_status().unwrap_or((false, false));
     let store_path = data_dir.join(STORE_FILE_NAME);
     let profile = if store_path.is_file() {
         let store = LocalStore::open(&store_path).context("failed to open local store")?;
@@ -1958,12 +2005,19 @@ fn query_daemon_status(
     };
 
     Ok(DaemonStatus {
-        mode: DaemonMode::Off,
-        running: false,
+        mode: if service_running {
+            DaemonMode::SystemService
+        } else {
+            DaemonMode::Off
+        },
+        running: service_running,
         service_installed,
         pid: None,
         profile,
-        ipc_endpoint: endpoint.to_string(),
+        ipc_endpoint: endpoints
+            .first()
+            .cloned()
+            .unwrap_or_else(|| default_ipc_endpoint(data_dir)),
         uptime_secs: 0,
     })
 }

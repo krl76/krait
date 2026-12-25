@@ -1043,3 +1043,160 @@ fn test_daemon_mode_session_uninstalls_existing_system_service_and_waits_for_shu
     state.stop_session_daemon();
     handle_3.join().expect("join mock daemon 3");
 }
+
+#[test]
+fn test_cancelled_service_uninstall_never_sends_ipc_shutdown_and_sidecar_prefers_host_triple() {
+    use krait_app_lib::commands::find_daemon_binary_in_dir;
+
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let store_path = tmp.path().join("krait-cancel-svc").join("krait.db");
+
+    let mock = MockPlatform::new();
+    let state = AppState::new_with_platform(mock.clone().into_bundle(), &store_path)
+        .expect("build AppState");
+
+    let shutdown_seen = Arc::new(AtomicBool::new(false));
+    let server = IpcServer::bind(&state.ipc_endpoint).expect("bind mock system service");
+    let flag = Arc::new(AtomicBool::new(false));
+    let handler = Arc::new(MockIpcDaemon {
+        status: DaemonStatus {
+            mode: DaemonMode::SystemService,
+            running: true,
+            service_installed: true,
+            pid: Some(7777),
+            profile: SmartProfile::Standard,
+            ipc_endpoint: state.ipc_endpoint.clone(),
+            uptime_secs: 90,
+        },
+        shutdown_delay: Duration::ZERO,
+        shutdown_seen: Arc::clone(&shutdown_seen),
+    });
+    let flag_thread = Arc::clone(&flag);
+    let handle = std::thread::spawn(move || {
+        let _ = server.serve_until_shutdown(handler, flag_thread);
+    });
+
+    // User cancels UAC/pkexec/osascript during uninstall -> running SystemService must NOT receive Shutdown!
+    mock.configure(|s| {
+        s.service_installed = true;
+        s.service_running = true;
+        s.elevation_error = Some("uac_cancelled".to_string());
+    });
+
+    assert!(uninstall_daemon_service_core(&state).is_err());
+    assert!(
+        !shutdown_seen.load(Ordering::Acquire),
+        "cancelling elevated uninstall must NEVER send Shutdown to running SystemService"
+    );
+    assert!(set_daemon_mode_core(&state, DaemonMode::Off).is_err());
+    assert!(
+        !shutdown_seen.load(Ordering::Acquire),
+        "cancelling Off transition must NEVER send Shutdown to running SystemService"
+    );
+    assert!(set_daemon_mode_core(&state, DaemonMode::Session).is_err());
+    assert!(
+        !shutdown_seen.load(Ordering::Acquire),
+        "cancelling Session transition must NEVER send Shutdown to running SystemService"
+    );
+
+    // Also verify stop_session_daemon itself never shuts down a SystemService daemon.
+    state.stop_session_daemon();
+    assert!(
+        !shutdown_seen.load(Ordering::Acquire),
+        "stop_session_daemon must never send Shutdown to a SystemService daemon"
+    );
+
+    // Tear down mock server cleanly.
+    flag.store(true, Ordering::SeqCst);
+    let _ = IpcClient::new(state.ipc_endpoint.clone()).call(&IpcRequest::Shutdown);
+    handle.join().expect("join mock system service");
+
+    // Verify find_daemon_binary_in_dir prefers the exact host target-triple sidecar over an
+    // alphabetically earlier foreign sidecar (e.g. aarch64 before x86_64).
+    let bin_dir = tmp.path().join("sidecar-pref");
+    std::fs::create_dir_all(&bin_dir).expect("create bin_dir");
+    let foreign = if cfg!(windows) {
+        "kraitd-aaa-unknown-foreign.exe"
+    } else {
+        "kraitd-aaa-unknown-foreign"
+    };
+    let host_triple = {
+        let arch = std::env::consts::ARCH;
+        if cfg!(target_os = "windows") {
+            format!("kraitd-{arch}-pc-windows-msvc.exe")
+        } else if cfg!(target_os = "macos") {
+            format!("kraitd-{arch}-apple-darwin")
+        } else {
+            format!("kraitd-{arch}-unknown-linux-gnu")
+        }
+    };
+    std::fs::write(bin_dir.join(foreign), b"foreign-stub").expect("write foreign");
+    std::fs::write(bin_dir.join(&host_triple), b"host-stub").expect("write host");
+
+    let chosen = find_daemon_binary_in_dir(&bin_dir).expect("must find host sidecar");
+    assert_eq!(
+        chosen.file_name().and_then(|n| n.to_str()),
+        Some(host_triple.as_str()),
+        "must prefer exact host target-triple sidecar over alphabetically earlier foreign sidecar"
+    );
+
+    // Verify execute_atomic_remediation_core reconciles state.process_controller and does not hold state.store.
+    let bin_file = tmp.path().join("reconcile-miner.bin");
+    std::fs::write(&bin_file, b"synthetic-miner").expect("write miner");
+    mock.configure(|s| {
+        s.elevation_error = None;
+        s.processes = vec![
+            ProcessInfo {
+                pid: 9901,
+                parent_pid: Some(1),
+                name: "reconcile-miner.bin".to_string(),
+                exe_path: Some(bin_file.clone()),
+                cpu_percent: 40.0,
+                memory_bytes: 1024 * 1024,
+                disk_write_bytes_per_sec: 0,
+                disk_written_total_bytes: 0,
+                is_frozen: false,
+                is_throttled: false,
+                is_protected: false,
+                hogs: Vec::new(),
+            },
+            ProcessInfo {
+                pid: 9902,
+                parent_pid: Some(9901),
+                name: "reconcile-watchdog.bin".to_string(),
+                exe_path: Some(bin_file.clone()),
+                cpu_percent: 5.0,
+                memory_bytes: 1024 * 1024,
+                disk_write_bytes_per_sec: 0,
+                disk_written_total_bytes: 0,
+                is_frozen: false,
+                is_throttled: false,
+                is_protected: false,
+                hogs: Vec::new(),
+            },
+        ];
+        s.startup_entries.clear();
+    });
+    control_process_core(
+        &state,
+        9901,
+        "reconcile-miner.bin".to_string(),
+        ProcessControlAction::Freeze,
+        false,
+    )
+    .expect("pre-freeze 9901");
+    assert_eq!(list_frozen_pids_core(&state).expect("frozen"), vec![9901]);
+
+    // Hold state.store lock across execute_atomic_remediation_core to prove it uses a short-lived WAL handle.
+    let _held_store = state.store.lock().expect("lock store");
+    let report =
+        execute_atomic_remediation_core(&state, 9901, false).expect("atomic remediation succeeds");
+    drop(_held_store);
+    assert_eq!(report.terminated_pids, vec![9901, 9902]);
+    assert!(
+        list_frozen_pids_core(&state)
+            .expect("frozen after remediation")
+            .is_empty(),
+        "terminated PIDs must be cleared from AppState.process_controller"
+    );
+}

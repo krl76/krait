@@ -5,7 +5,7 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { kraitApi } from "../api/tauri";
@@ -96,6 +96,8 @@ export function SettingsPage({
   const [localDaemonStatus, setLocalDaemonStatus] =
     useState<DaemonStatus | null>(null);
   const daemonStatus = externalDaemonStatus ?? localDaemonStatus;
+  const externalDaemonStatusRef = useRef(externalDaemonStatus);
+  externalDaemonStatusRef.current = externalDaemonStatus;
   const [idleSecsInput, setIdleSecsInput] = useState(
     String(DEFAULT_GUARD_SETTINGS.idle_threshold_secs),
   );
@@ -161,10 +163,15 @@ export function SettingsPage({
       .getGuardSettings?.()
       .then((loaded) => {
         if (active) {
+          const latestExternal = externalDaemonStatusRef.current;
           setGuardSettings((prev) => ({
             ...loaded,
-            active_profile: externalDaemonStatus?.profile ?? loaded.active_profile ?? prev.active_profile,
-            daemon_mode: externalDaemonStatus?.mode ?? loaded.daemon_mode ?? prev.daemon_mode,
+            active_profile:
+              latestExternal?.profile ??
+              loaded.active_profile ??
+              prev.active_profile,
+            daemon_mode:
+              latestExternal?.mode ?? loaded.daemon_mode ?? prev.daemon_mode,
           }));
           setIdleSecsInput(String(loaded.idle_threshold_secs));
           setIdleCpuInput(String(loaded.idle_cpu_threshold));
@@ -523,8 +530,12 @@ export function SettingsPage({
                   : "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
               }`}
             >
-              {daemonStatus?.running && daemonStatus.pid !== null
-                ? t("guard.running_pid", { pid: String(daemonStatus.pid) })
+              {daemonStatus?.running
+                ? daemonStatus.pid !== null
+                  ? t("guard.running_pid", { pid: String(daemonStatus.pid) })
+                  : daemonStatus.mode === "SystemService"
+                    ? t("guard.pill_service")
+                    : t("guard.pill_session")
                 : t("guard.stopped")}
             </span>
             <span className="rounded-full bg-slate-100 px-2.5 py-0.5 font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">

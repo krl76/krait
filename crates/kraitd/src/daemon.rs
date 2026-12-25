@@ -18,6 +18,7 @@ use krait_common::store::LocalStore;
 use krait_engine::yara_engine::YaraEngine;
 use krait_ipc::protocol::{IpcRequest, IpcResponse};
 use krait_ipc::server::{IpcHandler, IpcServer};
+use krait_ipc::transport::read_authorized_peer_file;
 use krait_platform::PlatformBundle;
 use krait_remediation::tamper::TamperAuditor;
 use krait_telemetry::idle_trap::{IdleObservation, IdleTrapCorrelator};
@@ -87,7 +88,18 @@ impl InstanceLock {
                 )));
             }
         } else {
-            fs::create_dir_all(data_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(data_dir)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(data_dir)?;
+            }
         }
 
         let dir_meta = fs::symlink_metadata(data_dir)?;
@@ -271,7 +283,12 @@ impl KraitDaemon {
     where
         F: FnOnce(),
     {
-        let server = IpcServer::bind(&self.endpoint)?;
+        let allowed_peer = if self.mode == DaemonMode::SystemService {
+            read_authorized_peer_file(&self.data_dir)
+        } else {
+            None
+        };
+        let server = IpcServer::bind_with_allowed_peer(&self.endpoint, allowed_peer)?;
 
         let sampler_platform = self.platform.clone();
         let sampler_data_dir = self.data_dir.clone();
@@ -467,18 +484,19 @@ fn run_sampler_loop(
     // Capture an immediate baseline timeline sample so fresh sessions have data right away.
     record_timeline_sample(&platform, &store);
 
-    let mut last_timeline = Instant::now();
-    let mut last_idle_poll = Instant::now();
+    let mut next_timeline = Instant::now() + timeline_interval;
+    let mut next_idle_poll = Instant::now() + idle_poll_interval;
 
     while !shutdown.load(Ordering::Acquire) {
-        if last_timeline.elapsed() >= timeline_interval {
+        let tick_start = Instant::now();
+        if tick_start >= next_timeline {
+            next_timeline = tick_start + timeline_interval;
             record_timeline_sample(&platform, &store);
-            last_timeline = Instant::now();
         }
 
-        if last_idle_poll.elapsed() >= idle_poll_interval {
+        if tick_start >= next_idle_poll {
+            next_idle_poll = tick_start + idle_poll_interval;
             poll_idle_trap(&platform, &store, &correlator, yara.as_ref());
-            last_idle_poll = Instant::now();
         }
 
         thread::sleep(SAMPLER_WAKE_TICK);
@@ -503,6 +521,16 @@ fn poll_idle_trap(
     correlator: &Arc<Mutex<IdleTrapCorrelator>>,
     yara: Option<&YaraEngine>,
 ) {
+    // Short-circuit immediately when Idle-Trap is disabled or FocusGame is active so we skip
+    // process enumeration, GPU queries, and user-idle checks completely.
+    let active = correlator
+        .lock()
+        .map(|corr| corr.is_active())
+        .unwrap_or(false);
+    if !active {
+        return;
+    }
+
     let Ok(processes) = platform.processes.list_processes() else {
         return;
     };

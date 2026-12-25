@@ -2612,7 +2612,7 @@ pub fn validate_daemon_binary_path(daemon_binary: &Path) -> KraitResult<PathBuf>
         .ok_or_else(|| KraitError::InvalidInput("daemon binary path must be valid UTF-8".into()))?;
     if raw.trim().is_empty()
         || raw.chars().any(char::is_control)
-        || raw.contains(['<', '>', '&', '"', '\'', '`', '$', ';', '|'])
+        || raw.contains(['<', '>', '&', '"', '\'', '`', '$', ';', '|', '%'])
     {
         return Err(KraitError::InvalidInput(
             "daemon binary path contains forbidden characters".into(),
@@ -2663,7 +2663,7 @@ pub fn render_macos_launchd_plist(daemon_binary: &Path) -> KraitResult<String> {
         .ok_or_else(|| KraitError::InvalidInput("daemon binary path must be valid UTF-8".into()))?;
     if raw.trim().is_empty()
         || raw.chars().any(char::is_control)
-        || raw.contains(['<', '>', '&', '"', '\''])
+        || raw.contains(['<', '>', '&', '"', '\'', '%'])
     {
         return Err(KraitError::InvalidInput(
             "daemon binary path contains forbidden XML or control characters".into(),
@@ -2679,7 +2679,7 @@ pub fn render_macos_launchd_plist(daemon_binary: &Path) -> KraitResult<String> {
   <key>ProgramArguments</key>
   <array>
     <string>{raw}</string>
-    <string>--foreground</string>
+    <string>--service</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -2700,7 +2700,7 @@ pub fn render_windows_service_bin_path(daemon_binary: &Path) -> KraitResult<Stri
         .ok_or_else(|| KraitError::InvalidInput("daemon binary path must be valid UTF-8".into()))?;
     if raw.trim().is_empty()
         || raw.chars().any(char::is_control)
-        || raw.contains(['<', '>', '&', '"', '\'', '`', '$', ';', '|'])
+        || raw.contains(['<', '>', '&', '"', '\'', '`', '$', ';', '|', '%'])
     {
         return Err(KraitError::InvalidInput(
             "daemon binary path contains forbidden service or control characters".into(),
@@ -2716,13 +2716,13 @@ pub fn render_linux_systemd_unit(daemon_binary: &Path) -> KraitResult<String> {
         .ok_or_else(|| KraitError::InvalidInput("daemon binary path must be valid UTF-8".into()))?;
     if raw.trim().is_empty()
         || raw.chars().any(char::is_control)
-        || raw.contains(['<', '>', '&', '"', '\'', '`', '$', ';', '|'])
+        || raw.contains(['<', '>', '&', '"', '\'', '`', '$', ';', '|', '%', '\\'])
     {
         return Err(KraitError::InvalidInput(
             "daemon binary path contains forbidden unit or control characters".into(),
         ));
     }
     Ok(format!(
-        "[Unit]\nDescription=Krait Opt-In Background Guard ({LINUX_SYSTEMD_UNIT})\nAfter=local-fs.target\n\n[Service]\nType=simple\nExecStart=\"{raw}\" --foreground\nRestart=on-failure\nRestartSec=5\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=multi-user.target\n"
+        "[Unit]\nDescription=Krait Opt-In Background Guard ({LINUX_SYSTEMD_UNIT})\nAfter=local-fs.target\n\n[Service]\nType=simple\nExecStart=\"{raw}\" --service\nRestart=on-failure\nRestartSec=5\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=multi-user.target\n"
     ))
 }

@@ -518,7 +518,7 @@
   "guard.mode_session": "会话模式",
   "guard.mode_session_desc": "仅在当前用户会话中运行，不安装系统服务。",
   "guard.mode_service": "系统服务",
-  "guard.mode_service_desc": "通过一次性管理员授权安装本地系统服务，提供持续防护。",
+  "guard.mode_service_desc": "通过一次性管理员授权安装本地系统服务，提供持续防护。注意：由于操作系统服务会话隔离（如 Windows Session 0），交互式闲置陷阱在会话模式下效果最佳。",
   "guard.uninstall_service": "停止并彻底卸载服务",
   "guard.uninstalled_notice": "已停止并彻底移除后台守护服务，无任何残留。",
   "guard.idle_trap_toggle": "启用空闲陷阱（Idle-Trap）隐藏挖矿检测",

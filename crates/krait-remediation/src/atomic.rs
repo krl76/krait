@@ -256,7 +256,9 @@ pub fn execute_atomic_remediation(
             Ok(()) => frozen_pids.push(target.pid),
             Err(KraitError::NotFound(_)) => {}
             Err(KraitError::ElevationRequired { action }) => {
-                let _ = controller.unfreeze_all(&*platform.processes, elev);
+                // Pass `None` for elevation during rollback so cancelling a UAC/pkexec/osascript
+                // prompt NEVER triggers an extra elevation prompt while unfreezing peer PIDs.
+                let _ = controller.unfreeze_all(&*platform.processes, None);
                 return Err(KraitError::ElevationRequired { action });
             }
             Err(err) => {

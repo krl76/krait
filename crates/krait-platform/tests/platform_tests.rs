@@ -1652,10 +1652,15 @@ fn test_wave3a_auxiliary_parsers_service_manifest_validation_and_native_smoke() 
         assert_eq!(no_op_repair.finding_id, hosts_findings[0].id);
     }
 
-    // Service manifest rendering & path validation reject injection/relative/missing paths.
+    // Service manifest rendering & path validation reject injection/relative/missing/%/\ paths.
     assert!(validate_daemon_binary_path(Path::new("relative/kraitd")).is_err());
+    assert!(validate_daemon_binary_path(Path::new("/opt/%TEMP%/kraitd")).is_err());
+    assert!(validate_daemon_binary_path(Path::new(r"C:\Users\%USERNAME%\kraitd.exe")).is_err());
     assert!(render_macos_launchd_plist(Path::new("/opt/krait/<evil>")).is_err());
+    assert!(render_macos_launchd_plist(Path::new("/opt/krait/%i/kraitd")).is_err());
     assert!(render_linux_systemd_unit(Path::new("/opt/krait/bad;cmd")).is_err());
+    assert!(render_linux_systemd_unit(Path::new("/opt/krait/%n/kraitd")).is_err());
+    assert!(render_linux_systemd_unit(Path::new(r"/opt/krait\evil/kraitd")).is_err());
 
     let tmp_base = env!("CARGO_TARGET_TMPDIR");
     std::fs::create_dir_all(tmp_base).expect("create CARGO_TARGET_TMPDIR");
@@ -1671,11 +1676,11 @@ fn test_wave3a_auxiliary_parsers_service_manifest_validation_and_native_smoke() 
         render_macos_launchd_plist(Path::new("/Applications/Krait.app/Contents/MacOS/kraitd"))
             .expect("valid plist");
     assert!(plist_xml.contains(MACOS_LAUNCHD_LABEL));
-    assert!(plist_xml.contains("--foreground"));
+    assert!(plist_xml.contains("--service"));
 
     let unit = render_linux_systemd_unit(Path::new("/usr/lib/krait/kraitd")).expect("valid unit");
     assert!(unit.contains(LINUX_SYSTEMD_UNIT));
-    assert!(unit.contains("--foreground"));
+    assert!(unit.contains("--service"));
 
     let win_bin_path =
         render_windows_service_bin_path(Path::new(r"C:\Program Files\Krait\kraitd.exe"))
@@ -1685,6 +1690,7 @@ fn test_wave3a_auxiliary_parsers_service_manifest_validation_and_native_smoke() 
         r#""C:\Program Files\Krait\kraitd.exe" --service"#
     );
     assert!(render_windows_service_bin_path(Path::new(r#"C:\bad"path\kraitd.exe"#)).is_err());
+    assert!(render_windows_service_bin_path(Path::new(r"C:\Users\%TEMP%\kraitd.exe")).is_err());
 
     // Native host smoke checks: idle, gpu, tamper audit, and service status must not panic.
     let platform = native_platform();

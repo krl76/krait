@@ -16,7 +16,9 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Context;
 use clap::Parser;
 use krait_common::guard::DaemonMode;
-use krait_ipc::transport::default_ipc_endpoint;
+use krait_ipc::transport::{
+    default_ipc_endpoint, system_service_data_dir, system_service_ipc_endpoint,
+};
 use krait_platform::native_platform;
 use kraitd::KraitDaemon;
 use kraitd::os_runtime::ShutdownSignalGuard;
@@ -47,10 +49,25 @@ struct DaemonCli {
 
 fn main() -> anyhow::Result<()> {
     let args = DaemonCli::parse();
-    let data_dir = resolve_data_dir(args.data_dir)?;
-    let endpoint = args
-        .endpoint
-        .unwrap_or_else(|| default_ipc_endpoint(&data_dir));
+    let env_data_dir = std::env::var_os("KRAIT_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let using_default_service_dir =
+        args.service && args.data_dir.is_none() && env_data_dir.is_none();
+    let data_dir = if args.service {
+        args.data_dir
+            .or(env_data_dir)
+            .unwrap_or_else(system_service_data_dir)
+    } else {
+        resolve_data_dir(args.data_dir)?
+    };
+    let endpoint = args.endpoint.unwrap_or_else(|| {
+        if using_default_service_dir {
+            system_service_ipc_endpoint()
+        } else {
+            default_ipc_endpoint(&data_dir)
+        }
+    });
     let shutdown = Arc::new(AtomicBool::new(false));
 
     #[cfg(windows)]

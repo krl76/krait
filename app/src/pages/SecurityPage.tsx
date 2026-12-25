@@ -1927,11 +1927,19 @@ export function SecurityPage({
         rootPid={atomicTarget?.pid ?? null}
         targetName={atomicTarget?.name}
         onClose={() => setAtomicTarget(null)}
-        onCompleted={() => {
+        onCompleted={(report) => {
           void refreshQuarantine();
+          const terminatedPids = new Set(report.terminated_pids);
           if (atomicTarget) {
+            terminatedPids.add(atomicTarget.pid);
+          }
+          if (terminatedPids.size > 0) {
             setFindings((prev) =>
-              prev.filter((item) => item.target_pid !== atomicTarget.pid),
+              prev.filter(
+                (item) =>
+                  item.target_pid === null ||
+                  !terminatedPids.has(item.target_pid),
+              ),
             );
           }
         }}

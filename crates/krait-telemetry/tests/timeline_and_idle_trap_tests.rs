@@ -143,7 +143,7 @@ fn test_idle_trap_flags_stealth_miner_dropping_load_on_user_input() {
     assert!(f3.is_empty());
     assert_eq!(ram_inspections.get(), 1);
 
-    // Active input at t=1022 (+2s <= 3s, idle=0s): CPU drops from peak 84% to 2%.
+    // Active input at t=1022 (+2s <= 6s, idle=0s): CPU drops from peak 84% to 2%.
     let findings = correlator.observe(
         &IdleObservation {
             now_unix_secs: 1022,
@@ -736,7 +736,51 @@ fn test_idle_trap_gpu_evasion_and_stale_window_expiry() {
         e.layer == DetectionLayer::IdleTrap && e.summary.key == "evidence.idle_trap_untrusted_path"
     }));
 
-    // Verify stale evasion window (> 3s after last idle tick) does NOT fire.
+    // Verify latency within <= 6s fires (accounting for 2s polling + inspection jitter).
+    let jitter_proc = make_proc(9305, "jitter_miner.exe", None, 86.0, 200 * MIB, 0);
+    assert!(
+        correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 8500,
+                    user_idle_secs: 130,
+                    gpu_utilization_percent: None,
+                    processes: vec![jitter_proc.clone()],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+    assert!(
+        correlator
+            .observe(
+                &IdleObservation {
+                    now_unix_secs: 8512,
+                    user_idle_secs: 142,
+                    gpu_utilization_percent: None,
+                    processes: vec![jitter_proc],
+                },
+                |_| Vec::new(),
+            )
+            .is_empty()
+    );
+    let within_six = correlator.observe(
+        &IdleObservation {
+            now_unix_secs: 8518, // +6s == 6s window
+            user_idle_secs: 0,
+            gpu_utilization_percent: None,
+            processes: Vec::new(),
+        },
+        |_| Vec::new(),
+    );
+    assert_eq!(
+        within_six.len(),
+        1,
+        "drops within <= 6s latency window must fire"
+    );
+    assert_eq!(within_six[0].drop_latency_secs, 6);
+
+    // Verify stale evasion window (> 6s after last idle tick) does NOT fire.
     let late_proc = make_proc(9301, "late_worker.exe", None, 85.0, 200 * MIB, 0);
     assert!(
         correlator
@@ -766,7 +810,7 @@ fn test_idle_trap_gpu_evasion_and_stale_window_expiry() {
     );
     let expired = correlator.observe(
         &IdleObservation {
-            now_unix_secs: 9016, // +4s > 3s window
+            now_unix_secs: 9019, // +7s > 6s window
             user_idle_secs: 0,
             gpu_utilization_percent: None,
             processes: Vec::new(),
@@ -775,7 +819,7 @@ fn test_idle_trap_gpu_evasion_and_stale_window_expiry() {
     );
     assert!(
         expired.is_empty(),
-        "drops outside <= 3s latency window must not fire"
+        "drops outside <= 6s latency window must not fire"
     );
 
     // Verify switching to FocusGame via update_settings clears any armed candidate.

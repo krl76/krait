@@ -3,15 +3,350 @@
 //! All OS `unsafe` socket/pipe ACL FFI is isolated strictly in this module with
 //! explicit `// SAFETY:` invariants.
 
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 
 use krait_common::error::{KraitError, KraitResult};
+use krait_common::i18n::LocalizedText;
 
 /// Prefix required for all Windows local Named Pipe endpoints (strictly local, never remote).
 const WINDOWS_LOCAL_PIPE_PREFIX: &str = r"\\.\pipe\";
 
 /// Maximum character length permitted for a Windows Named Pipe name after `\\.\pipe\`.
 const MAX_WINDOWS_PIPE_SUFFIX_LEN: usize = 200;
+
+/// Maximum permitted length for a Windows SID string (`S-1-5-...`).
+const MAX_WINDOWS_SID_LEN: usize = 128;
+
+/// File inside `data_dir` recording the single authorized installing user for `SystemService` IPC.
+const AUTHORIZED_CLIENT_FILE: &str = "authorized_client.txt";
+
+/// Maximum byte length accepted when reading `authorized_client.txt`.
+const MAX_AUTHORIZED_CLIENT_BYTES: usize = 256;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Single non-privileged local peer explicitly authorized to connect to a `SystemService` IPC server
+/// in addition to the daemon's own user (`SYSTEM`/`root`) and local administrators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowedPeer {
+    /// Validated Windows user SID (`S-1-5-...`).
+    WindowsSid(String),
+    /// Unix numeric user ID (`uid_t`).
+    UnixUid(u32),
+}
+
+/// Returns the canonical local data directory used by `kraitd --service` (`DaemonMode::SystemService`),
+/// independent of user-session `HOME`/`LOCALAPPDATA` environment variables.
+#[must_use]
+pub fn system_service_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var_os("ProgramData")
+            .or_else(|| std::env::var_os("PROGRAMDATA"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        base.join("Krait").join("daemon")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/Library/Application Support/Krait/daemon")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        PathBuf::from("/var/lib/krait")
+    }
+}
+
+/// Returns the canonical local IPC endpoint used by `kraitd --service` (`DaemonMode::SystemService`).
+///
+/// - Windows: `\\.\pipe\kraitd-system`
+/// - Unix: `<system_service_data_dir>/kraitd.sock` (guaranteed `< 104` bytes for `sun_path`).
+#[must_use]
+pub fn system_service_ipc_endpoint() -> String {
+    #[cfg(windows)]
+    {
+        format!("{WINDOWS_LOCAL_PIPE_PREFIX}kraitd-system")
+    }
+    #[cfg(not(windows))]
+    {
+        system_service_data_dir()
+            .join("kraitd.sock")
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Returns the ordered, deduplicated candidate local IPC endpoints to probe when no explicit
+/// single endpoint override is provided: user Session endpoint first, then SystemService endpoint.
+#[must_use]
+pub fn candidate_ipc_endpoints(user_data_dir: &Path) -> Vec<String> {
+    let session = default_ipc_endpoint(user_data_dir);
+    let service = system_service_ipc_endpoint();
+    if session == service {
+        vec![session]
+    } else {
+        vec![session, service]
+    }
+}
+
+/// Strictly validates a Windows NT authority SID (`^S-1-5-[0-9-]+$`, `<= 128` chars, no empty
+/// sub-authority segments) before embedding it in a Named Pipe SDDL string.
+#[must_use]
+pub fn validate_windows_sid(sid: &str) -> bool {
+    if sid.len() > MAX_WINDOWS_SID_LEN {
+        return false;
+    }
+    let Some(rest) = sid.strip_prefix("S-1-5-") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.starts_with('-')
+        && !rest.ends_with('-')
+        && !rest.contains("--")
+        && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+
+/// Builds the protected Windows Named Pipe SDDL string granting access strictly to
+/// `SYSTEM`, `Administrators`, `Owner Rights`, and optionally a single validated user SID
+/// (never `Everyone` or `Interactive Users`).
+pub fn build_pipe_sddl(allowed_sid: Option<&str>) -> KraitResult<String> {
+    match allowed_sid {
+        Some(sid) => {
+            if !validate_windows_sid(sid) {
+                return Err(KraitError::InvalidInput(format!(
+                    "invalid Windows user SID for IPC ACL: {sid}"
+                )));
+            }
+            Ok(format!(
+                "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;OW)(A;;GRGW;;;{sid})"
+            ))
+        }
+        None => Ok("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;OW)".to_string()),
+    }
+}
+
+fn reject_symlink_or_reparse_meta(meta: &fs::Metadata, target: &Path) -> KraitResult<()> {
+    if meta.file_type().is_symlink() {
+        return Err(KraitError::SafetyViolation {
+            reason: LocalizedText::new("safety.protected_path")
+                .with_param("target", target.display().to_string()),
+        });
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(KraitError::SafetyViolation {
+                reason: LocalizedText::new("safety.protected_path")
+                    .with_param("target", target.display().to_string()),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Persists the single authorized installing peer into `<data_dir>/authorized_client.txt`
+/// with symlink/reparse checks and owner-only (`0600`) permissions on Unix.
+pub fn write_authorized_peer_file(data_dir: &Path, peer: &AllowedPeer) -> KraitResult<()> {
+    let payload = match peer {
+        AllowedPeer::WindowsSid(sid) => {
+            if !validate_windows_sid(sid) {
+                return Err(KraitError::InvalidInput(format!(
+                    "invalid Windows user SID: {sid}"
+                )));
+            }
+            format!("sid:{sid}\n")
+        }
+        AllowedPeer::UnixUid(uid) => format!("uid:{uid}\n"),
+    };
+
+    match fs::symlink_metadata(data_dir) {
+        Ok(meta) => {
+            reject_symlink_or_reparse_meta(&meta, data_dir)?;
+            if !meta.is_dir() {
+                return Err(KraitError::InvalidInput(format!(
+                    "daemon data_dir is not a directory: {}",
+                    data_dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(data_dir)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(data_dir)?;
+            }
+        }
+        Err(err) => return Err(KraitError::Io(err)),
+    }
+
+    let dir_meta = fs::symlink_metadata(data_dir)?;
+    reject_symlink_or_reparse_meta(&dir_meta, data_dir)?;
+
+    let file_path = data_dir.join(AUTHORIZED_CLIENT_FILE);
+    if let Ok(meta) = fs::symlink_metadata(&file_path) {
+        reject_symlink_or_reparse_meta(&meta, &file_path)?;
+        if !meta.is_file() {
+            return Err(KraitError::InvalidInput(format!(
+                "authorized client path is not a regular file: {}",
+                file_path.display()
+            )));
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let mut file = opts.open(&file_path)?;
+    let open_meta = file.metadata()?;
+    reject_symlink_or_reparse_meta(&open_meta, &file_path)?;
+    if !open_meta.is_file() {
+        return Err(KraitError::InvalidInput(format!(
+            "opened authorized client path is not a regular file: {}",
+            file_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+
+    file.write_all(payload.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Reads and validates `<data_dir>/authorized_client.txt` if present and safe.
+///
+/// Rejects symlinks, reparse points, oversized files, malformed entries, and (on Unix)
+/// files with group/other permission bits or untrusted ownership.
+#[must_use]
+pub fn read_authorized_peer_file(data_dir: &Path) -> Option<AllowedPeer> {
+    let dir_meta = fs::symlink_metadata(data_dir).ok()?;
+    if reject_symlink_or_reparse_meta(&dir_meta, data_dir).is_err() || !dir_meta.is_dir() {
+        return None;
+    }
+
+    let file_path = data_dir.join(AUTHORIZED_CLIENT_FILE);
+    let pre_meta = fs::symlink_metadata(&file_path).ok()?;
+    if reject_symlink_or_reparse_meta(&pre_meta, &file_path).is_err()
+        || !pre_meta.is_file()
+        || pre_meta.len() > MAX_AUTHORIZED_CLIENT_BYTES as u64
+    {
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let euid = unix_impl::current_euid_pub();
+        if (pre_meta.permissions().mode() & 0o077) != 0 {
+            return None;
+        }
+        if pre_meta.uid() != 0 && pre_meta.uid() != euid {
+            return None;
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = opts.open(&file_path).ok()?;
+    let open_meta = file.metadata().ok()?;
+    if reject_symlink_or_reparse_meta(&open_meta, &file_path).is_err() || !open_meta.is_file() {
+        return None;
+    }
+
+    let mut buf = Vec::new();
+    file.take((MAX_AUTHORIZED_CLIENT_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_AUTHORIZED_CLIENT_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf).ok()?.trim();
+    if let Some(uid_str) = text.strip_prefix("uid:") {
+        uid_str.trim().parse::<u32>().ok().map(AllowedPeer::UnixUid)
+    } else if let Some(sid_str) = text.strip_prefix("sid:") {
+        let sid = sid_str.trim();
+        validate_windows_sid(sid).then(|| AllowedPeer::WindowsSid(sid.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Removes `<data_dir>/authorized_client.txt` cleanly without following symlinks or reparse points.
+pub fn remove_authorized_peer_file(data_dir: &Path) -> KraitResult<()> {
+    let file_path = data_dir.join(AUTHORIZED_CLIENT_FILE);
+    match fs::symlink_metadata(&file_path) {
+        Ok(meta) => {
+            reject_symlink_or_reparse_meta(&meta, &file_path)?;
+            if !meta.is_file() {
+                return Err(KraitError::InvalidInput(format!(
+                    "authorized client path is not a regular file: {}",
+                    file_path.display()
+                )));
+            }
+            fs::remove_file(&file_path)?;
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(KraitError::Io(err)),
+    }
+}
+
+/// Returns the current process user's [`AllowedPeer`] when running as a real interactive user
+/// (excluding `SYSTEM` `S-1-5-18` on Windows and `root` `uid == 0` on Unix).
+#[must_use]
+pub fn current_user_allowed_peer() -> Option<AllowedPeer> {
+    #[cfg(windows)]
+    {
+        windows_impl::current_user_sid_if_non_system().map(AllowedPeer::WindowsSid)
+    }
+    #[cfg(unix)]
+    {
+        let euid = unix_impl::current_euid_pub();
+        (euid != 0).then_some(AllowedPeer::UnixUid(euid))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
 
 /// Computes the deterministic local Windows Named Pipe path for `data_dir`
 /// (`\\.\pipe\kraitd-<16-hex-blake3-prefix>`).
@@ -94,8 +429,10 @@ pub(crate) use windows_impl::{LocalListener, LocalStream, connect};
 
 #[cfg(unix)]
 mod unix_impl {
+    use std::ffi::CString;
     use std::fs::{self, DirBuilder, Permissions};
     use std::io::{self, ErrorKind, Read, Write};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -106,13 +443,17 @@ mod unix_impl {
     use krait_common::error::{KraitError, KraitResult};
     use krait_common::i18n::LocalizedText;
 
-    use super::ConnectError;
+    use super::{AllowedPeer, ConnectError};
 
     const ACCEPT_POLL_MS: libc::c_int = 100;
 
     fn current_euid() -> libc::uid_t {
         // SAFETY: `geteuid()` is a thread-safe POSIX syscall with no preconditions.
         unsafe { libc::geteuid() }
+    }
+
+    pub(super) fn current_euid_pub() -> u32 {
+        current_euid()
     }
 
     fn validate_unix_endpoint(endpoint: &str) -> KraitResult<PathBuf> {
@@ -130,8 +471,18 @@ mod unix_impl {
         Ok(path)
     }
 
-    fn prepare_secure_parent_dir(parent: &Path) -> KraitResult<()> {
+    pub(super) fn prepare_secure_parent_dir(
+        parent: &Path,
+        allow_traversable_for_peer: bool,
+    ) -> KraitResult<()> {
         let euid = current_euid();
+        let desired_mode: u32 = if allow_traversable_for_peer {
+            0o711
+        } else {
+            0o700
+        };
+        let mut created_by_us = false;
+
         match fs::symlink_metadata(parent) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -146,33 +497,69 @@ mod unix_impl {
                         parent.display()
                     )));
                 }
-                let owner = meta.uid();
-                if owner != euid && owner != 0 {
+                let raw_mode = meta.permissions().mode();
+                // Never bind inside shared sticky-bit directories such as `/tmp` or `/var/tmp`.
+                if (raw_mode & 0o1000) != 0 {
+                    return Err(KraitError::SafetyViolation {
+                        reason: LocalizedText::new("ipc.error.symlink_parent")
+                            .with_param("path", parent.display().to_string()),
+                    });
+                }
+                // Never mutate or trust directories owned by another user (e.g. root-owned `/var/run`
+                // when running unprivileged).
+                if meta.uid() != euid {
                     return Err(KraitError::PermissionDenied {
                         path: parent.to_path_buf(),
                         macos_fda_hint: false,
+                    });
+                }
+                let perm_bits = raw_mode & 0o777;
+                let forbidden_bits = if allow_traversable_for_peer {
+                    0o066
+                } else {
+                    0o077
+                };
+                // Refuse to blindly `chmod` an existing shared/world-readable directory such as `$HOME`.
+                if (perm_bits & forbidden_bits) != 0 {
+                    return Err(KraitError::SafetyViolation {
+                        reason: LocalizedText::new("ipc.error.symlink_parent")
+                            .with_param("path", parent.display().to_string()),
                     });
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 DirBuilder::new()
                     .recursive(true)
-                    .mode(0o700)
+                    .mode(desired_mode)
                     .create(parent)?;
+                created_by_us = true;
             }
             Err(err) => return Err(KraitError::Io(err)),
         }
 
-        fs::set_permissions(parent, Permissions::from_mode(0o700))?;
-        let verified = fs::symlink_metadata(parent)?;
-        if verified.file_type().is_symlink() || !verified.is_dir() {
+        let current_meta = fs::symlink_metadata(parent)?;
+        if current_meta.file_type().is_symlink() || !current_meta.is_dir() {
             return Err(KraitError::SafetyViolation {
                 reason: LocalizedText::new("ipc.error.symlink_parent")
                     .with_param("path", parent.display().to_string()),
             });
         }
-        let owner = verified.uid();
-        if (owner != euid && owner != 0) || (verified.permissions().mode() & 0o777) != 0o700 {
+        let current_perm = current_meta.permissions().mode() & 0o777;
+        if created_by_us || current_perm != desired_mode {
+            fs::set_permissions(parent, Permissions::from_mode(desired_mode))?;
+        }
+
+        let verified = fs::symlink_metadata(parent)?;
+        if verified.file_type().is_symlink()
+            || !verified.is_dir()
+            || (verified.permissions().mode() & 0o1000) != 0
+        {
+            return Err(KraitError::SafetyViolation {
+                reason: LocalizedText::new("ipc.error.symlink_parent")
+                    .with_param("path", parent.display().to_string()),
+            });
+        }
+        if verified.uid() != euid || (verified.permissions().mode() & 0o777) != desired_mode {
             return Err(KraitError::PermissionDenied {
                 path: parent.to_path_buf(),
                 macos_fda_hint: false,
@@ -250,10 +637,14 @@ mod unix_impl {
         })
     }
 
-    fn verify_peer_authorized(stream: &UnixStream, socket_path: &Path) -> KraitResult<()> {
+    fn verify_peer_authorized(
+        stream: &UnixStream,
+        socket_path: &Path,
+        allowed_uid: Option<libc::uid_t>,
+    ) -> KraitResult<()> {
         let uid = peer_uid(stream)?;
         let expected = current_euid();
-        if uid == expected || uid == 0 {
+        if uid == 0 || uid == expected || allowed_uid == Some(uid) {
             Ok(())
         } else {
             Err(KraitError::PermissionDenied {
@@ -300,7 +691,7 @@ mod unix_impl {
                     ))));
                 }
                 let euid = current_euid();
-                if meta.uid() != euid && meta.uid() != 0 {
+                if euid != 0 && meta.uid() != euid && meta.uid() != 0 {
                     return Err(ConnectError::Other(KraitError::PermissionDenied {
                         path,
                         macos_fda_hint: false,
@@ -341,15 +732,24 @@ mod unix_impl {
     pub(crate) struct LocalListener {
         listener: UnixListener,
         socket_path: PathBuf,
+        allowed_uid: Option<libc::uid_t>,
     }
 
     impl LocalListener {
-        pub(crate) fn bind(endpoint: &str) -> KraitResult<Self> {
+        pub(crate) fn bind_with_allowed_peer(
+            endpoint: &str,
+            allowed_peer: Option<AllowedPeer>,
+        ) -> KraitResult<Self> {
+            let allowed_uid = match allowed_peer {
+                Some(AllowedPeer::UnixUid(uid)) => Some(uid as libc::uid_t),
+                _ => None,
+            };
             let socket_path = validate_unix_endpoint(endpoint)?;
             let parent = socket_path.parent().ok_or_else(|| {
                 KraitError::InvalidInput("Unix IPC endpoint missing parent directory".to_string())
             })?;
-            prepare_secure_parent_dir(parent)?;
+            let euid = current_euid();
+            prepare_secure_parent_dir(parent, allowed_uid.is_some() && euid == 0)?;
 
             if let Ok(meta) = fs::symlink_metadata(&socket_path) {
                 if meta.file_type().is_symlink() {
@@ -384,12 +784,27 @@ mod unix_impl {
             }
 
             let listener = UnixListener::bind(&socket_path)?;
+            if let Some(uid) = allowed_uid
+                && euid == 0
+            {
+                let c_path = CString::new(socket_path.as_os_str().as_bytes()).map_err(|_| {
+                    KraitError::InvalidInput("Unix IPC socket path contains NUL byte".to_string())
+                })?;
+                // SAFETY: `c_path` is a valid NUL-terminated path and `u32::MAX as gid_t` (-1)
+                // preserves the existing group while granting socket ownership to the single
+                // authorized installing user `uid` (root retains access via DAC bypass).
+                let rc = unsafe { libc::chown(c_path.as_ptr(), uid, libc::gid_t::MAX) };
+                if rc != 0 {
+                    return Err(KraitError::Io(io::Error::last_os_error()));
+                }
+            }
             fs::set_permissions(&socket_path, Permissions::from_mode(0o600))?;
             listener.set_nonblocking(true)?;
 
             Ok(Self {
                 listener,
                 socket_path,
+                allowed_uid,
             })
         }
 
@@ -427,7 +842,8 @@ mod unix_impl {
                         // Treat per-connection setup failures (e.g. peer closed immediately -> EINVAL/ECONNRESET)
                         // as transient so a single abrupt client never terminates `serve_until_shutdown`.
                         if stream.set_nonblocking(false).is_err()
-                            || verify_peer_authorized(&stream, &self.socket_path).is_err()
+                            || verify_peer_authorized(&stream, &self.socket_path, self.allowed_uid)
+                                .is_err()
                             || stream.set_read_timeout(Some(io_timeout)).is_err()
                             || stream.set_write_timeout(Some(io_timeout)).is_err()
                         {
@@ -486,9 +902,13 @@ mod windows_impl {
         HLOCAL, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
     };
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Security::{
+        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
         OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
@@ -499,10 +919,15 @@ mod windows_impl {
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, WaitNamedPipeW,
     };
-    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-    use windows::core::{PCWSTR, w};
+    use windows::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
+    };
+    use windows::core::{PCWSTR, PWSTR};
 
-    use super::{ConnectError, validate_windows_pipe_endpoint};
+    use super::{
+        AllowedPeer, ConnectError, build_pipe_sddl, validate_windows_pipe_endpoint,
+        validate_windows_sid,
+    };
 
     const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
     const PIPE_DEFAULT_TIMEOUT_MS: u32 = 5_000;
@@ -542,6 +967,46 @@ mod windows_impl {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect()
+    }
+
+    pub(super) fn current_user_sid_if_non_system() -> Option<String> {
+        let mut token = HANDLE::default();
+        // SAFETY: `GetCurrentProcess()` returns a pseudo-handle valid for the calling process;
+        // `token` is closed by `OwnedHandle`.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
+        let _token_guard = OwnedHandle(token);
+
+        let mut needed = 0u32;
+        // SAFETY: Querying required buffer size for `TokenUser`.
+        let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+        if needed == 0 || (needed as usize) < size_of::<TOKEN_USER>() {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        // SAFETY: `buf` has exact byte capacity `needed`; read via `read_unaligned`.
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                needed,
+                &mut needed,
+            )
+        }
+        .ok()?;
+        // SAFETY: `buf.len() >= size_of::<TOKEN_USER>()` verified above.
+        let token_user = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>()) };
+        let mut sid_pwstr = PWSTR::null();
+        // SAFETY: `token_user.User.Sid` points inside live `buf`; `sid_pwstr` is freed via `OwnedLocalMem`.
+        unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr) }.ok()?;
+        let _sid_mem = OwnedLocalMem(sid_pwstr.0.cast::<c_void>());
+        // SAFETY: `ConvertSidToStringSidW` returned a valid NUL-terminated UTF-16 string.
+        let sid_str = unsafe { sid_pwstr.to_string() }.ok()?;
+        // Exclude LocalSystem (`S-1-5-18`) and non-standard SIDs.
+        if sid_str == "S-1-5-18" || !validate_windows_sid(&sid_str) {
+            return None;
+        }
+        Some(sid_str)
     }
 
     fn create_manual_reset_event() -> io::Result<OwnedHandle> {
@@ -828,19 +1293,28 @@ mod windows_impl {
     }
 
     impl LocalListener {
-        pub(crate) fn bind(endpoint: &str) -> KraitResult<Self> {
+        pub(crate) fn bind_with_allowed_peer(
+            endpoint: &str,
+            allowed_peer: Option<AllowedPeer>,
+        ) -> KraitResult<Self> {
             validate_windows_pipe_endpoint(endpoint)?;
             let wide_name = str_to_wide_null(endpoint);
 
+            let allowed_sid = match allowed_peer.as_ref() {
+                Some(AllowedPeer::WindowsSid(sid)) => Some(sid.as_str()),
+                _ => None,
+            };
             // Strict DACL: protected (no inheritance), SYSTEM Full, Administrators Full,
-            // Owner Rights Read/Write only (denying Everyone / Network / other local users).
-            let sddl = w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;OW)");
+            // Owner Rights Read/Write, and optionally the single authorized installing user SID
+            // (never Everyone / Interactive Users / Network / other local users).
+            let sddl_string = build_pipe_sddl(allowed_sid)?;
+            let sddl_wide = str_to_wide_null(&sddl_string);
             let mut sd = PSECURITY_DESCRIPTOR::default();
-            // SAFETY: `sddl` is a static NUL-terminated UTF-16 string; returned security descriptor
+            // SAFETY: `sddl_wide` is a NUL-terminated UTF-16 string; returned security descriptor
             // is freed via `OwnedLocalMem` using `LocalFree`.
             unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    sddl,
+                    PCWSTR(sddl_wide.as_ptr()),
                     SDDL_REVISION_1,
                     &mut sd,
                     None,
@@ -976,7 +1450,10 @@ mod windows_impl {
 mod tests {
     use std::path::Path;
 
-    use super::{validate_windows_pipe_endpoint, windows_pipe_name_for_dir};
+    use super::{
+        build_pipe_sddl, validate_windows_pipe_endpoint, validate_windows_sid,
+        windows_pipe_name_for_dir,
+    };
 
     #[test]
     fn windows_pipe_name_is_deterministic_and_local() {
@@ -994,5 +1471,72 @@ mod tests {
         assert!(validate_windows_pipe_endpoint(r"\\.\pipe\sub\kraitd").is_err());
         assert!(validate_windows_pipe_endpoint(r"\\.\pipe\..").is_err());
         assert!(validate_windows_pipe_endpoint("\\.\\pipe\\bad\0name").is_err());
+    }
+
+    #[test]
+    fn windows_sid_validation_and_pipe_sddl_builder() {
+        let valid_sid = "S-1-5-21-3623811015-3361044348-30300820-1001";
+        assert!(validate_windows_sid(valid_sid));
+        assert!(!validate_windows_sid("S-1-1-0")); // Everyone must be rejected
+        assert!(!validate_windows_sid("WD"));
+        assert!(!validate_windows_sid("IU"));
+        assert!(!validate_windows_sid("S-1-5-"));
+        assert!(!validate_windows_sid("S-1-5--1001"));
+        assert!(!validate_windows_sid("S-1-5-21-1001;evil"));
+        assert!(!validate_windows_sid("S-1-5-21-1001)(A;;GA;;;WD)"));
+        assert!(!validate_windows_sid(&format!("S-1-5-{}", "1".repeat(130))));
+
+        assert_eq!(
+            build_pipe_sddl(None).expect("default SDDL"),
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;OW)"
+        );
+        assert_eq!(
+            build_pipe_sddl(Some(valid_sid)).expect("SID SDDL"),
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;OW)(A;;GRGW;;;{valid_sid})")
+        );
+        assert!(build_pipe_sddl(Some("WD")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_prepare_secure_parent_dir_rejects_sticky_and_shared_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        let root = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let base = root.join(format!("krait-parent-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create base");
+
+        let shared = base.join("shared-755");
+        std::fs::create_dir(&shared).expect("create shared");
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        assert!(
+            super::unix_impl::prepare_secure_parent_dir(&shared, false).is_err(),
+            "shared 0755 directory must be rejected without chmod"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&shared)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "shared directory permissions must NOT have been mutated"
+        );
+
+        let sticky = base.join("sticky-1700");
+        std::fs::create_dir(&sticky).expect("create sticky");
+        std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o1700))
+            .expect("chmod 1700");
+        assert!(
+            super::unix_impl::prepare_secure_parent_dir(&sticky, false).is_err(),
+            "sticky-bit directory must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

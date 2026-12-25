@@ -106,7 +106,7 @@
       <Module>M-KRAIT-CLI</Module>
       <MustPassCommand>cargo test -p krait-cli</MustPassCommand>
       <Command>cargo test -p krait-cli --test cli_tests</Command>
-      <Scenario>Dry-run clean preview, explicit clean apply on temp root, disk stale/duplicates JSON output, processes (--deep/--ram), startup list, health inspection, scan, quarantine, rules status/verify, daemon status/profile, timeline, audit, remediate, Chameleon rescue, and multilingual output.</Scenario>
+      <Scenario>Dry-run clean preview, explicit clean apply on temp root, disk stale/duplicates JSON output, processes (--deep/--ram), startup list, health inspection, scan, quarantine, rules status/verify, daemon status/profile, timeline (--hours/--json), audit (--system), Chameleon rescue, and multilingual output.</Scenario>
       <TestFiles>
         <File>crates/krait-cli/tests/cli_tests.rs</File>
       </TestFiles>

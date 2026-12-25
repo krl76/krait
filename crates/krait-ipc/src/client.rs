@@ -47,6 +47,41 @@ impl IpcClient {
         self.exchange(&mut stream, req)
     }
 
+    /// Probes `endpoints` in order (typically Session first, then SystemService),
+    /// sending `req` to the first reachable daemon and returning `(endpoint_used, response)`.
+    ///
+    /// Advances to the next candidate ONLY when the previous endpoint is offline/unavailable;
+    /// validation or permission errors fail closed immediately.
+    pub fn call_first_available(
+        endpoints: &[String],
+        timeout: Duration,
+        req: &IpcRequest,
+    ) -> KraitResult<(String, IpcResponse)> {
+        let mut last_unavailable: Option<std::io::Error> = None;
+        for endpoint in endpoints {
+            if endpoint.trim().is_empty() {
+                continue;
+            }
+            let client = Self::new(endpoint.clone()).with_timeout(timeout);
+            match connect(endpoint, timeout) {
+                Ok(mut stream) => {
+                    let resp = client.exchange(&mut stream, req)?;
+                    return Ok((endpoint.clone(), resp));
+                }
+                Err(ConnectError::Unavailable(err)) => {
+                    last_unavailable = Some(err);
+                }
+                Err(ConnectError::Other(err)) => return Err(err),
+            }
+        }
+        Err(KraitError::Io(last_unavailable.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no local kraitd IPC endpoint is reachable",
+            )
+        })))
+    }
+
     fn exchange(
         &self,
         stream: &mut crate::transport::LocalStream,
@@ -60,22 +95,54 @@ impl IpcClient {
 }
 
 /// Transparent [`ElevationLauncher`] that routes privileged requests to `kraitd` over
-/// local IPC when reachable and falls back to `krait-elevate` ONLY when the daemon
-/// endpoint is unavailable/offline.
+/// local IPC when reachable (probing candidate endpoints in order, e.g. Session then
+/// SystemService) and falls back to `krait-elevate` ONLY when all configured daemon
+/// endpoints are unavailable/offline.
 pub struct DaemonElevationLauncher {
-    pub ipc_endpoint: String,
-    pub fallback: Arc<dyn ElevationLauncher>,
+    ipc_endpoints: Vec<String>,
+    fallback: Arc<dyn ElevationLauncher>,
+}
+
+impl DaemonElevationLauncher {
+    /// Creates a launcher probing a single local IPC endpoint before falling back.
+    #[must_use]
+    pub fn new(ipc_endpoint: impl Into<String>, fallback: Arc<dyn ElevationLauncher>) -> Self {
+        Self::with_endpoints(vec![ipc_endpoint.into()], fallback)
+    }
+
+    /// Creates a launcher probing `endpoints` in order (deduplicated) before falling back.
+    #[must_use]
+    pub fn with_endpoints(endpoints: Vec<String>, fallback: Arc<dyn ElevationLauncher>) -> Self {
+        let mut deduped = Vec::new();
+        for ep in endpoints {
+            if !ep.trim().is_empty() && !deduped.contains(&ep) {
+                deduped.push(ep);
+            }
+        }
+        Self {
+            ipc_endpoints: deduped,
+            fallback,
+        }
+    }
 }
 
 impl ElevationLauncher for DaemonElevationLauncher {
     fn run_elevated(&self, req: &ElevatedRequest) -> KraitResult<ElevatedResponse> {
-        let client = IpcClient::new(self.ipc_endpoint.clone());
-        let mut stream = match connect(&self.ipc_endpoint, client.timeout) {
-            Ok(stream) => stream,
-            Err(ConnectError::Unavailable(_)) => {
-                return self.fallback.run_elevated(req);
+        let mut connected: Option<(IpcClient, crate::transport::LocalStream)> = None;
+        for endpoint in &self.ipc_endpoints {
+            let client = IpcClient::new(endpoint.clone());
+            match connect(endpoint, client.timeout) {
+                Ok(stream) => {
+                    connected = Some((client, stream));
+                    break;
+                }
+                Err(ConnectError::Unavailable(_)) => continue,
+                Err(ConnectError::Other(err)) => return Err(err),
             }
-            Err(ConnectError::Other(err)) => return Err(err),
+        }
+
+        let Some((client, mut stream)) = connected else {
+            return self.fallback.run_elevated(req);
         };
 
         let ipc_req = IpcRequest::RunElevated {

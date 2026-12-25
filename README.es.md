@@ -113,12 +113,11 @@ krait processes --deep
 krait quarantine list
 krait rules status
 
-# Wave 3A: Guardia opcional en segundo plano, Chameleon Rescue, línea temporal de 24h, auditoría del SO y remediación atómica
+# Wave 3A: Guardia opcional en segundo plano, Chameleon Rescue, línea temporal de 24h y auditoría del SO
 krait daemon status
 krait rescue --chameleon
-krait timeline --idle-anomalies
+krait timeline --hours 24
 krait audit --system
-krait remediate --pid 1234 --preview
 ```
 
 ---

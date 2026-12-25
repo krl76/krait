@@ -15,6 +15,9 @@ use krait_common::models::{StartupEntry, StartupScope};
 use krait_common::safety::validate_controllable_process;
 use krait_common::security::{RamRuleMatch, SignatureStatus};
 use krait_engine::yara_engine::YaraEngine;
+use krait_ipc::transport::{
+    AllowedPeer, remove_authorized_peer_file, system_service_data_dir, write_authorized_peer_file,
+};
 use krait_platform::PlatformBundle;
 use krait_platform::parsers::{
     validate_daemon_binary_path, validate_scheduled_task_uri, validate_startup_label,
@@ -66,6 +69,19 @@ pub fn handle_request_with_daemon_path(
     req: ElevatedRequest,
     platform: &PlatformBundle,
     daemon_binary_override: Option<&Path>,
+) -> ElevatedResponse {
+    handle_request_with_context(req, platform, daemon_binary_override, None, None)
+}
+
+/// Validates and dispatches a single allowlisted [`ElevatedRequest`] with optional caller peer
+/// authorization metadata and Rust-only test path overrides (never exposed to JSON or CLI input).
+#[must_use]
+pub fn handle_request_with_context(
+    req: ElevatedRequest,
+    platform: &PlatformBundle,
+    daemon_binary_override: Option<&Path>,
+    caller_peer: Option<&AllowedPeer>,
+    system_data_dir_override: Option<&Path>,
 ) -> ElevatedResponse {
     match req {
         ElevatedRequest::QuerySmart => match platform.hardware.query_smart() {
@@ -120,9 +136,13 @@ pub fn handle_request_with_daemon_path(
             max_region_bytes,
             max_total_bytes,
         } => handle_scan_process_memory(pid, &name, max_region_bytes, max_total_bytes, platform),
-        ElevatedRequest::ManageDaemonService { action } => {
-            handle_manage_daemon_service(action, platform, daemon_binary_override)
-        }
+        ElevatedRequest::ManageDaemonService { action } => handle_manage_daemon_service(
+            action,
+            platform,
+            daemon_binary_override,
+            caller_peer,
+            system_data_dir_override,
+        ),
         ElevatedRequest::RepairTampering { kind, target } => {
             handle_repair_tampering(kind, &target, platform)
         }
@@ -133,7 +153,13 @@ fn handle_manage_daemon_service(
     action: ServiceAction,
     platform: &PlatformBundle,
     daemon_binary_override: Option<&Path>,
+    caller_peer: Option<&AllowedPeer>,
+    system_data_dir_override: Option<&Path>,
 ) -> ElevatedResponse {
+    let sys_data_dir = system_data_dir_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(system_service_data_dir);
+
     match action {
         ServiceAction::InstallAndStart => {
             let daemon_bin = match daemon_binary_override {
@@ -146,6 +172,13 @@ fn handle_manage_daemon_service(
                     Err(err) => return error_from_krait(err),
                 },
             };
+            // Persist the single authorized installing user BEFORE starting the service so the
+            // newly started `kraitd --service` grants IPC access to that user on first bind.
+            if let Some(peer) = caller_peer
+                && let Err(err) = write_authorized_peer_file(&sys_data_dir, peer)
+            {
+                return error_from_krait(err);
+            }
             if let Err(err) = platform.service.install_and_start_service(&daemon_bin) {
                 return error_from_krait(err);
             }
@@ -154,12 +187,35 @@ fn handle_manage_daemon_service(
             if let Err(err) = platform.service.stop_and_uninstall_service() {
                 return error_from_krait(err);
             }
+            let _ = remove_authorized_peer_file(&sys_data_dir);
         }
     }
 
     match platform.service.service_status() {
         Ok((installed, running)) => ElevatedResponse::ServiceManaged { installed, running },
         Err(err) => error_from_krait(err),
+    }
+}
+
+fn preferred_host_sidecar_names() -> Vec<String> {
+    let arch = std::env::consts::ARCH;
+    #[cfg(target_os = "windows")]
+    {
+        vec![
+            format!("kraitd-{arch}-pc-windows-msvc.exe"),
+            format!("kraitd-{arch}-pc-windows-gnu.exe"),
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![format!("kraitd-{arch}-apple-darwin")]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        vec![
+            format!("kraitd-{arch}-unknown-linux-gnu"),
+            format!("kraitd-{arch}-unknown-linux-musl"),
+        ]
     }
 }
 
@@ -177,6 +233,16 @@ fn resolve_sibling_daemon_binary() -> Result<PathBuf, KraitError> {
     let exact = dir.join(exact_name);
     if fs::symlink_metadata(&exact).is_ok() {
         return validate_daemon_binary_path(&exact);
+    }
+
+    // Prefer exact host target-triple sidecar name before generic sidecar scan.
+    for preferred in preferred_host_sidecar_names() {
+        let candidate = dir.join(preferred);
+        if fs::symlink_metadata(&candidate).is_ok()
+            && let Ok(valid) = validate_daemon_binary_path(&candidate)
+        {
+            return Ok(valid);
+        }
     }
 
     // Fallback: Tauri target-tripled sidecar in the exact same directory.
@@ -356,6 +422,8 @@ pub fn run_file_exchange(
     let mut resp_file = open_secure_response_file(response_path, &req_file, &parent_meta)
         .with_context(|| format!("invalid response file: {}", response_path.display()))?;
 
+    let caller_peer = extract_request_owner_peer(request_path, &req_file);
+
     let mut req_bytes = Vec::new();
     req_file
         .take((MAX_REQUEST_BYTES as u64).saturating_add(1))
@@ -363,7 +431,7 @@ pub fn run_file_exchange(
         .context("failed to read request payload")?;
 
     let response = match parse_request_bytes(&req_bytes) {
-        Ok(req) => handle_request(req, platform),
+        Ok(req) => handle_request_with_context(req, platform, None, caller_peer.as_ref(), None),
         Err(err_resp) => err_resp,
     };
 
@@ -379,6 +447,96 @@ pub fn run_file_exchange(
         .write_all(&resp_bytes)
         .context("failed to write response file")?;
     resp_file.sync_all().context("failed to sync response file")
+}
+
+/// Extracts the installing user's OS identity (`AllowedPeer`) from the verified request file.
+#[must_use]
+pub fn extract_request_owner_peer(request_path: &Path, req_file: &File) -> Option<AllowedPeer> {
+    #[cfg(unix)]
+    {
+        let _ = request_path;
+        use std::os::unix::fs::MetadataExt;
+        req_file
+            .metadata()
+            .ok()
+            .map(|meta| AllowedPeer::UnixUid(meta.uid()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = req_file;
+        windows_file_owner_sid(request_path).map(AllowedPeer::WindowsSid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (request_path, req_file);
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_owner_sid(path: &Path) -> Option<String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    use krait_ipc::transport::validate_windows_sid;
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+    use windows::core::{PCWSTR, PWSTR};
+
+    struct OwnedLocalMem(*mut c_void);
+    impl Drop for OwnedLocalMem {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `GetNamedSecurityInfoW` or
+                // `ConvertSidToStringSidW` and must be released with `LocalFree`.
+                let _ = unsafe { LocalFree(Some(HLOCAL(self.0))) };
+            }
+        }
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut owner_sid = PSID::default();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+
+    // SAFETY: `wide` is NUL-terminated UTF-16; `owner_sid` points inside `sd`, and `sd` is
+    // freed by `_sd_guard` via `LocalFree` when this function returns.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner_sid),
+            None,
+            None,
+            None,
+            &mut sd,
+        )
+    };
+    if status != ERROR_SUCCESS || sd.0.is_null() || owner_sid.is_invalid() {
+        if !sd.0.is_null() {
+            let _sd_guard = OwnedLocalMem(sd.0);
+        }
+        return None;
+    }
+    let _sd_guard = OwnedLocalMem(sd.0);
+
+    let mut sid_pwstr = PWSTR::null();
+    // SAFETY: `owner_sid` points inside live `_sd_guard`; `sid_pwstr` is freed by `_sid_guard`.
+    unsafe { ConvertSidToStringSidW(owner_sid, &mut sid_pwstr) }.ok()?;
+    let _sid_guard = OwnedLocalMem(sid_pwstr.0.cast::<c_void>());
+    // SAFETY: `ConvertSidToStringSidW` returned a valid NUL-terminated UTF-16 string.
+    let sid_str = unsafe { sid_pwstr.to_string() }.ok()?;
+    if sid_str == "S-1-5-18" || !validate_windows_sid(&sid_str) {
+        return None;
+    }
+    Some(sid_str)
 }
 
 fn validate_shared_parent_dir(

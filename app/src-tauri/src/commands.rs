@@ -1118,8 +1118,15 @@ const TIMELINE_MIN_WINDOW_SECS: u64 = 60;
 const TIMELINE_MAX_WINDOW_SECS: u64 = 86_400;
 const IDLE_TRAP_DEFAULT_LIMIT: usize = 100;
 
-fn ipc_client(state: &AppState) -> IpcClient {
+fn ipc_session_client(state: &AppState) -> IpcClient {
     IpcClient::new(state.ipc_endpoint.clone()).with_timeout(IPC_UI_TIMEOUT)
+}
+
+fn ipc_call_any(
+    state: &AppState,
+    req: &IpcRequest,
+) -> krait_common::error::KraitResult<(String, IpcResponse)> {
+    IpcClient::call_first_available(&state.ipc_endpoints, IPC_UI_TIMEOUT, req)
 }
 
 fn unix_now_secs() -> i64 {
@@ -1153,7 +1160,32 @@ fn validate_guard_settings(settings: &GuardSettings) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn find_daemon_binary_in_dir(dir: &Path) -> Option<PathBuf> {
+fn preferred_host_sidecar_names() -> Vec<String> {
+    let arch = std::env::consts::ARCH;
+    #[cfg(target_os = "windows")]
+    {
+        vec![
+            format!("kraitd-{arch}-pc-windows-msvc.exe"),
+            format!("kraitd-{arch}-pc-windows-gnu.exe"),
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![format!("kraitd-{arch}-apple-darwin")]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        vec![
+            format!("kraitd-{arch}-unknown-linux-gnu"),
+            format!("kraitd-{arch}-unknown-linux-musl"),
+        ]
+    }
+}
+
+/// Searches `dir` for a validated `kraitd` binary, preferring the exact binary name, then the
+/// exact host target-triple sidecar name, before falling back to other validated sidecars.
+#[must_use]
+pub fn find_daemon_binary_in_dir(dir: &Path) -> Option<PathBuf> {
     let exact_name = if cfg!(windows) {
         "kraitd.exe"
     } else {
@@ -1162,6 +1194,15 @@ fn find_daemon_binary_in_dir(dir: &Path) -> Option<PathBuf> {
     let exact = dir.join(exact_name);
     if fs::symlink_metadata(&exact).is_ok() {
         return validate_daemon_binary_path(&exact).ok();
+    }
+
+    for preferred in preferred_host_sidecar_names() {
+        let candidate = dir.join(preferred);
+        if fs::symlink_metadata(&candidate).is_ok()
+            && let Ok(valid) = validate_daemon_binary_path(&candidate)
+        {
+            return Some(valid);
+        }
     }
 
     let entries = fs::read_dir(dir).ok()?;
@@ -1198,7 +1239,11 @@ fn resolve_bundled_daemon_binary() -> Result<PathBuf, KraitError> {
         .ok_or_else(|| KraitError::NotFound("current executable has no parent directory".into()))?;
 
     let mut search_dirs = vec![exe_dir.to_path_buf(), exe_dir.join("binaries")];
-    if let Some(parent) = exe_dir.parent() {
+    // Only probe parent workspace build folders (`../binaries`, `../../binaries`) in debug builds;
+    // release binaries must strictly resolve sidecars from the application's own bundle directory.
+    if cfg!(debug_assertions)
+        && let Some(parent) = exe_dir.parent()
+    {
         search_dirs.push(parent.join("binaries"));
         if let Some(grandparent) = parent.parent() {
             search_dirs.push(grandparent.join("binaries"));
@@ -1221,9 +1266,10 @@ fn run_elevated_service_action(
     state: &AppState,
     action: ServiceAction,
 ) -> Result<(bool, bool), ApiError> {
+    // Always invoke `krait-elevate` directly (`state.direct_elevation`), NEVER over `kraitd` IPC,
+    // so service install/uninstall never asks the daemon to terminate itself mid-response.
     match state
-        .platform
-        .elevation
+        .direct_elevation
         .run_elevated(&ElevatedRequest::ManageDaemonService { action })?
     {
         ElevatedResponse::ServiceManaged { installed, running } => Ok((installed, running)),
@@ -1245,7 +1291,8 @@ pub fn get_daemon_status_core(state: &AppState) -> Result<DaemonStatus, ApiError
         .service_status()
         .unwrap_or((false, false));
 
-    if let Ok(IpcResponse::Status { mut status }) = ipc_client(state).call(&IpcRequest::GetStatus) {
+    if let Ok((_, IpcResponse::Status { mut status })) = ipc_call_any(state, &IpcRequest::GetStatus)
+    {
         status.service_installed = service_installed;
         return Ok(status);
     }
@@ -1278,7 +1325,8 @@ pub fn set_daemon_mode_core(state: &AppState, mode: DaemonMode) -> Result<Daemon
 
     match mode {
         DaemonMode::Off => {
-            state.stop_session_daemon();
+            // Check OS service FIRST and uninstall via direct elevation BEFORE touching IPC,
+            // so cancelling elevation never leaves a running SystemService broken/stopped.
             let (service_installed, service_running) = state
                 .platform
                 .service
@@ -1289,33 +1337,36 @@ pub fn set_daemon_mode_core(state: &AppState, mode: DaemonMode) -> Result<Daemon
                     state,
                     ServiceAction::StopAndUninstall,
                 )?);
+                state.stop_daemon_after_service_uninstall();
+            } else {
+                state.stop_session_daemon();
             }
             settings.daemon_mode = DaemonMode::Off;
             let store = lock_mutex(&state.store, "store")?;
             store.save_guard_settings(&settings)?;
         }
         DaemonMode::Session => {
+            // Check OS service FIRST and uninstall via direct elevation BEFORE sending IPC Shutdown.
             let (service_installed, service_running) = state
                 .platform
                 .service
                 .service_status()
                 .unwrap_or((false, false));
             if service_installed || service_running {
-                state.stop_session_daemon();
                 service_override = Some(run_elevated_service_action(
                     state,
                     ServiceAction::StopAndUninstall,
                 )?);
+                state.stop_daemon_after_service_uninstall();
             }
 
-            let client = ipc_client(state);
+            let client = ipc_session_client(state);
             let already_running = matches!(
                 client.call(&IpcRequest::Ping),
                 Ok(IpcResponse::Pong { status })
                     if status.running && status.mode == DaemonMode::Session
             );
             if !already_running {
-                // If another non-session daemon is still bound on the endpoint, stop it first.
                 state.stop_session_daemon();
 
                 let daemon_bin = resolve_bundled_daemon_binary()?;
@@ -1383,9 +1434,12 @@ pub fn set_daemon_mode_core(state: &AppState, mode: DaemonMode) -> Result<Daemon
                 let store = lock_mutex(&state.store, "store")?;
                 store.save_guard_settings(&settings)?;
             }
-            let _ = ipc_client(state).call(&IpcRequest::SetProfile {
-                profile: settings.active_profile,
-            });
+            let _ = ipc_call_any(
+                state,
+                &IpcRequest::SetProfile {
+                    profile: settings.active_profile,
+                },
+            );
         }
     }
 
@@ -1400,7 +1454,8 @@ pub fn set_daemon_mode_core(state: &AppState, mode: DaemonMode) -> Result<Daemon
 }
 
 pub fn uninstall_daemon_service_core(state: &AppState) -> Result<DaemonStatus, ApiError> {
-    state.stop_session_daemon();
+    // Check OS service FIRST and uninstall via direct elevation BEFORE stopping any daemon,
+    // so cancelling elevation never leaves a running SystemService broken/stopped.
     let (service_installed, service_running) = state
         .platform
         .service
@@ -1412,6 +1467,9 @@ pub fn uninstall_daemon_service_core(state: &AppState) -> Result<DaemonStatus, A
             state,
             ServiceAction::StopAndUninstall,
         )?);
+        state.stop_daemon_after_service_uninstall();
+    } else {
+        state.stop_session_daemon();
     }
 
     {
@@ -1445,9 +1503,12 @@ pub fn save_guard_settings_core(
         let store = lock_mutex(&state.store, "store")?;
         store.save_guard_settings(&settings)?;
     }
-    let _ = ipc_client(state).call(&IpcRequest::SetProfile {
-        profile: settings.active_profile,
-    });
+    let _ = ipc_call_any(
+        state,
+        &IpcRequest::SetProfile {
+            profile: settings.active_profile,
+        },
+    );
     Ok(settings)
 }
 
@@ -1461,7 +1522,7 @@ pub fn set_smart_profile_core(
         settings.active_profile = profile;
         store.save_guard_settings(&settings)?;
     }
-    let _ = ipc_client(state).call(&IpcRequest::SetProfile { profile });
+    let _ = ipc_call_any(state, &IpcRequest::SetProfile { profile });
     get_daemon_status_core(state)
 }
 
@@ -1472,11 +1533,12 @@ pub fn get_performance_timeline_core(
     let clamped = window_secs.clamp(TIMELINE_MIN_WINDOW_SECS, TIMELINE_MAX_WINDOW_SECS);
     let gpus = state.platform.gpu.query_gpus().unwrap_or_default();
 
-    if let Ok(IpcResponse::Timeline { samples, spikes }) =
-        ipc_client(state).call(&IpcRequest::GetTimeline {
+    if let Ok((_, IpcResponse::Timeline { samples, spikes })) = ipc_call_any(
+        state,
+        &IpcRequest::GetTimeline {
             window_secs: clamped,
-        })
-    {
+        },
+    ) {
         return Ok(TimelineReport {
             samples,
             spikes,
@@ -1498,11 +1560,12 @@ pub fn get_performance_timeline_core(
 }
 
 pub fn list_idle_trap_findings_core(state: &AppState) -> Result<Vec<IdleTrapFinding>, ApiError> {
-    if let Ok(IpcResponse::IdleTrapFindings { findings }) =
-        ipc_client(state).call(&IpcRequest::ListIdleTrapFindings {
+    if let Ok((_, IpcResponse::IdleTrapFindings { findings })) = ipc_call_any(
+        state,
+        &IpcRequest::ListIdleTrapFindings {
             limit: IDLE_TRAP_DEFAULT_LIMIT,
-        })
-    {
+        },
+    ) {
         return Ok(findings);
     }
 
@@ -1511,8 +1574,8 @@ pub fn list_idle_trap_findings_core(state: &AppState) -> Result<Vec<IdleTrapFind
 }
 
 pub fn audit_system_tampering_core(state: &AppState) -> Result<Vec<TamperFinding>, ApiError> {
-    if let Ok(IpcResponse::TamperFindings { findings }) =
-        ipc_client(state).call(&IpcRequest::AuditTampering)
+    if let Ok((_, IpcResponse::TamperFindings { findings })) =
+        ipc_call_any(state, &IpcRequest::AuditTampering)
     {
         return Ok(findings);
     }
@@ -1549,14 +1612,19 @@ pub fn execute_atomic_remediation_core(
 ) -> Result<AtomicRemediationReport, ApiError> {
     let plan = preview_atomic_remediation_core(state, root_pid)?;
     let elev = allow_elevation.then_some(state.platform.elevation.as_ref());
-    let store = lock_mutex(&state.store, "store")?;
+    // Open a short-lived WAL handle so full 5-step remediation (freeze, UAC prompts,
+    // quarantine encryption, termination, tamper audit) never holds `state.store`.
+    let remediation_store = LocalStore::open(&state.store_path)?;
     let report = remediate_execute_atomic(
         &plan,
         &state.platform,
         elev,
         &state.quarantine_vault,
-        &store,
+        &remediation_store,
     )?;
+    if let Ok(mut controller) = state.process_controller.lock() {
+        controller.reconcile_remediation(&report.frozen_pids, &report.terminated_pids);
+    }
     Ok(report)
 }
 

@@ -10,7 +10,7 @@ use krait_common::error::KraitResult;
 use crate::protocol::{
     IpcRequest, IpcResponse, decode_request, encode_response, read_frame, write_frame,
 };
-use crate::transport::LocalListener;
+use crate::transport::{AllowedPeer, LocalListener};
 
 /// Bounded per-connection read/write timeout on the server side so a stalled client
 /// cannot wedge the daemon accept loop.
@@ -29,9 +29,19 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    /// Binds a new ACL-protected local IPC endpoint.
+    /// Binds a new ACL-protected local IPC endpoint allowing only the current user
+    /// (`SYSTEM`/Administrators/Owner on Windows; `euid`/`root` on Unix).
     pub fn bind(endpoint: &str) -> KraitResult<Self> {
-        let listener = LocalListener::bind(endpoint)?;
+        Self::bind_with_allowed_peer(endpoint, None)
+    }
+
+    /// Binds a new ACL-protected local IPC endpoint, optionally authorizing a single
+    /// additional installing user (`AllowedPeer`) for `DaemonMode::SystemService`.
+    pub fn bind_with_allowed_peer(
+        endpoint: &str,
+        allowed_peer: Option<AllowedPeer>,
+    ) -> KraitResult<Self> {
+        let listener = LocalListener::bind_with_allowed_peer(endpoint, allowed_peer)?;
         Ok(Self {
             endpoint: endpoint.to_string(),
             listener,

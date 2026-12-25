@@ -518,7 +518,7 @@
   "guard.mode_session": "Session Mode",
   "guard.mode_session_desc": "Runs only for your current user session; no system service installed.",
   "guard.mode_service": "System Service",
-  "guard.mode_service_desc": "Installs a local OS service via one-shot administrator approval for continuous protection.",
+  "guard.mode_service_desc": "Installs a local OS service via one-shot administrator approval for continuous protection. Note: interactive Idle-Trap works best in Session Mode due to OS service session isolation (such as Windows Session 0).",
   "guard.uninstall_service": "Stop & Uninstall Service Cleanly",
   "guard.uninstalled_notice": "Background Guard stopped and removed cleanly with zero leftovers.",
   "guard.idle_trap_toggle": "Enable Idle-Trap stealth miner detection",

@@ -97,7 +97,12 @@
         <Export>IpcClient</Export>
         <Export>IpcServer</Export>
         <Export>DaemonElevationLauncher</Export>
+        <Export>AllowedPeer</Export>
         <Export>default_ipc_endpoint</Export>
+        <Export>system_service_data_dir</Export>
+        <Export>system_service_ipc_endpoint</Export>
+        <Export>candidate_ipc_endpoints</Export>
+        <Export>validate_windows_sid</Export>
         <Export>MAX_IPC_FRAME_BYTES</Export>
       </Exports>
     </M-KRAIT-IPC>
@@ -209,7 +214,7 @@
     <M-KRAIT-CLI>
       <Role>entrypoint</Role>
       <Layer>interface</Layer>
-      <Summary>Thin 4-language cross-platform CLI exposing clean, disk, processes (--deep/--ram/--elevate), startup, health, scan, quarantine, rules, daemon, timeline, audit, remediate, and Chameleon rescue subcommands with human-readable and --json output modes.</Summary>
+      <Summary>Thin 4-language cross-platform CLI exposing clean, disk, processes (--deep/--ram/--elevate), startup, health, scan, quarantine, rules, daemon, timeline (--hours/--json), audit (--system), and Chameleon rescue subcommands with human-readable and --json output modes.</Summary>
       <Path>crates/krait-cli</Path>
       <Exports>
         <Export>krait</Export>

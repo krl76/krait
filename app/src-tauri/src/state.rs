@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
 use krait_common::error::{KraitError, KraitResult};
+use krait_common::guard::DaemonMode;
 use krait_common::store::LocalStore;
 use krait_engine::guard::DownloadUsbGuard;
 use krait_engine::hash_db::HashIocDb;
@@ -16,8 +17,8 @@ use krait_engine::quarantine::QuarantineVault;
 use krait_engine::scanner::{ScanOptions, SecurityScanner};
 use krait_engine::yara_engine::{BUNDLED_STARTER_VERSION, YaraEngine};
 use krait_ipc::client::{DaemonElevationLauncher, IpcClient};
-use krait_ipc::protocol::IpcRequest;
-use krait_ipc::transport::default_ipc_endpoint;
+use krait_ipc::protocol::{IpcRequest, IpcResponse};
+use krait_ipc::transport::{candidate_ipc_endpoints, default_ipc_endpoint};
 use krait_platform::traits::ElevationLauncher;
 use krait_platform::{PlatformBundle, native_platform};
 use krait_remediation::processes::ProcessController;
@@ -41,23 +42,37 @@ impl ElevationLauncher for TrackingFallbackLauncher {
 }
 
 /// Elevation launcher that routes privileged requests to `kraitd` over local IPC when
-/// active, falling back to `krait-elevate` at most once when `kraitd` is offline OR
-/// when an unprivileged Session-mode `kraitd` reports `elevation_required`.
+/// active (probing Session first, then SystemService), falling back to `krait-elevate` at
+/// most once when all daemon endpoints are offline OR when an unprivileged Session-mode
+/// `kraitd` reports `elevation_required`.
 pub struct SmartElevationLauncher {
-    pub ipc_endpoint: String,
+    pub ipc_endpoints: Vec<String>,
     pub fallback: Arc<dyn ElevationLauncher>,
+}
+
+impl SmartElevationLauncher {
+    #[must_use]
+    pub fn with_endpoints(
+        ipc_endpoints: Vec<String>,
+        fallback: Arc<dyn ElevationLauncher>,
+    ) -> Self {
+        Self {
+            ipc_endpoints,
+            fallback,
+        }
+    }
 }
 
 impl ElevationLauncher for SmartElevationLauncher {
     fn run_elevated(&self, req: &ElevatedRequest) -> KraitResult<ElevatedResponse> {
         let fallback_invoked = Arc::new(AtomicBool::new(false));
-        let daemon_launcher = DaemonElevationLauncher {
-            ipc_endpoint: self.ipc_endpoint.clone(),
-            fallback: Arc::new(TrackingFallbackLauncher {
+        let daemon_launcher = DaemonElevationLauncher::with_endpoints(
+            self.ipc_endpoints.clone(),
+            Arc::new(TrackingFallbackLauncher {
                 inner: Arc::clone(&self.fallback),
                 invoked: Arc::clone(&fallback_invoked),
             }),
-        };
+        );
 
         match daemon_launcher.run_elevated(req) {
             Ok(ElevatedResponse::Error { ref code, .. })
@@ -78,9 +93,11 @@ impl ElevationLauncher for SmartElevationLauncher {
 /// Thread-safe application state managed by Tauri.
 pub struct AppState {
     pub platform: PlatformBundle,
+    pub direct_elevation: Arc<dyn ElevationLauncher>,
     pub store: Mutex<LocalStore>,
     pub store_path: PathBuf,
     pub ipc_endpoint: String,
+    pub ipc_endpoints: Vec<String>,
     pub session_daemon: Mutex<Option<Child>>,
     pub process_monitor: Mutex<ProcessMonitor>,
     pub process_controller: Mutex<ProcessController>,
@@ -116,10 +133,12 @@ impl AppState {
             .unwrap_or_else(|| PathBuf::from("."));
 
         let ipc_endpoint = default_ipc_endpoint(&app_data_dir);
-        platform.elevation = Arc::new(SmartElevationLauncher {
-            ipc_endpoint: ipc_endpoint.clone(),
-            fallback: Arc::clone(&platform.elevation),
-        });
+        let ipc_endpoints = candidate_ipc_endpoints(&app_data_dir);
+        let direct_elevation = Arc::clone(&platform.elevation);
+        platform.elevation = Arc::new(SmartElevationLauncher::with_endpoints(
+            ipc_endpoints.clone(),
+            Arc::clone(&direct_elevation),
+        ));
 
         let hash_db = HashIocDb::open(&app_data_dir.join(HASH_DB_FILE_NAME))?;
         let rules_dir = app_data_dir.join(RULES_DIR_NAME);
@@ -132,9 +151,11 @@ impl AppState {
 
         Ok(Self {
             platform,
+            direct_elevation,
             store: Mutex::new(store),
             store_path: store_path.to_path_buf(),
             ipc_endpoint,
+            ipc_endpoints,
             session_daemon: Mutex::new(None),
             process_monitor: Mutex::new(ProcessMonitor::new()),
             process_controller: Mutex::new(ProcessController::new()),
@@ -266,13 +287,29 @@ impl AppState {
         }
     }
 
-    /// Gracefully stops and reaps any running `kraitd` daemon tracked by this app or
-    /// reachable on `self.ipc_endpoint`, waiting until the IPC endpoint is released so
-    /// immediate mode transitions never race with `kraitd.lock` or socket teardown.
+    /// Gracefully stops and reaps any running **Session-mode** `kraitd` daemon tracked by
+    /// this app or reachable on `self.ipc_endpoint`, waiting until the IPC endpoint is
+    /// released. Never sends `Shutdown` to a `DaemonMode::SystemService` daemon.
     pub fn stop_session_daemon(&self) {
+        self.stop_daemon_endpoint(false);
+    }
+
+    /// Stops any lingering daemon bound on `self.ipc_endpoint` **after** elevated OS service
+    /// uninstallation (`ServiceAction::StopAndUninstall`) has already succeeded.
+    pub(crate) fn stop_daemon_after_service_uninstall(&self) {
+        self.stop_daemon_endpoint(true);
+    }
+
+    fn stop_daemon_endpoint(&self, allow_service_shutdown: bool) {
         let client =
             IpcClient::new(self.ipc_endpoint.clone()).with_timeout(Duration::from_millis(800));
-        let shutdown_sent = client.call(&IpcRequest::Shutdown).is_ok();
+        let should_send_shutdown = match client.call(&IpcRequest::Ping) {
+            Ok(IpcResponse::Pong { status }) => {
+                allow_service_shutdown || status.mode == DaemonMode::Session
+            }
+            _ => false,
+        };
+        let shutdown_sent = should_send_shutdown && client.call(&IpcRequest::Shutdown).is_ok();
 
         let mut child = match self.session_daemon.lock() {
             Ok(mut slot) => slot.take(),

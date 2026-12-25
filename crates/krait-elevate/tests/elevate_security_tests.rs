@@ -908,4 +908,73 @@ fn test_elevate_service_management_and_tamper_repair_validation() {
         }
     );
     assert_eq!(mock.snapshot().service_installed_binary, None);
+
+    // 6. ManageDaemonService persists authorized_client.txt on InstallAndStart and removes it on StopAndUninstall.
+    let sys_data_dir = dir.path().join("sys-daemon-data");
+    let peer = if cfg!(windows) {
+        krait_ipc::transport::AllowedPeer::WindowsSid(
+            "S-1-5-21-3623811015-3361044348-30300820-1001".to_string(),
+        )
+    } else {
+        krait_ipc::transport::AllowedPeer::UnixUid(1000)
+    };
+    let fake_daemon_2 = dir.path().join(if cfg!(windows) {
+        "kraitd2.exe"
+    } else {
+        "kraitd2"
+    });
+    fs::write(&fake_daemon_2, b"synthetic-kraitd-stub-2").expect("write stub 2");
+
+    let install_with_peer = krait_elevate::dispatch::handle_request_with_context(
+        ElevatedRequest::ManageDaemonService {
+            action: ServiceAction::InstallAndStart,
+        },
+        &bundle,
+        Some(&fake_daemon_2),
+        Some(&peer),
+        Some(&sys_data_dir),
+    );
+    assert_eq!(
+        install_with_peer,
+        ElevatedResponse::ServiceManaged {
+            installed: true,
+            running: true,
+        }
+    );
+    assert_eq!(
+        krait_ipc::transport::read_authorized_peer_file(&sys_data_dir),
+        Some(peer)
+    );
+
+    let uninstall_with_peer = krait_elevate::dispatch::handle_request_with_context(
+        ElevatedRequest::ManageDaemonService {
+            action: ServiceAction::StopAndUninstall,
+        },
+        &bundle,
+        None,
+        None,
+        Some(&sys_data_dir),
+    );
+    assert_eq!(
+        uninstall_with_peer,
+        ElevatedResponse::ServiceManaged {
+            installed: false,
+            running: false,
+        }
+    );
+    assert_eq!(
+        krait_ipc::transport::read_authorized_peer_file(&sys_data_dir),
+        None
+    );
+
+    // Verify extract_request_owner_peer returns a valid peer for a real user-created request file.
+    let req_owner_path = dir.path().join("owner_req.json");
+    write_secure_file(&req_owner_path, br#"{"type":"QuerySmart"}"#);
+    let req_owner_file = fs::File::open(&req_owner_path).expect("open owner req");
+    let extracted =
+        krait_elevate::dispatch::extract_request_owner_peer(&req_owner_path, &req_owner_file);
+    assert!(
+        extracted.is_some(),
+        "expected valid owner peer extracted from request file"
+    );
 }

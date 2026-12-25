@@ -11,12 +11,20 @@ anyhow.workspace = true
 clap.workspace = true
 krait-common = { path = "../krait-common" }
 krait-engine = { path = "../krait-engine" }
+krait-ipc = { path = "../krait-ipc" }
 krait-platform = { path = "../krait-platform" }
 same-file.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

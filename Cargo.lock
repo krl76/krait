@@ -1888,11 +1888,13 @@ dependencies = [
  "clap",
  "krait-common",
  "krait-engine",
+ "krait-ipc",
  "krait-platform",
  "libc",
  "same-file",
  "serde_json",
  "tempfile",
+ "windows",
 ]
 
 [[package]]

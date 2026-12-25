@@ -130,12 +130,11 @@ krait processes --deep
 krait quarantine list
 krait rules status
 
-# Wave 3A: Опциональная фоновая защита, Chameleon Rescue, таймлайн 24ч, аудит ОС и 5-шаговая атомарная очистка
+# Wave 3A: Опциональная фоновая защита, Chameleon Rescue, таймлайн 24ч и аудит ОС
 krait daemon status
 krait rescue --chameleon
-krait timeline --idle-anomalies
+krait timeline --hours 24
 krait audit --system
-krait remediate --pid 1234 --preview
 ```
 
 ---

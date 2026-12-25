@@ -320,10 +320,7 @@ fn test_kraitd_routes_daemon_elevation_launcher_without_fallback() {
     let client = IpcClient::new(endpoint.clone()).with_timeout(Duration::from_secs(5));
     let _ = wait_for_daemon_ping(&client);
 
-    let launcher = DaemonElevationLauncher {
-        ipc_endpoint: endpoint,
-        fallback: Arc::new(fallback_mock.clone()),
-    };
+    let launcher = DaemonElevationLauncher::new(endpoint, Arc::new(fallback_mock.clone()));
 
     let resp = launcher
         .run_elevated(&ElevatedRequest::QuerySmart)
@@ -453,4 +450,72 @@ fn test_shutdown_signal_guard_installs_and_drops_cleanly() {
         kraitd::os_runtime::ShutdownSignalGuard::install(Arc::clone(&shutdown)).expect("install");
     assert!(!shutdown.load(std::sync::atomic::Ordering::Acquire));
     drop(guard);
+}
+
+#[test]
+fn test_kraitd_focus_game_profile_short_circuits_idle_trap_polling() {
+    use krait_common::error::KraitResult;
+    use krait_common::guard::GuardSettings;
+    use krait_platform::traits::IdleBackend;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingIdleBackend {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl IdleBackend for CountingIdleBackend {
+        fn user_idle_secs(&self) -> KraitResult<u64> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(300)
+        }
+    }
+
+    let dir = test_tempdir();
+    let data_dir = dir.path().to_path_buf();
+    let endpoint = default_ipc_endpoint(&data_dir);
+
+    // Pre-persist FocusGame profile so Idle-Trap polling is suppressed from startup.
+    let store = LocalStore::open(&data_dir.join("krait.db")).expect("open store");
+    store
+        .save_guard_settings(&GuardSettings {
+            active_profile: SmartProfile::FocusGame,
+            ..GuardSettings::default()
+        })
+        .expect("save FocusGame settings");
+    drop(store);
+
+    let idle_calls = Arc::new(AtomicUsize::new(0));
+    let mut bundle = MockPlatform::new().into_bundle();
+    bundle.idle = Arc::new(CountingIdleBackend {
+        calls: Arc::clone(&idle_calls),
+    });
+
+    // Long timeline interval (so only the 1 baseline sample runs), fast idle poll (50ms).
+    let daemon = KraitDaemon::new(bundle, data_dir, endpoint.clone(), DaemonMode::Session)
+        .expect("construct KraitDaemon")
+        .with_intervals(Duration::from_secs(60), Duration::from_millis(50));
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || daemon.run(shutdown_clone));
+
+    let client = IpcClient::new(endpoint).with_timeout(Duration::from_secs(5));
+    let _ = wait_for_daemon_ping(&client);
+
+    // Wait across several 50ms idle poll ticks.
+    thread::sleep(Duration::from_millis(350));
+
+    let _ = client.call(&IpcRequest::Shutdown).expect("Shutdown");
+    handle
+        .join()
+        .expect("daemon thread panicked")
+        .expect("daemon exited cleanly");
+
+    // Only the single initial baseline timeline sample may have called user_idle_secs (<= 1);
+    // the 50ms Idle-Trap poll loop must have short-circuited completely in FocusGame mode.
+    assert!(
+        idle_calls.load(std::sync::atomic::Ordering::Acquire) <= 1,
+        "FocusGame must short-circuit Idle-Trap polling; saw {} idle calls",
+        idle_calls.load(std::sync::atomic::Ordering::Acquire)
+    );
 }

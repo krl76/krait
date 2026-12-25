@@ -4,7 +4,7 @@
 //! bounded forensic snapshot (including optional RAM YARA-X matches) while the process
 //! is still active in idle, disarms naturally when a legitimate job finishes during idle,
 //! and emits explainable [`IdleTrapFinding`] alerts when an armed process drops load
-//! abruptly (`> 70%`) or vanishes within `<= 3s` of user input resuming.
+//! abruptly (`> 70%`) or vanishes within `<= 6s` of user input resuming.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -23,7 +23,7 @@ const MIN_ARM_OBSERVATIONS: u32 = 2;
 const MIN_ARM_SPAN_SECS: i64 = 10;
 const GPU_ASSIST_MIN_CPU_PERCENT: f32 = 10.0;
 const ACTIVE_INPUT_IDLE_SECS: u64 = 5;
-const EVASION_MAX_LATENCY_SECS: i64 = 3;
+const EVASION_MAX_LATENCY_SECS: i64 = 6;
 const IDLE_DISARM_RATIO: f32 = 0.50;
 const EVASION_POST_CPU_RATIO: f32 = 0.30;
 const MAX_EXE_HASH_BYTES: u64 = 64 * 1024 * 1024;
@@ -147,7 +147,9 @@ impl IdleTrapCorrelator {
         Vec::new()
     }
 
-    const fn is_active(&self) -> bool {
+    /// Returns `true` when Idle-Trap monitoring is enabled and not suppressed by `FocusGame`.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
         self.settings.idle_trap_enabled
             && !matches!(self.settings.active_profile, SmartProfile::FocusGame)
     }
