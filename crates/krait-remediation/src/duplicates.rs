@@ -20,8 +20,7 @@ use krait_common::error::KraitResult;
 use krait_common::models::{DuplicateFileEntry, DuplicateGroup};
 
 use crate::disk::{
-    build_exclusions, is_symlink_or_reparse, metadata_mtime_unix_secs, validate_and_dedup_roots,
-    walk_validated_root,
+    build_exclusions, is_symlink_or_reparse, validate_and_dedup_roots, walk_validated_root,
 };
 
 const PARTIAL_CHUNK_BYTES: usize = 4096;
@@ -80,18 +79,22 @@ where
         return Ok(Vec::new());
     }
 
-    let exclusions = Arc::new(build_exclusions(&opts.exclusions));
+    let user_exclusions = build_exclusions(&opts.exclusions);
     let mut skipped_entries: u64 = 0;
     let validated_roots = validate_and_dedup_roots(
         roots,
         &opts.protected_extra,
-        &exclusions,
+        &user_exclusions,
         &mut skipped_entries,
     )?;
 
     if validated_roots.is_empty() {
         return Ok(Vec::new());
     }
+
+    let mut walk_exclusions = user_exclusions;
+    walk_exclusions.extend(build_exclusions(&opts.protected_extra));
+    let walk_exclusions = Arc::new(walk_exclusions);
 
     // Stage 1: Group regular, non-symlink files by exact byte size.
     let mut by_size: HashMap<u64, Vec<SizeCandidate>> = HashMap::new();
@@ -108,7 +111,7 @@ where
         let iter = walk_validated_root(
             vroot,
             opts.max_depth,
-            exclusions.clone(),
+            walk_exclusions.clone(),
             skipped_counter,
             walk_cancelled.clone(),
         );
@@ -124,14 +127,11 @@ where
             if entry.depth == 0 {
                 continue;
             }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+            let info = &entry.client_state;
+            if !info.is_file {
                 continue;
             }
-            let size_bytes = meta.len();
+            let size_bytes = info.size_bytes;
             scanned_files = scanned_files.saturating_add(1);
             scanned_bytes = scanned_bytes.saturating_add(size_bytes);
             if scanned_files.is_multiple_of(PROGRESS_INTERVAL_FILES) {
@@ -140,15 +140,12 @@ where
             if size_bytes < opts.min_bytes {
                 continue;
             }
-            let modified_unix_secs = metadata_mtime_unix_secs(&meta).unwrap_or(0);
+            let modified_unix_secs = info.modified_unix_secs.unwrap_or(0);
             by_size.entry(size_bytes).or_default().push(SizeCandidate {
-                path,
+                path: entry.path(),
                 modified_unix_secs,
                 #[cfg(unix)]
-                unix_id: {
-                    use std::os::unix::fs::MetadataExt;
-                    (meta.dev(), meta.ino())
-                },
+                unix_id: info.unix_id,
             });
         }
     }

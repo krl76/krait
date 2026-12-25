@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use jwalk::{Parallelism, WalkDir};
+use jwalk::{Parallelism, WalkDirGeneric};
 use krait_common::error::KraitResult;
 use krait_common::i18n::LocalizedText;
 use krait_common::models::{CleanupSummary, DiskNode, StaleCategory, StaleFileItem};
@@ -106,6 +106,18 @@ pub(crate) struct ValidatedRoot {
     pub canonical: PathBuf,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct WalkEntryMeta {
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub size_bytes: u64,
+    pub modified_unix_secs: Option<i64>,
+    #[cfg(unix)]
+    pub unix_id: (u64, u64),
+}
+
+pub(crate) type WalkClientState = ((), WalkEntryMeta);
+
 struct DirAccum {
     name: String,
     parent: Option<PathBuf>,
@@ -145,12 +157,12 @@ where
         return Ok(cancelled_report());
     }
 
-    let exclusions = Arc::new(build_exclusions(&opts.exclusions));
+    let user_exclusions = build_exclusions(&opts.exclusions);
     let mut skipped_entries: u64 = 0;
     let validated_roots = validate_and_dedup_roots(
         roots,
         &opts.protected_extra,
-        &exclusions,
+        &user_exclusions,
         &mut skipped_entries,
     )?;
 
@@ -164,6 +176,10 @@ where
             cancelled: cancel.load(Ordering::Relaxed),
         });
     }
+
+    let mut walk_exclusions = user_exclusions;
+    walk_exclusions.extend(build_exclusions(&opts.protected_extra));
+    let walk_exclusions = Arc::new(walk_exclusions);
 
     let now_secs = now_unix_secs();
     let stale_cutoff_secs = now_secs
@@ -214,7 +230,7 @@ where
         let iter = walk_validated_root(
             vroot,
             opts.max_depth,
-            exclusions.clone(),
+            walk_exclusions.clone(),
             skipped_counter.clone(),
             walk_cancelled.clone(),
         );
@@ -232,21 +248,13 @@ where
             if entry.depth == 0 {
                 continue;
             }
+            let info = &entry.client_state;
             let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                skipped_counter.fetch_add(1, Ordering::Relaxed);
-                continue;
-            };
-            if is_symlink_or_reparse(&meta) {
-                skipped_counter.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-
             let Some(parent_path) = path.parent().map(Path::to_path_buf) else {
                 continue;
             };
 
-            if meta.is_dir() {
+            if info.is_dir {
                 let name = display_name(&path);
                 let is_build_dir = is_build_dir_name(&path);
                 dirs.entry(path.clone()).or_insert_with(|| DirAccum {
@@ -268,9 +276,9 @@ where
                 {
                     parent_accum.child_dirs.push(path);
                 }
-            } else if meta.is_file() {
-                let size_bytes = meta.len();
-                let mtime_secs = metadata_mtime_unix_secs(&meta);
+            } else if info.is_file {
+                let size_bytes = info.size_bytes;
+                let mtime_secs = info.modified_unix_secs;
                 total_scanned_files = total_scanned_files.saturating_add(1);
                 total_scanned_bytes = total_scanned_bytes.saturating_add(size_bytes);
 
@@ -697,7 +705,10 @@ pub(crate) fn validate_and_dedup_roots(
         // protected OS, credential, or excluded path returns SafetyViolation.
         validate_cleanable_path(&canonical, protected_extra)?;
 
-        if is_symlink_or_reparse(&meta) || !meta.is_dir() || is_excluded(root, exclusions) {
+        if is_symlink_or_reparse(&meta)
+            || !meta.is_dir()
+            || is_excluded_with_canonical(root, Some(&canonical), exclusions)
+        {
             *skipped_entries = skipped_entries.saturating_add(1);
             continue;
         }
@@ -730,15 +741,16 @@ pub(crate) fn walk_validated_root(
     exclusions: Arc<Vec<NormalizedExclusion>>,
     skipped_counter: Arc<AtomicU64>,
     walk_cancelled: Arc<AtomicBool>,
-) -> jwalk::DirEntryIter<((), ())> {
-    let make_filter = |canonical_root: PathBuf,
+) -> jwalk::DirEntryIter<WalkClientState> {
+    let make_filter = |root_path: PathBuf,
+                       canonical_root: PathBuf,
                        excl: Arc<Vec<NormalizedExclusion>>,
                        skip: Arc<AtomicU64>,
                        cancelled: Arc<AtomicBool>| {
         move |_depth: Option<usize>,
               _dir_path: &Path,
               _state: &mut (),
-              children: &mut Vec<jwalk::Result<jwalk::DirEntry<((), ())>>>| {
+              children: &mut Vec<jwalk::Result<jwalk::DirEntry<WalkClientState>>>| {
             if cancelled.load(Ordering::Relaxed) {
                 for res in children.iter_mut().flatten() {
                     res.read_children = None;
@@ -756,14 +768,28 @@ pub(crate) fn walk_validated_root(
                     if entry.depth == 0 {
                         return true;
                     }
-                    let path = entry.path();
-                    if is_credential_segment_name(&entry.file_name)
-                        || has_parent_traversal(&path)
-                        || is_excluded(&path, &excl)
+                    if entry.file_type.is_symlink() || is_credential_segment_name(&entry.file_name)
                     {
                         entry.read_children = None;
                         skip.fetch_add(1, Ordering::Relaxed);
                         return false;
+                    }
+                    let path = entry.path();
+                    if has_parent_traversal(&path) {
+                        entry.read_children = None;
+                        skip.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                    if !excl.is_empty() {
+                        let derived_canonical = path
+                            .strip_prefix(&root_path)
+                            .ok()
+                            .map(|rel| canonical_root.join(rel));
+                        if is_excluded_with_canonical(&path, derived_canonical.as_deref(), &excl) {
+                            entry.read_children = None;
+                            skip.fetch_add(1, Ordering::Relaxed);
+                            return false;
+                        }
                     }
                     let Ok(meta) = fs::symlink_metadata(&path) else {
                         entry.read_children = None;
@@ -775,22 +801,44 @@ pub(crate) fn walk_validated_root(
                         skip.fetch_add(1, Ordering::Relaxed);
                         return false;
                     }
-                    if meta.is_dir() && !is_confined_to_root(&path, &canonical_root) {
-                        entry.read_children = None;
-                        skip.fetch_add(1, Ordering::Relaxed);
-                        return false;
+                    if meta.is_dir() {
+                        let Ok(canonical_dir) = fs::canonicalize(&path) else {
+                            entry.read_children = None;
+                            skip.fetch_add(1, Ordering::Relaxed);
+                            return false;
+                        };
+                        if !canonical_dir.starts_with(&canonical_root)
+                            || canonical_dir == canonical_root
+                            || is_excluded_with_canonical(&path, Some(&canonical_dir), &excl)
+                        {
+                            entry.read_children = None;
+                            skip.fetch_add(1, Ordering::Relaxed);
+                            return false;
+                        }
                     }
+                    entry.client_state = WalkEntryMeta {
+                        is_dir: meta.is_dir(),
+                        is_file: meta.is_file(),
+                        size_bytes: meta.len(),
+                        modified_unix_secs: metadata_mtime_unix_secs(&meta),
+                        #[cfg(unix)]
+                        unix_id: {
+                            use std::os::unix::fs::MetadataExt;
+                            (meta.dev(), meta.ino())
+                        },
+                    };
                     true
                 }
             });
         }
     };
 
-    let walker = WalkDir::new(&vroot.path)
+    let walker = WalkDirGeneric::<WalkClientState>::new(&vroot.path)
         .follow_links(false)
         .skip_hidden(false)
         .max_depth(max_depth)
         .process_read_dir(make_filter(
+            vroot.path.clone(),
             vroot.canonical.clone(),
             exclusions.clone(),
             skipped_counter.clone(),
@@ -799,12 +847,13 @@ pub(crate) fn walk_validated_root(
 
     match walker.try_into_iter() {
         Ok(iter) => iter,
-        Err(_) => WalkDir::new(&vroot.path)
+        Err(_) => WalkDirGeneric::<WalkClientState>::new(&vroot.path)
             .parallelism(Parallelism::Serial)
             .follow_links(false)
             .skip_hidden(false)
             .max_depth(max_depth)
             .process_read_dir(make_filter(
+                vroot.path.clone(),
                 vroot.canonical.clone(),
                 exclusions,
                 skipped_counter,
@@ -818,24 +867,27 @@ pub(crate) fn build_exclusions(paths: &[PathBuf]) -> Vec<NormalizedExclusion> {
     paths
         .iter()
         .map(|path| NormalizedExclusion {
-            lexical: normalize_for_prefix(path),
+            lexical: normalize_lexical_path(path),
             canonical: fs::canonicalize(path).ok(),
         })
         .collect()
 }
 
-pub(crate) fn is_excluded(path: &Path, exclusions: &[NormalizedExclusion]) -> bool {
+fn is_excluded_with_canonical(
+    path: &Path,
+    canonical: Option<&Path>,
+    exclusions: &[NormalizedExclusion],
+) -> bool {
     if exclusions.is_empty() {
         return false;
     }
-    let lexical = normalize_for_prefix(path);
-    let canonical = fs::canonicalize(path).ok();
+    let lexical = normalize_lexical_path(path);
 
     for excl in exclusions {
         if path_starts_with_normalized(&lexical, &excl.lexical) {
             return true;
         }
-        if let (Some(c_path), Some(c_excl)) = (&canonical, &excl.canonical)
+        if let (Some(c_path), Some(c_excl)) = (canonical, &excl.canonical)
             && path_starts_with_normalized(c_path, c_excl)
         {
             return true;
@@ -844,15 +896,71 @@ pub(crate) fn is_excluded(path: &Path, exclusions: &[NormalizedExclusion]) -> bo
     false
 }
 
-fn normalize_for_prefix(path: &Path) -> PathBuf {
-    let Some(raw) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    if cfg!(windows) {
-        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
-        PathBuf::from(stripped.replace('/', "\\").to_ascii_lowercase())
+/// Purely lexical path normalizer that strips Windows verbatim drive prefixes,
+/// resolves `.` and safe `..` segments, and does NOT reject protected OS or
+/// credential paths so containment checks never silently drop protected entries.
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = if cfg!(windows) {
+        let s = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        s.replace('/', "\\")
     } else {
-        PathBuf::from(raw)
+        raw.into_owned()
+    };
+
+    if cfg!(windows) {
+        let bytes = stripped.as_bytes();
+        let (prefix, rest) = if let (Some(&d), Some(&b':')) = (bytes.first(), bytes.get(1))
+            && d.is_ascii_alphabetic()
+        {
+            let rest_str = stripped.get(2..).unwrap_or("").trim_start_matches('\\');
+            (format!("{}:\\", (d.to_ascii_lowercase()) as char), rest_str)
+        } else if stripped.starts_with(r"\\") {
+            (r"\\".to_string(), stripped.trim_start_matches('\\'))
+        } else {
+            (String::new(), stripped.as_str())
+        };
+
+        let mut parts: Vec<String> = Vec::new();
+        for seg in rest.split('\\') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if !parts.is_empty() {
+                    parts.pop();
+                } else if prefix.is_empty() {
+                    parts.push("..".to_string());
+                }
+                continue;
+            }
+            parts.push(seg.trim_end_matches(['.', ' ']).to_ascii_lowercase());
+        }
+        PathBuf::from(format!("{prefix}{}", parts.join("\\")))
+    } else {
+        let is_abs = stripped.starts_with('/');
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in stripped.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if let Some(last) = parts.last()
+                    && *last != ".."
+                {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..");
+                }
+                continue;
+            }
+            parts.push(seg);
+        }
+        if is_abs {
+            PathBuf::from(format!("/{}", parts.join("/")))
+        } else {
+            PathBuf::from(parts.join("/"))
+        }
     }
 }
 

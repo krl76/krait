@@ -12,6 +12,18 @@ use krait_remediation::disk::{DiskScanOptions, scan_disk_and_stale};
 use krait_remediation::duplicates::{DuplicateOptions, find_exact_duplicates};
 use tempfile::TempDir;
 
+/// Creates temporary directories inside `CARGO_TARGET_TMPDIR` so tests remain
+/// under `<workspace>/target/tmp` on macOS (avoiding `/var/folders/...`, which
+/// `validate_cleanable_path` intentionally rejects).
+fn cleanable_tempdir() -> TempDir {
+    let base = env!("CARGO_TARGET_TMPDIR");
+    fs::create_dir_all(base).unwrap_or_else(|e| panic!("create CARGO_TARGET_TMPDIR failed: {e}"));
+    tempfile::Builder::new()
+        .prefix("krait-remediation-")
+        .tempdir_in(base)
+        .unwrap_or_else(|e| panic!("tempdir_in failed: {e}"))
+}
+
 fn days_ago_time(days: u64) -> SystemTime {
     let now = SystemTime::now();
     now.checked_sub(Duration::from_secs(days.saturating_mul(86_400)))
@@ -61,7 +73,7 @@ fn create_dir_link(link: &Path, target: &Path) {
 
 #[test]
 fn test_stale_categorization_uses_mtime_for_installers_large_and_abandoned_builds() {
-    let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let tmp = cleanable_tempdir();
     let root = tmp.path();
 
     let ft_today = days_ago_time(0);
@@ -128,7 +140,7 @@ fn test_stale_categorization_uses_mtime_for_installers_large_and_abandoned_build
     );
 
     // Escape junction inside root pointing outside must NOT be traversed.
-    let outside = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir failed: {e}"));
+    let outside = cleanable_tempdir();
     let outside_large = outside.path().join("outside_huge.bin");
     write_sized_file_with_mtime(&outside_large, 64 * 1024, ft_120d);
     let escape_link = root.join("outside_link");
@@ -210,7 +222,7 @@ fn test_stale_categorization_uses_mtime_for_installers_large_and_abandoned_build
 
 #[test]
 fn test_three_stage_duplicate_finder_ignores_hardlinks_and_symlinks() {
-    let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let tmp = cleanable_tempdir();
     let root = tmp.path().join("scan");
     let external = tmp.path().join("external");
     fs::create_dir_all(&root).unwrap_or_else(|e| panic!("mkdir root failed: {e}"));
@@ -296,7 +308,7 @@ fn test_three_stage_duplicate_finder_ignores_hardlinks_and_symlinks() {
 
 #[test]
 fn test_execute_user_file_cleanup_trash_vs_permanent_and_protected_refusal() {
-    let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let tmp = cleanable_tempdir();
     let trash_file = tmp.path().join("to_trash.bin");
     write_bytes_file(&trash_file, &vec![7u8; 4096]);
 
@@ -321,7 +333,7 @@ fn test_execute_user_file_cleanup_trash_vs_permanent_and_protected_refusal() {
     let perm_file = tmp.path().join("perm.bin");
     write_bytes_file(&perm_file, &vec![3u8; 2048]);
 
-    let sentinel_dir = TempDir::new().unwrap_or_else(|e| panic!("sentinel tempdir failed: {e}"));
+    let sentinel_dir = cleanable_tempdir();
     let sentinel_file = sentinel_dir.path().join("do_not_touch.txt");
     write_bytes_file(&sentinel_file, b"KEEP_ME");
 
@@ -381,7 +393,7 @@ fn test_execute_user_file_cleanup_trash_vs_permanent_and_protected_refusal() {
 
 #[test]
 fn test_disk_scan_respects_cancellation_token() {
-    let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let tmp = cleanable_tempdir();
     for i in 0..20 {
         write_bytes_file(&tmp.path().join(format!("file_{i}.bin")), b"hello");
     }
@@ -402,8 +414,8 @@ fn test_disk_scan_respects_cancellation_token() {
 
 #[test]
 fn test_ancestor_link_to_protected_root_rejected_across_all_modules() {
-    let target_parent = TempDir::new().unwrap_or_else(|e| panic!("target tempdir failed: {e}"));
-    let host_dir = TempDir::new().unwrap_or_else(|e| panic!("host tempdir failed: {e}"));
+    let target_parent = cleanable_tempdir();
+    let host_dir = cleanable_tempdir();
 
     let real_ssh_dir = target_parent.path().join(".ssh").join("sub");
     let secret = real_ssh_dir.join("id_ed25519");
@@ -448,7 +460,7 @@ fn test_ancestor_link_to_protected_root_rejected_across_all_modules() {
 
 #[test]
 fn test_permanent_delete_respects_protected_extra_child_and_locked_file() {
-    let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let tmp = cleanable_tempdir();
     let dir = tmp.path().join("batch_dir");
     let deletable = dir.join("ok.bin");
     let protected_child = dir.join("keep").join("important.bin");
@@ -516,7 +528,7 @@ fn test_permanent_delete_respects_protected_extra_child_and_locked_file() {
 
 #[test]
 fn test_disk_tree_keeps_true_totals_when_truncated() {
-    let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
+    let tmp = cleanable_tempdir();
     for i in 0..5 {
         write_bytes_file(&tmp.path().join(format!("f{i}.bin")), &vec![0u8; 1000]);
     }
@@ -539,4 +551,107 @@ fn test_disk_tree_keeps_true_totals_when_truncated() {
     assert_eq!(report.root_tree.total_bytes, 7500);
     assert_eq!(report.root_tree.file_count, 6);
     assert_eq!(report.root_tree.children.len(), 2);
+}
+
+#[test]
+fn test_protected_extra_child_excluded_from_disk_stale_and_duplicates() {
+    let tmp = cleanable_tempdir();
+    let root = tmp.path();
+    let vault = root.join("vault");
+    let public = root.join("public");
+
+    let ft_120d = days_ago_time(120);
+    let vault_stale = vault.join("archive.mkv");
+    let public_stale = public.join("movie.mkv");
+    write_sized_file_with_mtime(&vault_stale, 32 * 1024, ft_120d);
+    write_sized_file_with_mtime(&public_stale, 32 * 1024, ft_120d);
+
+    let dup_payload = vec![0x5Au8; 64 * 1024];
+    let vault_dup = vault.join("dup.bin");
+    let public_dup = public.join("dup.bin");
+    write_bytes_file(&vault_dup, &dup_payload);
+    write_bytes_file(&public_dup, &dup_payload);
+
+    let cancel = AtomicBool::new(false);
+    let disk_opts = DiskScanOptions {
+        stale_days_threshold: 30,
+        large_file_min_bytes: 16 * 1024,
+        protected_extra: vec![vault.clone()],
+        ..DiskScanOptions::default()
+    };
+    let report = scan_disk_and_stale(
+        std::slice::from_ref(&root.to_path_buf()),
+        &disk_opts,
+        &cancel,
+        |_, _| {},
+    )
+    .unwrap_or_else(|e| panic!("disk scan failed: {e}"));
+
+    assert!(
+        !report
+            .stale_items
+            .iter()
+            .any(|i| i.path.starts_with(&vault)),
+        "protected_extra subtree must not appear in stale_items: {:?}",
+        report.stale_items
+    );
+    assert!(
+        report.stale_items.iter().any(|i| i.path == public_stale),
+        "non-protected stale file should still be discovered"
+    );
+
+    let dup_opts = DuplicateOptions {
+        min_bytes: 16 * 1024,
+        protected_extra: vec![vault.clone()],
+        ..DuplicateOptions::default()
+    };
+    let groups = find_exact_duplicates(
+        std::slice::from_ref(&root.to_path_buf()),
+        &dup_opts,
+        &cancel,
+        |_, _| {},
+    )
+    .unwrap_or_else(|e| panic!("duplicate scan failed: {e}"));
+    assert!(
+        groups.is_empty(),
+        "protected_extra file must not be paired as duplicate: {groups:?}"
+    );
+}
+
+#[test]
+fn test_trash_mode_refuses_directory_containing_credential_dir() {
+    let tmp = cleanable_tempdir();
+    let innocent = tmp.path().join("innocent.txt");
+    write_bytes_file(&innocent, b"SAFE");
+
+    let parent_with_ssh = tmp.path().join("home_like");
+    let ssh_key = parent_with_ssh
+        .join("nested")
+        .join(".ssh")
+        .join("id_ed25519");
+    write_bytes_file(&ssh_key, b"PRIVATE_KEY_SENTINEL");
+
+    let mock_trash = MockPlatform::new();
+    let err = execute_user_file_cleanup(
+        &[innocent.clone(), parent_with_ssh.clone()],
+        CleanupActionMode::Trash,
+        &mock_trash,
+        &[],
+    )
+    .expect_err("trash mode must refuse directory containing .ssh");
+    assert!(matches!(err, KraitError::SafetyViolation { .. }));
+    assert!(innocent.exists());
+    assert!(ssh_key.exists());
+    assert!(mock_trash.snapshot().trashed_paths.is_empty());
+
+    // Also verify protected_extra containing a credential segment is not silently dropped.
+    let err_extra = execute_user_file_cleanup(
+        std::slice::from_ref(&parent_with_ssh),
+        CleanupActionMode::Trash,
+        &mock_trash,
+        &[parent_with_ssh.join("nested").join(".ssh")],
+    )
+    .expect_err("trash mode must refuse directory containing protected_extra .ssh");
+    assert!(matches!(err_extra, KraitError::SafetyViolation { .. }));
+    assert!(mock_trash.snapshot().trashed_paths.is_empty());
 }

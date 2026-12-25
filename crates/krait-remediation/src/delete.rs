@@ -16,6 +16,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use krait_common::error::{KraitError, KraitResult};
+use krait_common::i18n::LocalizedText;
 use krait_common::models::{CleanupActionMode, CleanupSummary};
 use krait_common::safety::validate_cleanable_path;
 use krait_platform::traits::TrashBackend;
@@ -23,7 +24,8 @@ use krait_platform::traits::TrashBackend;
 use crate::disk::{
     REASON_SKIPPED_PERMISSION, REASON_SKIPPED_PROTECTED, REASON_UNKNOWN_ERROR, classify_io_error,
     has_parent_traversal, has_protected_credential_segment, is_confined_to_root,
-    is_symlink_or_reparse, path_starts_with_normalized, record_skip,
+    is_credential_segment_name, is_symlink_or_reparse, normalize_lexical_path,
+    path_starts_with_normalized, record_skip,
 };
 
 const MAX_DELETE_DEPTH: usize = 64;
@@ -46,19 +48,29 @@ pub fn execute_user_file_cleanup(
         if let Some(ref canon) = canonical {
             validate_cleanable_path(canon, protected_extra)?;
         }
-        // In Trash mode, refuse trashing a directory that contains a protected_extra entry.
+        // In Trash mode, moving a directory moves its entire tree atomically, so refuse
+        // directories containing protected_extra entries or built-in credential dirs.
         if mode == CleanupActionMode::Trash
-            && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
-            && contains_protected_extra_descendant(
+            && let Ok(meta) = fs::symlink_metadata(path)
+            && !is_symlink_or_reparse(&meta)
+            && meta.is_dir()
+        {
+            if contains_protected_extra_descendant(
                 &normalized,
                 canonical.as_deref(),
                 protected_extra,
-            )
-        {
-            return Err(KraitError::SafetyViolation {
-                reason: krait_common::i18n::LocalizedText::new("safety.protected_path")
-                    .with_param("target", path.to_string_lossy()),
-            });
+            ) {
+                return Err(KraitError::SafetyViolation {
+                    reason: LocalizedText::new("safety.protected_path")
+                        .with_param("target", path.to_string_lossy()),
+                });
+            }
+            if contains_credential_descendant(path, canonical.as_deref()) {
+                return Err(KraitError::SafetyViolation {
+                    reason: LocalizedText::new("safety.protected_credential_path")
+                        .with_param("target", path.to_string_lossy()),
+                });
+            }
         }
         let dedup_key = if cfg!(windows) {
             PathBuf::from(normalized.to_string_lossy().to_ascii_lowercase())
@@ -363,10 +375,10 @@ fn contains_protected_extra_descendant(
     canonical_dir: Option<&Path>,
     protected_extra: &[PathBuf],
 ) -> bool {
+    let lex_dir = normalize_lexical_path(normalized_dir);
     for extra in protected_extra {
-        if let Ok(norm_extra) = validate_cleanable_path(extra, &[])
-            && path_starts_with_normalized(&norm_extra, normalized_dir)
-        {
+        let lex_extra = normalize_lexical_path(extra);
+        if path_starts_with_normalized(&lex_extra, &lex_dir) {
             return true;
         }
         if let (Some(c_dir), Ok(c_extra)) = (canonical_dir, fs::canonicalize(extra))
@@ -375,6 +387,48 @@ fn contains_protected_extra_descendant(
             return true;
         }
     }
+    false
+}
+
+fn contains_credential_descendant(root: &Path, canonical_root: Option<&Path>) -> bool {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_DELETE_DEPTH {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            if is_credential_segment_name(&entry.file_name()) {
+                return true;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                continue;
+            }
+            if canonical_root.is_some_and(|canon| !is_confined_to_root(&path, canon)) {
+                continue;
+            }
+            if depth < MAX_DELETE_DEPTH {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+
     false
 }
 
