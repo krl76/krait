@@ -210,7 +210,10 @@ fn make_entry(
         executable_path: exe_path.map(PathBuf::from),
         declared_publisher: Some("Declared Co".to_string()),
         verified_signature: true, // poisoned on purpose to ensure auditor resets it to false
-        signature_status: krait_common::security::SignatureStatus::Unknown,
+        signature_status: krait_common::security::SignatureStatus::Verified {
+            publisher: Some("Spoofed".to_string()),
+            authority: "Fake CA".to_string(),
+        }, // poisoned on purpose to ensure auditor resets it to Unknown
         origin: StartupOrigin::Unknown,
         impact: StartupImpact::Low,
         impact_is_estimate: false, // poisoned on purpose to ensure auditor resets it to true
@@ -267,6 +270,10 @@ fn test_startup_auditor_labels_unverified_metadata_and_roundtrips_sqlite_undo() 
     // Every entry explicitly carries unverified signature & estimated impact metadata.
     for entry in &entries {
         assert!(!entry.verified_signature);
+        assert_eq!(
+            entry.signature_status,
+            krait_common::security::SignatureStatus::Unknown
+        );
         assert!(entry.impact_is_estimate);
     }
 
@@ -289,6 +296,10 @@ fn test_startup_auditor_labels_unverified_metadata_and_roundtrips_sqlite_undo() 
         .unwrap_or_else(|e| panic!("disable temp failed: {e}"));
     assert!(!disabled_temp.enabled);
     assert!(!disabled_temp.verified_signature);
+    assert_eq!(
+        disabled_temp.signature_status,
+        krait_common::security::SignatureStatus::Unknown
+    );
     assert!(disabled_temp.impact_is_estimate);
 
     let saved_undo = store
@@ -332,6 +343,10 @@ fn test_startup_auditor_labels_unverified_metadata_and_roundtrips_sqlite_undo() 
     let mut elevated_updated = entries[2].clone();
     elevated_updated.enabled = false;
     elevated_updated.verified_signature = true; // ensure auditor resets it back to false
+    elevated_updated.signature_status = krait_common::security::SignatureStatus::Verified {
+        publisher: Some("Spoofed".to_string()),
+        authority: "Fake CA".to_string(),
+    }; // ensure auditor resets it back to Unknown
     elevated_updated.impact_is_estimate = false; // ensure auditor resets it back to true
     mock.configure(|state| {
         state
@@ -346,6 +361,10 @@ fn test_startup_auditor_labels_unverified_metadata_and_roundtrips_sqlite_undo() 
         .unwrap_or_else(|e| panic!("elevated disable failed: {e}"));
     assert!(!sys_disabled.enabled);
     assert!(!sys_disabled.verified_signature);
+    assert_eq!(
+        sys_disabled.signature_status,
+        krait_common::security::SignatureStatus::Unknown
+    );
     assert!(sys_disabled.impact_is_estimate);
     assert_eq!(
         mock.snapshot().elevated_requests,

@@ -394,7 +394,13 @@ impl LocalStore {
         }
         let stored_value = match kind {
             AllowlistKind::Sha256 => trimmed.to_ascii_lowercase(),
-            AllowlistKind::Path => trimmed.to_string(),
+            AllowlistKind::Path => {
+                if cfg!(windows) || is_windows_style_path(trimmed) {
+                    normalize_windows_path(trimmed)
+                } else {
+                    trimmed.to_string()
+                }
+            }
         };
         let clean_note = note.map(str::trim).filter(|n| !n.is_empty());
         let now = unix_now_secs()?;
@@ -493,6 +499,12 @@ impl LocalStore {
     /// Returns [`KraitError::InvalidInput`] if `original_path` is not valid UTF-8, or
     /// [`KraitError::Store`] if serialization or the insert fails.
     pub fn insert_quarantine_entry(&self, entry: &QuarantineEntry) -> KraitResult<()> {
+        if entry.score > 100 {
+            return Err(KraitError::InvalidInput(format!(
+                "quarantine score must be in 0..=100, got {}",
+                entry.score
+            )));
+        }
         let path_text = path_to_utf8(&entry.original_path)?;
         let summary_json = serde_json::to_string(&entry.summary).map_err(store_err)?;
         self.conn
@@ -864,7 +876,7 @@ fn normalize_windows_path(s: &str) -> String {
     while normalized.len() > 3 && normalized.ends_with('\\') {
         normalized.pop();
     }
-    normalized.to_ascii_lowercase()
+    normalized.to_lowercase()
 }
 
 fn allowlist_path_matches(stored: &str, candidate: &str) -> bool {

@@ -10,6 +10,7 @@ use krait_common::error::KraitError;
 use krait_common::i18n::LocalizedText;
 use krait_common::models::{StartupEntry, StartupScope};
 use krait_common::safety::validate_controllable_process;
+use krait_common::security::SignatureStatus;
 use krait_platform::PlatformBundle;
 use krait_platform::parsers::{
     validate_scheduled_task_uri, validate_startup_label, validate_systemd_unit_name,
@@ -57,6 +58,7 @@ pub fn handle_request(req: ElevatedRequest, platform: &PlatformBundle) -> Elevat
         },
         ElevatedRequest::SetStartupEnabled { mut entry, enabled } => {
             entry.verified_signature = false;
+            entry.signature_status = SignatureStatus::Unknown;
             entry.impact_is_estimate = true;
             if let Err(err) = validate_startup_entry(&entry) {
                 return error_from_krait(err);
@@ -70,6 +72,7 @@ pub fn handle_request(req: ElevatedRequest, platform: &PlatformBundle) -> Elevat
                         entry.source_location = new_path;
                     }
                     entry.verified_signature = false;
+                    entry.signature_status = SignatureStatus::Unknown;
                     entry.impact_is_estimate = true;
                     ElevatedResponse::StartupUpdated {
                         entry,

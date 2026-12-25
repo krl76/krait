@@ -7,6 +7,7 @@ use krait_common::elevation::{
 };
 use krait_common::error::{KraitError, KraitResult};
 use krait_common::models::{StartupEntry, StartupImpact, StartupOrigin, StartupScope};
+use krait_common::security::SignatureStatus;
 use krait_common::store::LocalStore;
 use krait_platform::parsers::{classify_startup_origin, extract_executable_path};
 use krait_platform::traits::{ElevationLauncher, StartupBackend};
@@ -121,6 +122,7 @@ impl StartupAuditor {
 
 fn normalize_entry(entry: &mut StartupEntry) {
     entry.verified_signature = false;
+    entry.signature_status = SignatureStatus::Unknown;
     entry.impact_is_estimate = true;
 
     if entry.executable_path.is_none() && !entry.command.trim().is_empty() {

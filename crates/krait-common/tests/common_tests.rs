@@ -749,6 +749,69 @@ fn test_local_store_wave2_security_tables_roundtrip() {
             .expect("reload security settings"),
         custom_settings
     );
+
+    // Out-of-range quarantine score (>100) must be rejected on write.
+    let bad_q = QuarantineEntry {
+        id: "q-bad-score".to_string(),
+        original_path: PathBuf::from(r"C:\Users\alice\Downloads\bad.bin"),
+        sha256: "11".repeat(32),
+        size_bytes: 16,
+        score: 101,
+        verdict: VerdictKind::Malicious,
+        summary: LocalizedText::new("evidence.yara_match").with_param("rule", "bad"),
+        quarantined_unix_secs: 1_766_666_200,
+    };
+    assert!(matches!(
+        reopened.insert_quarantine_entry(&bad_q),
+        Err(KraitError::InvalidInput(_))
+    ));
+    assert_eq!(
+        reopened
+            .get_quarantine_entry("q-bad-score")
+            .expect("get bad score entry"),
+        None
+    );
+
+    // Unicode Windows paths must normalize and deduplicate cleanly on write & lookup.
+    let cyrillic_a = reopened
+        .add_allowlist(AllowlistKind::Path, r"C:\Users\Иван\Tool.exe", None)
+        .expect("add cyrillic path variant A");
+    let cyrillic_b = reopened
+        .add_allowlist(
+            AllowlistKind::Path,
+            r"c:/users/иван/tool.exe",
+            Some("same file"),
+        )
+        .expect("add cyrillic path variant B");
+    assert_eq!(cyrillic_a.id, cyrillic_b.id);
+    assert_eq!(
+        reopened.list_allowlist().expect("deduped allowlist").len(),
+        1
+    );
+    assert!(
+        reopened
+            .is_allowlisted(Some(Path::new(r"C:\Users\Иван\Tool.exe")), None)
+            .expect("cyrillic path upper")
+    );
+    assert!(
+        reopened
+            .is_allowlisted(Some(Path::new(r"c:/users/иван/tool.exe")), None)
+            .expect("cyrillic path lower")
+    );
+    reopened
+        .remove_allowlist(cyrillic_a.id)
+        .expect("remove cyrillic allowlist");
+    assert!(
+        reopened
+            .list_allowlist()
+            .expect("allowlist empty after remove")
+            .is_empty()
+    );
+    assert!(
+        !reopened
+            .is_allowlisted(Some(Path::new(r"C:\Users\Иван\Tool.exe")), None)
+            .expect("cyrillic path removed")
+    );
 }
 
 #[test]

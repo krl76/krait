@@ -58,7 +58,10 @@ fn sample_registry_entry(
         executable_path: Some(PathBuf::from(r"C:\Program Files\Example\example.exe")),
         declared_publisher: Some("Example Corp".to_string()),
         verified_signature: true, // Helper MUST force this back to false.
-        signature_status: krait_common::security::SignatureStatus::Unknown,
+        signature_status: krait_common::security::SignatureStatus::Verified {
+            publisher: Some("Spoofed".to_string()),
+            authority: "Fake CA".to_string(),
+        }, // Helper MUST force this back to Unknown.
         origin: StartupOrigin::StandardInstallDir,
         impact: StartupImpact::Low,
         impact_is_estimate: false, // Helper MUST force this back to true.
@@ -242,6 +245,10 @@ fn test_elevate_dispatches_valid_requests_via_mock_platform_and_file_exchange() 
         } => {
             assert!(!entry.enabled);
             assert!(!entry.verified_signature);
+            assert_eq!(
+                entry.signature_status,
+                krait_common::security::SignatureStatus::Unknown
+            );
             assert!(entry.impact_is_estimate);
             assert!(!undo_payload.is_empty());
         }
