@@ -71,7 +71,7 @@ pub fn analyze_binary_bytes(path: &Path, bytes: &[u8]) -> Vec<EvidenceItem> {
         match object {
             Object::PE(pe) => analyze_pe(&pe, bytes, &mut evidence),
             Object::Elf(elf) => analyze_elf(&elf, bytes, &mut evidence),
-            Object::Mach(mach) => analyze_mach(&mach, bytes, &mut evidence),
+            Object::Mach(mach) => analyze_mach(&mach, &mut evidence),
             _ => {}
         }
     }
@@ -354,7 +354,7 @@ fn analyze_elf(elf: &goblin::elf::Elf<'_>, bytes: &[u8], evidence: &mut Vec<Evid
     }
 }
 
-fn analyze_mach(mach: &Mach<'_>, bytes: &[u8], evidence: &mut Vec<EvidenceItem>) {
+fn analyze_mach(mach: &Mach<'_>, evidence: &mut Vec<EvidenceItem>) {
     let mut highest_entropy = None;
     let mut packer_hit = None;
     let mut matched_apis: Vec<&'static str> = Vec::new();
@@ -363,7 +363,6 @@ fn analyze_mach(mach: &Mach<'_>, bytes: &[u8], evidence: &mut Vec<EvidenceItem>)
         Mach::Binary(macho) => {
             inspect_macho_slice(
                 macho,
-                bytes,
                 &mut highest_entropy,
                 &mut packer_hit,
                 &mut matched_apis,
@@ -377,7 +376,6 @@ fn analyze_mach(mach: &Mach<'_>, bytes: &[u8], evidence: &mut Vec<EvidenceItem>)
                 if let Ok(goblin::mach::SingleArch::MachO(macho)) = arch {
                     inspect_macho_slice(
                         &macho,
-                        bytes,
                         &mut highest_entropy,
                         &mut packer_hit,
                         &mut matched_apis,
@@ -403,7 +401,6 @@ fn analyze_mach(mach: &Mach<'_>, bytes: &[u8], evidence: &mut Vec<EvidenceItem>)
 
 fn inspect_macho_slice(
     macho: &goblin::mach::MachO<'_>,
-    bytes: &[u8],
     highest_entropy: &mut Option<(String, f64)>,
     packer_hit: &mut Option<String>,
     matched_apis: &mut Vec<&'static str>,
@@ -412,18 +409,10 @@ fn inspect_macho_slice(
         let Ok(sections) = seg.sections() else {
             continue;
         };
-        for (sec, _data) in sections {
+        for (sec, data) in sections {
             let name = sec.name().unwrap_or("");
             let is_zerofill = (sec.flags & 0xFF) == 1 || sec.offset == 0;
-            let section_slice = if is_zerofill {
-                None
-            } else {
-                usize::try_from(sec.offset)
-                    .ok()
-                    .zip(usize::try_from(sec.size).ok())
-                    .and_then(|(start, len)| start.checked_add(len).map(|end| (start, end)))
-                    .and_then(|(start, end)| bytes.get(start..end))
-            };
+            let section_slice = if is_zerofill { None } else { Some(data) };
             record_section_findings(highest_entropy, packer_hit, name, section_slice);
         }
     }

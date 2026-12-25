@@ -10,6 +10,7 @@ use base64::Engine as _;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+use krait_common::error::{KraitError, KraitResult};
 use krait_common::models::ProcessInfo;
 use krait_common::security::{
     AllowlistKind, DetectionLayer, RamRuleMatch, ScanMode, SignatureStatus, ThreatVerdict,
@@ -23,7 +24,7 @@ use krait_engine::scanner::{ScanOptions, SecurityScanner};
 use krait_engine::scripts::{analyze_script_or_cmdline, is_script_path};
 use krait_engine::yara_engine::{BUNDLED_STARTER_VERSION, YaraEngine};
 use krait_platform::mock::MockPlatform;
-use krait_platform::traits::MemoryChunk;
+use krait_platform::traits::{MemoryChunk, SignatureBackend};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use zip::ZipWriter;
@@ -262,6 +263,77 @@ fn make_tar_gz_bytes(entry_name: &str, data: &[u8]) -> Vec<u8> {
     gz.finish().expect("finish gz")
 }
 
+/// Builds a 1-arch Fat Mach-O (64-bit x86_64 slice at file offset 0x1000) whose inner
+/// `__TEXT/__packed` section starts at slice-local offset 0x200 while outer offset 0x200 is zeros.
+fn build_synthetic_fat_macho64(section_data: &[u8]) -> Vec<u8> {
+    let sec_offset: usize = 0x200;
+    let slice_len = sec_offset + section_data.len();
+    let mut slice = vec![0_u8; slice_len];
+
+    // mach_header_64 (LE)
+    slice[0..4].copy_from_slice(&0xFEED_FACF_u32.to_le_bytes());
+    slice[4..8].copy_from_slice(&0x0100_0007_u32.to_le_bytes()); // CPU_TYPE_X86_64
+    slice[8..12].copy_from_slice(&3_u32.to_le_bytes());
+    slice[12..16].copy_from_slice(&2_u32.to_le_bytes()); // MH_EXECUTE
+    slice[16..20].copy_from_slice(&1_u32.to_le_bytes()); // ncmds
+    slice[20..24].copy_from_slice(&152_u32.to_le_bytes()); // sizeofcmds (72 + 80)
+
+    // segment_command_64 (LE, at offset 32)
+    slice[32..36].copy_from_slice(&0x19_u32.to_le_bytes()); // LC_SEGMENT_64
+    slice[36..40].copy_from_slice(&152_u32.to_le_bytes()); // cmdsize
+    slice[40..46].copy_from_slice(b"__TEXT");
+    slice[56..64].copy_from_slice(&0x0001_0000_0000_u64.to_le_bytes()); // vmaddr
+    slice[64..72].copy_from_slice(&0x2000_u64.to_le_bytes()); // vmsize
+    slice[72..80].copy_from_slice(&0_u64.to_le_bytes()); // fileoff
+    slice[80..88].copy_from_slice(&u64::try_from(slice_len).unwrap_or(0).to_le_bytes()); // filesize
+    slice[88..92].copy_from_slice(&7_u32.to_le_bytes()); // maxprot
+    slice[92..96].copy_from_slice(&5_u32.to_le_bytes()); // initprot
+    slice[96..100].copy_from_slice(&1_u32.to_le_bytes()); // nsects
+
+    // section_64 (LE, at offset 104)
+    slice[104..112].copy_from_slice(b"__packed");
+    slice[120..126].copy_from_slice(b"__TEXT");
+    slice[136..144].copy_from_slice(&0x0001_0000_1000_u64.to_le_bytes()); // addr
+    slice[144..152].copy_from_slice(&u64::try_from(section_data.len()).unwrap_or(0).to_le_bytes());
+    slice[152..156].copy_from_slice(&u32::try_from(sec_offset).unwrap_or(0).to_le_bytes());
+    slice[sec_offset..sec_offset + section_data.len()].copy_from_slice(section_data);
+
+    // Fat wrapper (BE) with slice placed at offset 0x1000.
+    let fat_slice_offset: usize = 0x1000;
+    let mut fat = vec![0_u8; fat_slice_offset + slice_len];
+    fat[0..4].copy_from_slice(&0xCAFE_BABE_u32.to_be_bytes());
+    fat[4..8].copy_from_slice(&1_u32.to_be_bytes()); // nfat_arch
+    fat[8..12].copy_from_slice(&0x0100_0007_u32.to_be_bytes());
+    fat[12..16].copy_from_slice(&3_u32.to_be_bytes());
+    fat[16..20].copy_from_slice(&u32::try_from(fat_slice_offset).unwrap_or(0).to_be_bytes());
+    fat[20..24].copy_from_slice(&u32::try_from(slice_len).unwrap_or(0).to_be_bytes());
+    fat[24..28].copy_from_slice(&12_u32.to_be_bytes());
+    fat[fat_slice_offset..fat_slice_offset + slice_len].copy_from_slice(&slice);
+    fat
+}
+
+/// Patches `compressed_size` fields in both local (`PK\x03\x04`) and central (`PK\x01\x02`) headers.
+fn patch_zip_compressed_size(zip_bytes: &mut [u8], new_size: u32) {
+    let encoded = new_size.to_le_bytes();
+    for i in 0..zip_bytes.len().saturating_sub(24) {
+        if zip_bytes.get(i..i + 4) == Some(b"PK\x03\x04") {
+            zip_bytes[i + 18..i + 22].copy_from_slice(&encoded);
+        } else if zip_bytes.get(i..i + 4) == Some(b"PK\x01\x02") {
+            zip_bytes[i + 20..i + 24].copy_from_slice(&encoded);
+        }
+    }
+}
+
+struct FailingSigBackend;
+
+impl SignatureBackend for FailingSigBackend {
+    fn verify_file_signature(&self, _path: &Path) -> KraitResult<SignatureStatus> {
+        Err(KraitError::Io(std::io::Error::other(
+            "transient signature verifier failure",
+        )))
+    }
+}
+
 fn encode_ps_utf16le_b64(script: &str) -> String {
     let mut bytes = Vec::with_capacity(script.len() * 2);
     for unit in script.encode_utf16() {
@@ -360,6 +432,16 @@ fn test_heuristics_detects_double_extension_high_entropy_and_survives_truncated_
     let _ = analyze_binary_bytes(
         Path::new("broken_fat.bin"),
         b"\xca\xfe\xba\xbe\x00\x00\x00\x02",
+    );
+
+    // Fat Mach-O must inspect the inner slice's section data (not outer file offset 0x200).
+    let fat_macho = build_synthetic_fat_macho64(&high_entropy_bytes(1024));
+    let fat_ev = analyze_binary_bytes(Path::new("universal.bin"), &fat_macho);
+    assert!(
+        fat_ev
+            .iter()
+            .any(|e| e.summary.key == "evidence.high_entropy" && e.weight == 20),
+        "expected high_entropy on Fat Mach-O inner slice, got {fat_ev:?}"
     );
 }
 
@@ -511,6 +593,65 @@ fn test_archive_inspector_catches_eicar_in_zip_and_blocks_zip_bomb() {
             .any(|e| e.summary.key == "evidence.archive_limit_exceeded" && e.weight == 35),
         "expected archive_limit_exceeded hit, got {nested_ev:?}"
     );
+
+    // 5. Spoofed central-directory compressed_size (0 or > archive.len()) still triggers zip-bomb guard.
+    let mut spoofed_zero = bomb_zip.clone();
+    patch_zip_compressed_size(&mut spoofed_zero, 0);
+    let zero_ev = inspect_archive_bytes(
+        Path::new("spoofed_zero.zip"),
+        &spoofed_zero,
+        &limits,
+        &scan_with_yara,
+    )
+    .expect("inspect spoofed zero compressed_size zip");
+    assert!(
+        zero_ev
+            .iter()
+            .any(|e| e.summary.key == "evidence.archive_zip_bomb" && e.weight == 35),
+        "expected archive_zip_bomb on spoofed compressed_size=0, got {zero_ev:?}"
+    );
+
+    let mut spoofed_huge = bomb_zip.clone();
+    patch_zip_compressed_size(&mut spoofed_huge, u32::MAX);
+    let huge_ev = inspect_archive_bytes(
+        Path::new("spoofed_huge.zip"),
+        &spoofed_huge,
+        &limits,
+        &scan_with_yara,
+    )
+    .expect("inspect spoofed huge compressed_size zip");
+    assert!(
+        huge_ev
+            .iter()
+            .any(|e| e.summary.key == "evidence.archive_zip_bomb" && e.weight == 35),
+        "expected archive_zip_bomb on clamped compressed_size=u32::MAX, got {huge_ev:?}"
+    );
+
+    // 6. Standalone non-tar .gz payload must enforce max_entry_bytes (not max_total_extracted_bytes).
+    let gz_limits = ArchiveLimits {
+        max_entry_bytes: 1024,
+        max_total_extracted_bytes: 10_240,
+        max_compression_ratio: 1000.0,
+        ..ArchiveLimits::default()
+    };
+    let mut gz_enc = GzEncoder::new(Vec::new(), Compression::default());
+    gz_enc
+        .write_all(&vec![b'A'; 2048])
+        .expect("write standalone gz payload");
+    let gz_bytes = gz_enc.finish().expect("finish standalone gz");
+    let gz_ev = inspect_archive_bytes(
+        Path::new("single.bin.gz"),
+        &gz_bytes,
+        &gz_limits,
+        &scan_with_yara,
+    )
+    .expect("inspect oversized standalone gz");
+    assert!(
+        gz_ev
+            .iter()
+            .any(|e| e.summary.key == "evidence.archive_limit_exceeded" && e.weight == 35),
+        "expected archive_limit_exceeded on standalone .gz exceeding max_entry_bytes, got {gz_ev:?}"
+    );
 }
 
 #[test]
@@ -610,6 +751,14 @@ rule Krait_Test_Synthetic_Critical {
                 authority: "System CA".to_owned(),
             },
         );
+        // Even a legitimately OS-signed svchost.exe copied into a temp/spoofed folder must remain Malicious.
+        s.signature_responses.insert(
+            temp_svchost.clone(),
+            SignatureStatus::Verified {
+                publisher: Some("OS Vendor".to_owned()),
+                authority: "System CA".to_owned(),
+            },
+        );
         s.default_signature_status = SignatureStatus::Unsigned;
 
         s.processes = vec![
@@ -647,6 +796,37 @@ rule Krait_Test_Synthetic_Critical {
                 name: "svchost.exe".to_owned(),
                 exe_path: Some(
                     Path::new(r"C:\Windows\System32\..\..\Users\Temp\svchost.exe").to_path_buf(),
+                ),
+                cpu_percent: 0.1,
+                memory_bytes: 4_096,
+                disk_write_bytes_per_sec: 0,
+                disk_written_total_bytes: 0,
+                is_frozen: false,
+                is_throttled: false,
+                is_protected: false,
+                hogs: vec![],
+            },
+            ProcessInfo {
+                pid: 4245,
+                parent_pid: Some(100),
+                name: "svchost.exe".to_owned(),
+                exe_path: Some(Path::new(r"\\?\C:\Windows\System32\svchost.exe").to_path_buf()),
+                cpu_percent: 0.1,
+                memory_bytes: 4_096,
+                disk_write_bytes_per_sec: 0,
+                disk_written_total_bytes: 0,
+                is_frozen: false,
+                is_throttled: false,
+                is_protected: true,
+                hogs: vec![],
+            },
+            ProcessInfo {
+                pid: 4246,
+                parent_pid: Some(100),
+                name: "svchost.exe".to_owned(),
+                exe_path: Some(
+                    Path::new(r"\\?\C:\Windows\System32\..\..\Users\Temp\svchost.exe")
+                        .to_path_buf(),
                 ),
                 cpu_percent: 0.1,
                 memory_bytes: 4_096,
@@ -838,9 +1018,16 @@ rule Krait_Test_Synthetic_Critical {
     let svchost_v = proc_verdicts
         .iter()
         .find(|v| v.target_pid == Some(4242))
-        .expect("expected masqueraded svchost.exe in spoofed temp/windows/system32");
+        .expect("expected masqueraded OS-signed svchost.exe in spoofed temp/windows/system32");
     assert_eq!(svchost_v.verdict, VerdictKind::Malicious);
     assert!(svchost_v.score >= 65);
+    assert!(
+        !svchost_v
+            .evidence
+            .iter()
+            .any(|e| e.layer == DetectionLayer::TrustGuard && e.weight < 0),
+        "TrustGuard must not suppress masqueraded system process: {svchost_v:?}"
+    );
     assert!(
         svchost_v
             .evidence
@@ -855,6 +1042,14 @@ rule Krait_Test_Synthetic_Critical {
     assert!(
         proc_verdicts.iter().any(|v| v.target_pid == Some(4244)),
         "traversal C:\\Windows\\System32\\..\\..\\Users\\Temp\\svchost.exe must be flagged"
+    );
+    assert!(
+        proc_verdicts.iter().all(|v| v.target_pid != Some(4245)),
+        "verbatim \\\\?\\C:\\Windows\\System32\\svchost.exe must not be flagged as masquerade"
+    );
+    assert!(
+        proc_verdicts.iter().any(|v| v.target_pid == Some(4246)),
+        "verbatim traversal \\\\?\\C:\\Windows\\System32\\..\\..\\Users\\Temp\\svchost.exe must be flagged"
     );
 
     let injected_v = proc_verdicts
@@ -874,7 +1069,7 @@ rule Krait_Test_Synthetic_Critical {
     // 6. Elevated RAM scan fallback when memory backend returns ElevationRequired.
     mock.configure(|s| {
         s.memory_requires_elevation = true;
-        for _ in 0..4 {
+        for _ in 0..6 {
             s.elevation_responses
                 .push_back(ElevatedResponse::ProcessMemoryMatches {
                     matches: vec![],
@@ -931,4 +1126,44 @@ rule Krait_Test_Synthetic_Critical {
         .expect("scan oversized hash ioc");
     assert_eq!(ov_verdict.verdict, VerdictKind::Malicious);
     assert_eq!(ov_verdict.score, 100);
+
+    // 8. Transient SignatureBackend error must mark scan incomplete and NOT poison Clean-File Cache.
+    let uncached_file = scan_root.join("sig_error_probe.txt");
+    fs::write(&uncached_file, b"benign file with failing verifier").expect("write probe file");
+    let fresh_hash_db = Arc::new(Mutex::new(
+        HashIocDb::open(&dir.path().join("ioc_incomplete.redb")).expect("open fresh hash db"),
+    ));
+    let yara_fresh = Arc::new(YaraEngine::compile_bundled_starter().expect("compile yara"));
+    let mock_mem = MockPlatform::new().into_bundle().memory;
+    let failing_sig_scanner = SecurityScanner::new(
+        yara_fresh,
+        fresh_hash_db,
+        Arc::new(FailingSigBackend),
+        mock_mem,
+        BUNDLED_STARTER_VERSION.to_owned(),
+        ScanOptions::default(),
+    );
+    let r1 = failing_sig_scanner
+        .scan_paths(
+            std::slice::from_ref(&uncached_file),
+            ScanMode::Custom,
+            None,
+            &cancel,
+            |_, _| {},
+        )
+        .expect("first failing-sig scan");
+    let r2 = failing_sig_scanner
+        .scan_paths(
+            std::slice::from_ref(&uncached_file),
+            ScanMode::Custom,
+            None,
+            &cancel,
+            |_, _| {},
+        )
+        .expect("second failing-sig scan");
+    assert_eq!(r1.cached_clean_files, 0);
+    assert_eq!(
+        r2.cached_clean_files, 0,
+        "signature verification error must not poison Clean-File Cache"
+    );
 }

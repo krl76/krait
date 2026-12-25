@@ -366,9 +366,11 @@ impl SecurityScanner {
             let mut allowlisted = false;
             let mut has_hash_ioc = false;
             let mut has_critical_yara = false;
+            let mut is_masqueraded = false;
 
             if let Some(exe_path) = proc_info.exe_path.as_deref() {
                 if is_masqueraded_system_process(&proc_info.name, exe_path) {
+                    is_masqueraded = true;
                     evidence.push(EvidenceItem {
                         layer: DetectionLayer::ProcessRam,
                         weight: MASQUERADE_PROCESS_WEIGHT,
@@ -404,8 +406,9 @@ impl SecurityScanner {
                 );
             }
 
-            // Never allow a clean executable signature to mask a HashIoc or critical RAM/YARA match.
-            if has_hash_ioc || has_critical_yara {
+            // Never allow a clean executable signature to mask a HashIoc, critical RAM/YARA match,
+            // or a system-process masquerading outside trusted OS directories.
+            if has_hash_ioc || has_critical_yara || is_masqueraded {
                 evidence
                     .retain(|item| !(item.layer == DetectionLayer::TrustGuard && item.weight < 0));
             }
@@ -595,7 +598,7 @@ impl SecurityScanner {
         }
 
         let (digest, content, oversized) =
-            read_and_hash_bounded(path, self.options.max_file_bytes)?;
+            read_and_hash_bounded(path, &link_meta, self.options.max_file_bytes)?;
         let sha256_hex = hex::encode(digest);
 
         if allowlist.matches_sha256(&sha256_hex) {
@@ -612,7 +615,7 @@ impl SecurityScanner {
         let mut evidence = Vec::new();
         let mut has_hash_ioc = false;
         let mut has_critical_yara = false;
-        let mut yara_timed_out = false;
+        let mut scan_incomplete = false;
 
         // Layer 1: Exact SHA-256 Hash IOC database.
         if let Some(family) = self.lookup_hash_ioc(&digest)? {
@@ -634,14 +637,14 @@ impl SecurityScanner {
                 &content,
                 &mut evidence,
                 &mut has_critical_yara,
-                &mut yara_timed_out,
+                &mut scan_incomplete,
             );
 
             // Safe bounded in-memory archive inspection.
             if is_archive_bytes(path, &content) {
                 let inner_hash_ioc = Cell::new(false);
                 let inner_critical = Cell::new(false);
-                let inner_timeout = Cell::new(false);
+                let inner_incomplete = Cell::new(false);
                 let archive_ev = inspect_archive_bytes(
                     path,
                     &content,
@@ -661,36 +664,39 @@ impl SecurityScanner {
                             });
                         }
                         let mut local_critical = false;
-                        let mut local_timeout = false;
+                        let mut local_incomplete = false;
                         self.scan_buffer_layers(
                             Path::new(entry_label),
                             entry_label,
                             entry_bytes,
                             &mut entry_items,
                             &mut local_critical,
-                            &mut local_timeout,
+                            &mut local_incomplete,
                         );
                         if local_critical {
                             inner_critical.set(true);
                         }
-                        if local_timeout {
-                            inner_timeout.set(true);
+                        if local_incomplete {
+                            inner_incomplete.set(true);
                         }
                         Ok(entry_items)
                     },
                 )?;
                 has_hash_ioc |= inner_hash_ioc.get();
                 has_critical_yara |= inner_critical.get();
-                yara_timed_out |= inner_timeout.get();
+                scan_incomplete |= inner_incomplete.get();
                 evidence.extend(archive_ev);
             }
         }
 
         // Layer 6: OS cryptographic Trust Guard.
-        let signature_status = self
-            .signatures
-            .verify_file_signature(path)
-            .unwrap_or(SignatureStatus::Unknown);
+        let signature_status = match self.signatures.verify_file_signature(path) {
+            Ok(status) => status,
+            Err(_) => {
+                scan_incomplete = true;
+                SignatureStatus::Unknown
+            }
+        };
         match &signature_status {
             SignatureStatus::Verified {
                 publisher,
@@ -724,7 +730,7 @@ impl SecurityScanner {
         }
 
         let (score, verdict) = ThreatVerdict::compute_score_and_verdict(&evidence, false);
-        if verdict == VerdictKind::Clean && !oversized && !yara_timed_out {
+        if verdict == VerdictKind::Clean && !oversized && !scan_incomplete {
             let _ = self.record_clean_cache(&cache_key);
         }
 
@@ -754,7 +760,7 @@ impl SecurityScanner {
         bytes: &[u8],
         evidence: &mut Vec<EvidenceItem>,
         has_critical_yara: &mut bool,
-        yara_timed_out: &mut bool,
+        scan_incomplete: &mut bool,
     ) {
         // Layer 2: YARA-X.
         match self.yara.scan_bytes(bytes, self.options.per_file_timeout) {
@@ -776,10 +782,10 @@ impl SecurityScanner {
                 }
             }
             Err(err) => {
+                *scan_incomplete = true;
                 let msg = err.to_string();
                 let lower = msg.to_ascii_lowercase();
                 if lower.contains("timeout") || lower.contains("timed out") {
-                    *yara_timed_out = true;
                     evidence.push(EvidenceItem {
                         layer: DetectionLayer::YaraX,
                         weight: 30,
@@ -854,6 +860,7 @@ fn clean_outcome(
 
 fn read_and_hash_bounded(
     path: &Path,
+    link_meta: &fs::Metadata,
     max_file_bytes: u64,
 ) -> KraitResult<([u8; 32], Vec<u8>, bool)> {
     let mut opts = OpenOptions::new();
@@ -862,6 +869,11 @@ fn read_and_hash_bounded(
     {
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
 
     let mut file: File = opts.open(path).map_err(|err| map_io_err(path, err))?;
@@ -872,6 +884,18 @@ fn read_and_hash_bounded(
             path.display()
         )));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != link_meta.dev() || meta.ino() != link_meta.ino() {
+            return Err(KraitError::InvalidInput(format!(
+                "file replaced during open (TOCTOU guard): {}",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = link_meta;
 
     let mut oversized = meta.len() > max_file_bytes;
     let mut content = if oversized {
@@ -938,7 +962,21 @@ fn is_masqueraded_system_process(name: &str, exe_path: &Path) -> bool {
     }
 
     let raw = exe_path.to_string_lossy();
-    let win_norm = raw.replace('/', "\\").to_ascii_lowercase();
+    let replaced = raw.replace('/', "\\");
+    let stripped = if let Some(rest) = replaced.strip_prefix("\\\\?\\") {
+        let rb = rest.as_bytes();
+        if rb.first().is_some_and(u8::is_ascii_alphabetic)
+            && rb.get(1) == Some(&b':')
+            && rb.get(2) == Some(&b'\\')
+        {
+            rest
+        } else {
+            replaced.as_str()
+        }
+    } else {
+        replaced.as_str()
+    };
+    let win_norm = stripped.to_ascii_lowercase();
     if win_norm.split('\\').any(|seg| seg == "..") {
         return true;
     }

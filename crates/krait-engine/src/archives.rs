@@ -163,7 +163,9 @@ fn inspect_zip(
             .unwrap_or_else(|| "entry".to_owned());
         let display_label = format!("{container_label}!{entry_name}");
         let declared_size = entry.size();
-        let compressed_size = entry.compressed_size();
+        let archive_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        // Never trust central-directory compressed_size beyond the backing archive buffer.
+        let compressed_size = entry.compressed_size().min(archive_len);
 
         if declared_size > ctx.limits.max_entry_bytes {
             evidence.push(limit_evidence(
@@ -173,8 +175,9 @@ fn inspect_zip(
             return Ok(());
         }
 
-        if compressed_size > 0 && declared_size >= MIN_RATIO_CHECK_BYTES {
-            let ratio = (declared_size as f64) / (compressed_size as f64);
+        if declared_size >= MIN_RATIO_CHECK_BYTES {
+            let effective_compressed = compressed_size.max(1);
+            let ratio = (declared_size as f64) / (effective_compressed as f64);
             if ratio > ctx.limits.max_compression_ratio {
                 evidence.push(zip_bomb_evidence(&display_label, ratio));
                 return Ok(());
@@ -197,7 +200,7 @@ fn inspect_zip(
         let data = match read_bounded_stream(
             entry,
             entry_cap,
-            compressed_size,
+            Some(compressed_size),
             ctx.limits.max_compression_ratio,
             ctx.deadline,
         ) {
@@ -242,12 +245,19 @@ fn inspect_gzip(
         return Ok(());
     };
 
+    let lower_label = container_label.to_ascii_lowercase();
+    let is_tar_ext = lower_label.ends_with(".tar.gz") || lower_label.ends_with(".tgz");
+    let gz_cap = if is_tar_ext {
+        remaining_total
+    } else {
+        ctx.limits.max_entry_bytes.min(remaining_total)
+    };
     let compressed_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let decoder = GzDecoder::new(Cursor::new(bytes));
     let decompressed = match read_bounded_stream(
         decoder,
-        remaining_total,
-        compressed_size,
+        gz_cap,
+        Some(compressed_size),
         ctx.limits.max_compression_ratio,
         ctx.deadline,
     ) {
@@ -257,7 +267,12 @@ fn inspect_gzip(
             return Ok(());
         }
         Ok(ReadOutcome::LimitExceeded(reason)) => {
-            evidence.push(limit_evidence(container_label, reason));
+            let display_reason = if !is_tar_ext && gz_cap == ctx.limits.max_entry_bytes {
+                "archive entry exceeds max_entry_bytes"
+            } else {
+                reason
+            };
+            evidence.push(limit_evidence(container_label, display_reason));
             return Ok(());
         }
         Err(_) => return Ok(()),
@@ -267,13 +282,16 @@ fn inspect_gzip(
         .total_extracted
         .saturating_add(u64::try_from(decompressed.len()).unwrap_or(u64::MAX));
 
-    let lower_label = container_label.to_ascii_lowercase();
-    let looks_like_tar = lower_label.ends_with(".tar.gz")
-        || lower_label.ends_with(".tgz")
-        || decompressed.get(257..262) == Some(b"ustar");
+    let looks_like_tar = is_tar_ext || decompressed.get(257..262) == Some(b"ustar");
 
     if looks_like_tar {
         inspect_tar(container_label, &decompressed, depth, ctx, evidence)?;
+    } else if u64::try_from(decompressed.len()).unwrap_or(u64::MAX) > ctx.limits.max_entry_bytes {
+        evidence.push(limit_evidence(
+            container_label,
+            "archive entry exceeds max_entry_bytes",
+        ));
+        return Ok(());
     } else {
         let inner_name = strip_gz_suffix(container_label);
         let display_label = format!("{container_label}!{inner_name}");
@@ -343,7 +361,7 @@ fn inspect_tar(
         let data = match read_bounded_stream(
             entry,
             ctx.limits.max_entry_bytes,
-            0,
+            None,
             ctx.limits.max_compression_ratio,
             ctx.deadline,
         ) {
@@ -403,7 +421,7 @@ fn scan_and_maybe_recurse(
 fn read_bounded_stream<R: Read>(
     mut reader: R,
     max_bytes: u64,
-    compressed_size: u64,
+    compressed_size: Option<u64>,
     max_ratio: f64,
     deadline: Instant,
 ) -> std::io::Result<ReadOutcome> {
@@ -426,8 +444,11 @@ fn read_bounded_stream<R: Read>(
             return Ok(ReadOutcome::LimitExceeded("archive size limit exceeded"));
         }
 
-        if compressed_size > 0 && total_read >= MIN_RATIO_CHECK_BYTES {
-            let ratio = (total_read as f64) / (compressed_size as f64);
+        if let Some(comp) = compressed_size
+            && total_read >= MIN_RATIO_CHECK_BYTES
+        {
+            let effective_compressed = comp.max(1);
+            let ratio = (total_read as f64) / (effective_compressed as f64);
             if ratio > max_ratio {
                 return Ok(ReadOutcome::ZipBomb(ratio));
             }
