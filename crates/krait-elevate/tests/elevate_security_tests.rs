@@ -1,0 +1,395 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+use krait_common::models::{
+    ProcessControlAction, SleepBlocker, SmartHealth, StartupEntry, StartupImpact, StartupOrigin,
+    StartupScope,
+};
+use krait_elevate::dispatch::{
+    MAX_REQUEST_BYTES, handle_request, parse_request_bytes, run_file_exchange,
+};
+use krait_platform::mock::MockPlatform;
+use tempfile::TempDir;
+
+fn test_tempdir() -> TempDir {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(base).expect("create target tmpdir");
+    tempfile::Builder::new()
+        .prefix("krait-elevate-test-")
+        .tempdir_in(base)
+        .expect("create tempdir in CARGO_TARGET_TMPDIR")
+}
+
+fn write_secure_file(path: &Path, bytes: &[u8]) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .expect("create secure unix test file");
+        file.write_all(bytes).expect("write test bytes");
+        file.sync_all().expect("sync test file");
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, bytes).expect("write test file");
+    }
+}
+
+fn sample_registry_entry(
+    scope: StartupScope,
+    source_kind: &str,
+    source_location: &str,
+) -> StartupEntry {
+    StartupEntry {
+        id: "reg:system:HKLM:registry_run:Example".to_string(),
+        name: "Example".to_string(),
+        command: r"C:\Program Files\Example\example.exe".to_string(),
+        executable_path: Some(PathBuf::from(r"C:\Program Files\Example\example.exe")),
+        declared_publisher: Some("Example Corp".to_string()),
+        verified_signature: true, // Helper MUST force this back to false.
+        origin: StartupOrigin::StandardInstallDir,
+        impact: StartupImpact::Low,
+        impact_is_estimate: false, // Helper MUST force this back to true.
+        scope,
+        source_kind: source_kind.to_string(),
+        source_location: source_location.to_string(),
+        enabled: true,
+        requires_elevation: matches!(scope, StartupScope::System),
+    }
+}
+
+#[test]
+fn test_elevate_rejects_unknown_fields_and_oversized_payload() {
+    let invalid_payloads = [
+        // Unknown top-level field on unit variant.
+        r#"{"type":"QuerySmart","extra":"boom"}"#,
+        // Unknown top-level field on struct variant.
+        r#"{"type":"ControlProcess","pid":4242,"name":"worker","action":"Freeze","shell":"id"}"#,
+        // Unknown nested field inside SetStartupEnabled.entry.
+        r#"{"type":"SetStartupEnabled","entry":{"id":"1","name":"a","command":"b","executable_path":null,"declared_publisher":null,"verified_signature":false,"origin":"Unknown","impact":"Low","impact_is_estimate":true,"scope":"System","source_kind":"registry_run","source_location":"HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run","enabled":true,"requires_elevation":true,"rogue":"inject"},"enabled":false}"#,
+        // Unknown variant tag.
+        r#"{"type":"RunShell","command":"whoami"}"#,
+        // Duplicate top-level key.
+        r#"{"type":"QuerySmart","type":"QuerySleepBlockers"}"#,
+        // Trailing garbage after valid JSON.
+        r#"{"type":"QuerySmart"} trailing"#,
+        // Malformed JSON.
+        r#"{"type": "#,
+    ];
+
+    for payload in invalid_payloads {
+        let resp = parse_request_bytes(payload.as_bytes())
+            .expect_err(&format!("expected invalid payload rejected: {payload}"));
+        match resp {
+            ElevatedResponse::Error { code, .. } => assert_eq!(code, "invalid_input"),
+            other => panic!("expected Error(invalid_input) for {payload}, got {other:?}"),
+        }
+    }
+
+    let oversized = vec![b' '; MAX_REQUEST_BYTES + 1];
+    let resp = parse_request_bytes(&oversized).expect_err("expected >64 KiB payload rejected");
+    match resp {
+        ElevatedResponse::Error { code, .. } => assert_eq!(code, "invalid_input"),
+        other => panic!("expected Error(invalid_input) for oversized payload, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_elevate_rejects_critical_pid_and_disallowed_startup() {
+    let mock = MockPlatform::new();
+    let bundle = mock.clone().into_bundle();
+
+    // Critical OS PID 4 ("System") must return safety_violation without invoking backend.
+    let resp = handle_request(
+        ElevatedRequest::ControlProcess {
+            pid: 4,
+            name: "System".to_string(),
+            action: ProcessControlAction::Terminate,
+        },
+        &bundle,
+    );
+    match resp {
+        ElevatedResponse::Error { code, message } => {
+            assert_eq!(code, "safety_violation");
+            assert_eq!(message.key, "safety.protected_process");
+        }
+        other => panic!("expected safety_violation, got {other:?}"),
+    }
+    assert!(mock.snapshot().applied_controls.is_empty());
+
+    // Traversal, out-of-root, scope-confusion, unsupported kind, empty/control-char startup entries.
+    let bad_entries = [
+        sample_registry_entry(
+            StartupScope::System,
+            "registry_run",
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run\..\..\Evil",
+        ),
+        sample_registry_entry(StartupScope::System, "xdg_autostart", "/etc/passwd"),
+        sample_registry_entry(
+            StartupScope::System,
+            "launchd_daemon",
+            "/Library/LaunchDaemons/../../etc/evil.plist",
+        ),
+        sample_registry_entry(
+            StartupScope::System,
+            "registry_run",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+        ),
+        sample_registry_entry(StartupScope::System, "systemd_unit", "../evil.service"),
+        sample_registry_entry(StartupScope::System, "scheduled_task", r"\..\Evil"),
+        sample_registry_entry(StartupScope::System, "arbitrary_shell", "/bin/sh"),
+        StartupEntry {
+            id: "   ".to_string(),
+            ..sample_registry_entry(
+                StartupScope::System,
+                "registry_run",
+                r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
+            )
+        },
+        StartupEntry {
+            name: "bad\nname".to_string(),
+            ..sample_registry_entry(
+                StartupScope::System,
+                "registry_run",
+                r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
+            )
+        },
+    ];
+
+    for entry in bad_entries {
+        let resp = handle_request(
+            ElevatedRequest::SetStartupEnabled {
+                entry: entry.clone(),
+                enabled: false,
+            },
+            &bundle,
+        );
+        match resp {
+            ElevatedResponse::Error { code, .. } => {
+                assert_eq!(code, "invalid_input", "entry: {entry:?}");
+            }
+            other => panic!("expected invalid_input for {entry:?}, got {other:?}"),
+        }
+    }
+    assert!(mock.snapshot().startup_updates.is_empty());
+}
+
+#[test]
+fn test_elevate_dispatches_valid_requests_via_mock_platform_and_file_exchange() {
+    let smart_item = SmartHealth {
+        device_id: "nvme0".to_string(),
+        model: "Test NVMe".to_string(),
+        healthy: true,
+        temperature_celsius: Some(38),
+        wear_percent_used: Some(3),
+        power_on_hours: Some(120),
+        media_errors: Some(0),
+    };
+    let blocker = SleepBlocker {
+        category: "SYSTEM".to_string(),
+        process_or_source: "video-player".to_string(),
+        reason: "Playing media".to_string(),
+    };
+    let startup = sample_registry_entry(
+        StartupScope::System,
+        "registry_run",
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
+    );
+
+    let mock = MockPlatform::new();
+    mock.configure(|state| {
+        state.is_elevated = true;
+        state.smart = vec![smart_item.clone()];
+        state.sleep_blockers = vec![blocker.clone()];
+        state.startup_entries = vec![startup.clone()];
+    });
+    let bundle = mock.clone().into_bundle();
+
+    assert_eq!(
+        handle_request(ElevatedRequest::QuerySmart, &bundle),
+        ElevatedResponse::Smart {
+            items: vec![smart_item.clone()]
+        }
+    );
+    assert_eq!(
+        handle_request(ElevatedRequest::QuerySleepBlockers, &bundle),
+        ElevatedResponse::SleepBlockers {
+            items: vec![blocker]
+        }
+    );
+    match handle_request(
+        ElevatedRequest::SetStartupEnabled {
+            entry: startup.clone(),
+            enabled: false,
+        },
+        &bundle,
+    ) {
+        ElevatedResponse::StartupUpdated {
+            entry,
+            undo_payload,
+        } => {
+            assert!(!entry.enabled);
+            assert!(!entry.verified_signature);
+            assert!(entry.impact_is_estimate);
+            assert!(!undo_payload.is_empty());
+        }
+        other => panic!("expected StartupUpdated, got {other:?}"),
+    }
+    assert_eq!(
+        handle_request(
+            ElevatedRequest::ControlProcess {
+                pid: 4242,
+                name: "worker-app".to_string(),
+                action: ProcessControlAction::EcoThrottle,
+            },
+            &bundle,
+        ),
+        ElevatedResponse::ProcessControlled
+    );
+    assert_eq!(
+        mock.snapshot().applied_controls,
+        vec![(
+            4242,
+            "worker-app".to_string(),
+            ProcessControlAction::EcoThrottle
+        )]
+    );
+
+    // Valid file exchange with pre-created empty response file (matches krait-platform).
+    let dir = test_tempdir();
+    let req_path = dir.path().join("request.json");
+    let resp_path = dir.path().join("response.json");
+    let req_bytes = serde_json::to_vec(&ElevatedRequest::QuerySmart).expect("serialize request");
+    write_secure_file(&req_path, &req_bytes);
+    write_secure_file(&resp_path, &[]);
+
+    run_file_exchange(&req_path, &resp_path, &bundle).expect("valid file exchange");
+    let resp_bytes = fs::read(&resp_path).expect("read response");
+    let parsed: ElevatedResponse = serde_json::from_slice(&resp_bytes).expect("parse response");
+    assert_eq!(
+        parsed,
+        ElevatedResponse::Smart {
+            items: vec![smart_item]
+        }
+    );
+
+    // Malformed request JSON writes structured invalid_input response instead of crashing.
+    let bad_req_path = dir.path().join("bad_request.json");
+    let bad_resp_path = dir.path().join("bad_response.json");
+    write_secure_file(&bad_req_path, br#"{"type":"RunShell"}"#);
+    write_secure_file(&bad_resp_path, &[]);
+    run_file_exchange(&bad_req_path, &bad_resp_path, &bundle)
+        .expect("malformed request returns structured error response");
+    let bad_resp: ElevatedResponse =
+        serde_json::from_slice(&fs::read(&bad_resp_path).expect("read bad response"))
+            .expect("parse bad response");
+    match bad_resp {
+        ElevatedResponse::Error { code, .. } => assert_eq!(code, "invalid_input"),
+        other => panic!("expected Error(invalid_input), got {other:?}"),
+    }
+
+    // Oversized file exchange must write structured invalid_input JSON without crashing.
+    let big_req_path = dir.path().join("big_request.json");
+    let big_resp_path = dir.path().join("big_response.json");
+    write_secure_file(&big_req_path, &vec![b' '; MAX_REQUEST_BYTES + 128]);
+    write_secure_file(&big_resp_path, &[]);
+    run_file_exchange(&big_req_path, &big_resp_path, &bundle)
+        .expect("oversized request returns structured error response");
+    let big_resp: ElevatedResponse =
+        serde_json::from_slice(&fs::read(&big_resp_path).expect("read big response"))
+            .expect("parse big response");
+    match big_resp {
+        ElevatedResponse::Error { code, .. } => assert_eq!(code, "invalid_input"),
+        other => panic!("expected Error(invalid_input), got {other:?}"),
+    }
+
+    // Identical request/response paths must be rejected.
+    assert!(run_file_exchange(&req_path, &req_path, &bundle).is_err());
+
+    // Directory path must be rejected.
+    assert!(run_file_exchange(dir.path(), &resp_path, &bundle).is_err());
+
+    // Symlink request/response files must be rejected (always on Unix; when symlink privilege exists on Windows).
+    let link_req = dir.path().join("link_request.json");
+    let link_resp = dir.path().join("link_response.json");
+    let mut symlink_created = false;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&req_path, &link_req).expect("symlink req");
+        std::os::unix::fs::symlink(&resp_path, &link_resp).expect("symlink resp");
+        symlink_created = true;
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_file(&req_path, &link_req).is_ok()
+            && std::os::windows::fs::symlink_file(&resp_path, &link_resp).is_ok()
+        {
+            symlink_created = true;
+        }
+    }
+    if symlink_created {
+        assert!(run_file_exchange(&link_req, &resp_path, &bundle).is_err());
+        assert!(run_file_exchange(&req_path, &link_resp, &bundle).is_err());
+    }
+
+    // On Unix, reject group/world-accessible request or response files.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let loose_req = dir.path().join("loose_request.json");
+        fs::write(&loose_req, &req_bytes).expect("write loose req");
+        fs::set_permissions(&loose_req, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+        assert!(run_file_exchange(&loose_req, &resp_path, &bundle).is_err());
+
+        let loose_resp = dir.path().join("loose_response.json");
+        fs::write(&loose_resp, &[]).expect("write loose resp");
+        fs::set_permissions(&loose_resp, fs::Permissions::from_mode(0o660)).expect("chmod 0660");
+        assert!(run_file_exchange(&req_path, &loose_resp, &bundle).is_err());
+    }
+}
+
+#[test]
+fn test_elevate_binary_rejects_arbitrary_flags_and_handles_invalid_json() {
+    let bin = env!("CARGO_BIN_EXE_krait-elevate");
+
+    // Arbitrary shell-like flags must be rejected by CLI parser.
+    let bad_flag = Command::new(bin)
+        .args(["--shell", "whoami"])
+        .output()
+        .expect("run krait-elevate with bad flag");
+    assert!(!bad_flag.status.success());
+
+    // Valid --request-file / --response-file flags must write structured error JSON for invalid request.
+    let dir = test_tempdir();
+    let req_path = dir.path().join("req.json");
+    let resp_path = dir.path().join("resp.json");
+    write_secure_file(&req_path, br#"{"type":"QuerySmart","extra":1}"#);
+    write_secure_file(&resp_path, &[]);
+
+    let output = Command::new(bin)
+        .arg("--request-file")
+        .arg(&req_path)
+        .arg("--response-file")
+        .arg(&resp_path)
+        .output()
+        .expect("run krait-elevate");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: ElevatedResponse =
+        serde_json::from_slice(&fs::read(&resp_path).expect("read resp")).expect("parse resp");
+    match parsed {
+        ElevatedResponse::Error { code, .. } => assert_eq!(code, "invalid_input"),
+        other => panic!("expected Error(invalid_input), got {other:?}"),
+    }
+}

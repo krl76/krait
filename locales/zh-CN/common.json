@@ -117,5 +117,9 @@
   "safety.protected_process": "关键系统进程禁止控制：{{name}} (PID {{pid}})",
   "error.elevation_required": "此操作需要管理员授权。",
   "error.permission_denied": "无法访问 {{target}}。",
+  "error.not_found": "未找到资源：{{target}}。",
+  "error.invalid_input": "无效输入：{{detail}}。",
+  "error.io": "输入/输出错误：{{detail}}。",
+  "error.store": "本地存储错误：{{detail}}。",
   "error.unknown": "发生未知错误。"
 }

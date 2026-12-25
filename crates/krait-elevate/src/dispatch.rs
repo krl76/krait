@@ -1,0 +1,551 @@
+//! Strict request parsing, safety re-validation, and dispatch for `krait-elevate`.
+
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, bail};
+use krait_common::elevation::{ElevatedRequest, ElevatedResponse};
+use krait_common::error::KraitError;
+use krait_common::i18n::LocalizedText;
+use krait_common::models::{StartupEntry, StartupScope};
+use krait_common::safety::validate_controllable_process;
+use krait_platform::PlatformBundle;
+use krait_platform::parsers::{
+    validate_scheduled_task_uri, validate_startup_label, validate_systemd_unit_name,
+};
+
+/// Maximum serialized request payload accepted by `krait-elevate` (64 KiB).
+pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+
+const MAX_FIELD_BYTES: usize = 4096;
+const MAX_COMMAND_BYTES: usize = 8192;
+const MAX_PUBLISHER_BYTES: usize = 1024;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Enforces [`MAX_REQUEST_BYTES`] and strictly deserializes an [`ElevatedRequest`].
+///
+/// Unknown top-level fields, unknown nested fields inside `SetStartupEnabled.entry`,
+/// unknown `type` tags, duplicate top-level keys, and trailing non-whitespace bytes
+/// are all rejected with `ElevatedResponse::Error { code: "invalid_input", .. }`.
+#[allow(clippy::result_large_err)]
+pub fn parse_request_bytes(bytes: &[u8]) -> Result<ElevatedRequest, ElevatedResponse> {
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Err(invalid_input_response(format!(
+            "request payload exceeds maximum size of {MAX_REQUEST_BYTES} bytes"
+        )));
+    }
+    serde_json::from_slice::<ElevatedRequest>(bytes)
+        .map_err(|err| invalid_input_response(format!("malformed elevated request: {err}")))
+}
+
+/// Validates and dispatches a single allowlisted [`ElevatedRequest`].
+#[must_use]
+pub fn handle_request(req: ElevatedRequest, platform: &PlatformBundle) -> ElevatedResponse {
+    match req {
+        ElevatedRequest::QuerySmart => match platform.hardware.query_smart() {
+            Ok(items) => ElevatedResponse::Smart { items },
+            Err(err) => error_from_krait(err),
+        },
+        ElevatedRequest::QuerySleepBlockers => match platform.hardware.query_sleep_blockers() {
+            Ok(items) => ElevatedResponse::SleepBlockers { items },
+            Err(err) => error_from_krait(err),
+        },
+        ElevatedRequest::SetStartupEnabled { mut entry, enabled } => {
+            entry.verified_signature = false;
+            entry.impact_is_estimate = true;
+            if let Err(err) = validate_startup_entry(&entry) {
+                return error_from_krait(err);
+            }
+            match platform.startup.set_startup_enabled(&entry, enabled) {
+                Ok(undo_payload) => {
+                    entry.enabled = enabled;
+                    entry.verified_signature = false;
+                    entry.impact_is_estimate = true;
+                    ElevatedResponse::StartupUpdated {
+                        entry,
+                        undo_payload,
+                    }
+                }
+                Err(err) => error_from_krait(err),
+            }
+        }
+        ElevatedRequest::ControlProcess { pid, name, action } => {
+            if let Err(err) = validate_controllable_process(pid, &name) {
+                return error_from_krait(err);
+            }
+            if name.trim().is_empty() || name.len() > MAX_FIELD_BYTES || has_control_char(&name) {
+                return invalid_input_response("invalid process name");
+            }
+            match platform.processes.apply_control(pid, &name, action) {
+                Ok(()) => ElevatedResponse::ProcessControlled,
+                Err(err) => error_from_krait(err),
+            }
+        }
+    }
+}
+
+/// Reads a bounded request JSON file, validates and dispatches it, and writes the
+/// JSON [`ElevatedResponse`] without following symlinks or widening file permissions.
+///
+/// Both `request_path` and `response_path` are validated before dispatching or writing.
+/// On Unix, existing files must have no group/other permissions (`mode & 0o077 == 0`)
+/// and a single hardlink (`nlink == 1`). On Windows, NTFS reparse points/symlinks are
+/// rejected using `FILE_FLAG_OPEN_REPARSE_POINT` and metadata verification.
+pub fn run_file_exchange(
+    request_path: &Path,
+    response_path: &Path,
+    platform: &PlatformBundle,
+) -> anyhow::Result<()> {
+    let req_file = open_secure_request_file(request_path)
+        .with_context(|| format!("invalid request file: {}", request_path.display()))?;
+    let mut resp_file = open_secure_response_file(response_path, &req_file)
+        .with_context(|| format!("invalid response file: {}", response_path.display()))?;
+
+    let mut req_bytes = Vec::new();
+    req_file
+        .take((MAX_REQUEST_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut req_bytes)
+        .context("failed to read request payload")?;
+
+    let response = match parse_request_bytes(&req_bytes) {
+        Ok(req) => handle_request(req, platform),
+        Err(err_resp) => err_resp,
+    };
+
+    let resp_bytes =
+        serde_json::to_vec(&response).context("failed to serialize elevated response")?;
+    resp_file
+        .set_len(0)
+        .context("failed to truncate response file")?;
+    resp_file
+        .seek(SeekFrom::Start(0))
+        .context("failed to rewind response file")?;
+    resp_file
+        .write_all(&resp_bytes)
+        .context("failed to write response file")?;
+    resp_file.sync_all().context("failed to sync response file")
+}
+
+fn open_secure_request_file(path: &Path) -> anyhow::Result<File> {
+    let pre_meta = fs::symlink_metadata(path)?;
+    validate_regular_file_metadata(&pre_meta, "request")?;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    apply_no_follow_flag(&mut opts);
+    let file = opts.open(path)?;
+
+    let open_meta = file.metadata()?;
+    validate_regular_file_metadata(&open_meta, "request")?;
+    Ok(file)
+}
+
+fn open_secure_response_file(path: &Path, req_file: &File) -> anyhow::Result<File> {
+    let file = match fs::symlink_metadata(path) {
+        Ok(pre_meta) => {
+            validate_regular_file_metadata(&pre_meta, "response")?;
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true);
+            apply_no_follow_flag(&mut opts);
+            let opened = opts.open(path)?;
+            let open_meta = opened.metadata()?;
+            validate_regular_file_metadata(&open_meta, "response")?;
+            opened
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let created = opts.open(path)?;
+            let created_meta = created.metadata()?;
+            validate_regular_file_metadata(&created_meta, "response")?;
+            created
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let req_handle = same_file::Handle::from_file(req_file.try_clone()?)
+        .context("failed to inspect request file handle")?;
+    let resp_handle = same_file::Handle::from_file(file.try_clone()?)
+        .context("failed to inspect response file handle")?;
+    if req_handle == resp_handle {
+        bail!("request and response paths must not refer to the same file");
+    }
+
+    Ok(file)
+}
+
+fn apply_no_follow_flag(opts: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+}
+
+fn validate_regular_file_metadata(meta: &Metadata, role: &str) -> anyhow::Result<()> {
+    if meta.file_type().is_symlink() {
+        bail!("{role} file must not be a symlink");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            bail!("{role} file must not be a reparse point");
+        }
+    }
+    if !meta.is_file() {
+        bail!("{role} path must be a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if (meta.permissions().mode() & 0o077) != 0 {
+            bail!("{role} file permissions must not allow group or other access (expected 0600)");
+        }
+        if meta.nlink() != 1 {
+            bail!("{role} file must not have multiple hard links");
+        }
+    }
+    Ok(())
+}
+
+fn validate_startup_entry(entry: &StartupEntry) -> Result<(), KraitError> {
+    validate_required_field(&entry.id, "id")?;
+    validate_required_field(&entry.name, "name")?;
+    validate_required_field(&entry.source_kind, "source_kind")?;
+    validate_required_field(&entry.source_location, "source_location")?;
+
+    if entry.command.len() > MAX_COMMAND_BYTES || has_control_char(&entry.command) {
+        return Err(KraitError::InvalidInput("invalid startup command".into()));
+    }
+    if let Some(ref publisher) = entry.declared_publisher
+        && (publisher.len() > MAX_PUBLISHER_BYTES || has_control_char(publisher))
+    {
+        return Err(KraitError::InvalidInput("invalid startup publisher".into()));
+    }
+    if let Some(ref exe) = entry.executable_path
+        && exe
+            .to_str()
+            .is_none_or(|s| s.len() > MAX_FIELD_BYTES || has_control_char(s))
+    {
+        return Err(KraitError::InvalidInput(
+            "invalid startup executable path".into(),
+        ));
+    }
+
+    if has_parent_traversal(&entry.source_location) {
+        return Err(KraitError::InvalidInput(
+            "startup source_location must not contain parent traversal".into(),
+        ));
+    }
+
+    match entry.source_kind.as_str() {
+        "registry_run" => {
+            let norm = normalize_registry_key(&entry.source_location);
+            let expected = match entry.scope {
+                StartupScope::User => r"hkcu\software\microsoft\windows\currentversion\run",
+                StartupScope::System => r"hklm\software\microsoft\windows\currentversion\run",
+            };
+            if norm != expected {
+                return Err(KraitError::InvalidInput(
+                    "registry_run source_location is not allowlisted for scope".into(),
+                ));
+            }
+        }
+        "registry_run_wow64" => {
+            let norm = normalize_registry_key(&entry.source_location);
+            if !matches!(entry.scope, StartupScope::System)
+                || norm != r"hklm\software\wow6432node\microsoft\windows\currentversion\run"
+            {
+                return Err(KraitError::InvalidInput(
+                    "registry_run_wow64 source_location is not allowlisted".into(),
+                ));
+            }
+        }
+        "registry_run_once" => {
+            let norm = normalize_registry_key(&entry.source_location);
+            let allowed = match entry.scope {
+                StartupScope::User => [
+                    r"hkcu\software\microsoft\windows\currentversion\runonce",
+                    r"hkcu\software\krait\disabledrunonce",
+                ],
+                StartupScope::System => [
+                    r"hklm\software\microsoft\windows\currentversion\runonce",
+                    r"hklm\software\krait\disabledrunonce",
+                ],
+            };
+            if !allowed.contains(&norm.as_str()) {
+                return Err(KraitError::InvalidInput(
+                    "registry_run_once source_location is not allowlisted for scope".into(),
+                ));
+            }
+        }
+        "startup_folder" => {
+            validate_startup_folder_location(&entry.source_location, entry.scope)?;
+        }
+        "scheduled_task" => {
+            validate_scheduled_task_uri(&entry.source_location)?;
+        }
+        "launchd_agent" | "launchd_daemon" => {
+            validate_startup_label(&entry.name)?;
+            validate_launchd_location(&entry.source_location, entry.scope)?;
+        }
+        "xdg_autostart" => {
+            validate_xdg_autostart_location(&entry.source_location, entry.scope)?;
+        }
+        "systemd_unit" => {
+            validate_systemd_unit_name(&entry.source_location)?;
+        }
+        _ => {
+            return Err(KraitError::InvalidInput(
+                "unsupported startup source_kind".into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_required_field(value: &str, field: &str) -> Result<(), KraitError> {
+    if value.trim().is_empty() || value.len() > MAX_FIELD_BYTES || has_control_char(value) {
+        return Err(KraitError::InvalidInput(format!(
+            "invalid startup field: {field}"
+        )));
+    }
+    Ok(())
+}
+
+fn has_control_char(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+fn has_parent_traversal(value: &str) -> bool {
+    if Path::new(value)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return true;
+    }
+    value.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn normalize_registry_key(value: &str) -> String {
+    value
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn validate_startup_folder_location(location: &str, scope: StartupScope) -> Result<(), KraitError> {
+    if location.starts_with(r"\\") {
+        return Err(KraitError::InvalidInput(
+            "startup_folder path must not be a UNC or extended device path".into(),
+        ));
+    }
+    let path = Path::new(location);
+    if !path.is_absolute() {
+        return Err(KraitError::InvalidInput(
+            "startup_folder path must be absolute".into(),
+        ));
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err(KraitError::InvalidInput(
+            "invalid startup_folder filename".into(),
+        ));
+    };
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.starts_with('-')
+        || file_name.contains(':')
+        || file_name.eq_ignore_ascii_case("desktop.ini")
+    {
+        return Err(KraitError::InvalidInput(
+            "disallowed startup_folder filename".into(),
+        ));
+    }
+    let Some(parent) = path.parent() else {
+        return Err(KraitError::InvalidInput(
+            "startup_folder path has no parent".into(),
+        ));
+    };
+
+    let allowed_root = match scope {
+        StartupScope::System => std::env::var_os("PROGRAMDATA"),
+        StartupScope::User => std::env::var_os("APPDATA"),
+    }
+    .map(|base| {
+        PathBuf::from(base)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup")
+    });
+
+    let Some(root) = allowed_root else {
+        return Err(KraitError::InvalidInput(
+            "startup_folder root environment variable is unavailable".into(),
+        ));
+    };
+
+    let norm_win = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    if norm_win(parent) != norm_win(&root) {
+        return Err(KraitError::InvalidInput(
+            "startup_folder path is outside allowed directory".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_launchd_location(location: &str, scope: StartupScope) -> Result<(), KraitError> {
+    if !location.starts_with('/') || location.contains('\\') {
+        return Err(KraitError::InvalidInput(
+            "launchd plist path must be a POSIX absolute path".into(),
+        ));
+    }
+    let (parent, file_name) = split_posix_parent_and_name(location)?;
+    if file_name.starts_with('-')
+        || !Path::new(file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("plist"))
+    {
+        return Err(KraitError::InvalidInput(
+            "invalid launchd plist filename".into(),
+        ));
+    }
+
+    let allowed = match scope {
+        StartupScope::System => {
+            parent == "/Library/LaunchAgents" || parent == "/Library/LaunchDaemons"
+        }
+        StartupScope::User => std::env::var_os("HOME")
+            .and_then(|home| home.into_string().ok())
+            .filter(|h| h.starts_with('/'))
+            .is_some_and(|home| {
+                let root = format!("{}/Library/LaunchAgents", home.trim_end_matches('/'));
+                parent == root
+            }),
+    };
+    if !allowed {
+        return Err(KraitError::InvalidInput(
+            "launchd plist path is outside allowed directories".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_xdg_autostart_location(location: &str, scope: StartupScope) -> Result<(), KraitError> {
+    if !location.starts_with('/') || location.contains('\\') {
+        return Err(KraitError::InvalidInput(
+            "xdg_autostart path must be a POSIX absolute path".into(),
+        ));
+    }
+    let (parent, file_name) = split_posix_parent_and_name(location)?;
+    if file_name.starts_with('-')
+        || !Path::new(file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e == "desktop")
+    {
+        return Err(KraitError::InvalidInput(
+            "invalid xdg_autostart filename".into(),
+        ));
+    }
+
+    let is_sys_dir = parent == "/etc/xdg/autostart";
+    let is_user_dir = if matches!(scope, StartupScope::User) {
+        let xdg_root = std::env::var_os("XDG_CONFIG_HOME")
+            .and_then(|v| v.into_string().ok())
+            .filter(|v| !v.is_empty() && v.starts_with('/'))
+            .map(|v| format!("{}/autostart", v.trim_end_matches('/')));
+        let home_root = std::env::var_os("HOME")
+            .and_then(|v| v.into_string().ok())
+            .filter(|v| !v.is_empty() && v.starts_with('/'))
+            .map(|v| format!("{}/.config/autostart", v.trim_end_matches('/')));
+        xdg_root.as_deref() == Some(parent) || home_root.as_deref() == Some(parent)
+    } else {
+        false
+    };
+
+    if !(is_sys_dir || is_user_dir) {
+        return Err(KraitError::InvalidInput(
+            "xdg_autostart path is outside allowed directories".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn split_posix_parent_and_name(location: &str) -> Result<(&str, &str), KraitError> {
+    let Some((parent, name)) = location.rsplit_once('/') else {
+        return Err(KraitError::InvalidInput(
+            "path must contain a directory separator".into(),
+        ));
+    };
+    if parent.is_empty() || name.is_empty() || name == "." || name == ".." {
+        return Err(KraitError::InvalidInput(
+            "path must reference a file inside an allowed directory".into(),
+        ));
+    }
+    Ok((parent, name))
+}
+
+fn invalid_input_response(detail: impl Into<String>) -> ElevatedResponse {
+    ElevatedResponse::Error {
+        code: "invalid_input".to_string(),
+        message: LocalizedText::new("error.invalid_input").with_param("detail", detail),
+    }
+}
+
+fn error_from_krait(err: KraitError) -> ElevatedResponse {
+    match err {
+        KraitError::SafetyViolation { reason } => ElevatedResponse::Error {
+            code: "safety_violation".to_string(),
+            message: reason,
+        },
+        KraitError::ElevationRequired { action } => ElevatedResponse::Error {
+            code: "elevation_required".to_string(),
+            message: LocalizedText::new("error.elevation_required").with_param("action", action),
+        },
+        KraitError::PermissionDenied { path, .. } => ElevatedResponse::Error {
+            code: "permission_denied".to_string(),
+            message: LocalizedText::new("error.permission_denied")
+                .with_param("target", path.to_string_lossy()),
+        },
+        KraitError::NotFound(target) => ElevatedResponse::Error {
+            code: "not_found".to_string(),
+            message: LocalizedText::new("error.not_found").with_param("target", target),
+        },
+        KraitError::InvalidInput(detail) => invalid_input_response(detail),
+        KraitError::Io(io_err) => ElevatedResponse::Error {
+            code: "io_error".to_string(),
+            message: LocalizedText::new("error.io").with_param("detail", io_err.to_string()),
+        },
+        KraitError::Store(detail) => ElevatedResponse::Error {
+            code: "store_error".to_string(),
+            message: LocalizedText::new("error.store").with_param("detail", detail),
+        },
+    }
+}

@@ -117,5 +117,9 @@
   "safety.protected_process": "Критический процесс ОС нельзя изменять: {{name}} (PID {{pid}})",
   "error.elevation_required": "Для этого действия требуется подтверждение администратора.",
   "error.permission_denied": "Нет доступа к {{target}}.",
+  "error.not_found": "Ресурс не найден: {{target}}.",
+  "error.invalid_input": "Некорректный ввод: {{detail}}.",
+  "error.io": "Ошибка ввода-вывода: {{detail}}.",
+  "error.store": "Ошибка локального хранилища: {{detail}}.",
   "error.unknown": "Произошла непредвиденная ошибка."
 }

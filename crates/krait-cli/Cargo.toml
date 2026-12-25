@@ -1,0 +1,24 @@
+[package]
+name = "krait-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Thin command-line interface for Krait safe cleanup, disk analysis, processes, startup, and hardware health."
+
+[[bin]]
+name = "krait"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+krait-common = { path = "../krait-common" }
+krait-platform = { path = "../krait-platform" }
+krait-remediation = { path = "../krait-remediation" }
+krait-telemetry = { path = "../krait-telemetry" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

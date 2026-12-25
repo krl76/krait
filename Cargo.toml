@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/krait-common", "crates/krait-platform", "crates/krait-telemetry", "crates/krait-remediation"]
+members = ["crates/krait-common", "crates/krait-platform", "crates/krait-telemetry", "crates/krait-remediation", "crates/krait-elevate", "crates/krait-cli"]
 exclude = ["app/src-tauri"]
 
 [workspace.package]
@@ -10,7 +10,9 @@ license = "Apache-2.0"
 repository = "https://github.com/krl76/krait"
 
 [workspace.dependencies]
+anyhow = "1"
 blake3 = "1.8"
+clap = { version = "4", features = ["derive"] }
 jwalk = "0.9"
 rusqlite = { version = "0.37", features = ["bundled"] }
 same-file = "1.0"

@@ -117,5 +117,9 @@
   "safety.protected_process": "No se puede controlar un proceso crítico del SO: {{name}} (PID {{pid}})",
   "error.elevation_required": "Se requiere aprobación de administrador para esta acción.",
   "error.permission_denied": "Se denegó el acceso a {{target}}.",
+  "error.not_found": "Recurso no encontrado: {{target}}.",
+  "error.invalid_input": "Entrada no válida: {{detail}}.",
+  "error.io": "Error de E/S: {{detail}}.",
+  "error.store": "Error del almacén local: {{detail}}.",
   "error.unknown": "Ocurrió un error inesperado."
 }

@@ -117,5 +117,9 @@
   "safety.protected_process": "Critical OS process cannot be controlled: {{name}} (PID {{pid}})",
   "error.elevation_required": "Administrator approval is required for this action.",
   "error.permission_denied": "Access was denied for {{target}}.",
+  "error.not_found": "Resource not found: {{target}}.",
+  "error.invalid_input": "Invalid input: {{detail}}.",
+  "error.io": "I/O error: {{detail}}.",
+  "error.store": "Local store error: {{detail}}.",
   "error.unknown": "An unexpected error occurred."
 }
