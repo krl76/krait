@@ -23,10 +23,17 @@ use tempfile::TempDir;
 fn test_tempdir() -> TempDir {
     let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
     fs::create_dir_all(base).expect("create target tmpdir");
-    tempfile::Builder::new()
+    let dir = tempfile::Builder::new()
         .prefix("krait-elevate-test-")
         .tempdir_in(base)
-        .expect("create tempdir in CARGO_TARGET_TMPDIR")
+        .expect("create tempdir in CARGO_TARGET_TMPDIR");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 test tempdir");
+    }
+    dir
 }
 
 fn write_secure_file(path: &Path, bytes: &[u8]) {
