@@ -1325,6 +1325,14 @@ fn test_wave3b_netwatch_privacy_and_leftovers_handlers() {
     assert!(!state.is_sensitive_folder_watcher_running());
 
     // 2. Enabling opt-in privacy watchers persists settings and starts/stops cleanly.
+    // Pre-populate the initial BTC address BEFORE starting the clipper polling thread so the
+    // very first tick deterministically observes `orig_btc` even under busy CI schedulers.
+    let orig_btc = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+    let evil_btc = "bc1q9vza2e8x572nky63000000000000000000e2m9";
+    mock.configure(|s| {
+        s.clipboard_text = Some(orig_btc.to_string());
+    });
+
     let events_seen = Arc::new(std::sync::Mutex::new(Vec::<PrivacyAlertEvent>::new()));
     let events_cb = Arc::clone(&events_seen);
     let enabled_privacy = PrivacySettings {
@@ -1343,17 +1351,12 @@ fn test_wave3b_netwatch_privacy_and_leftovers_handlers() {
     assert!(state.is_sensitive_folder_watcher_running());
 
     // Simulate a fast BTC wallet swap in clipboard and confirm ONLY redacted addresses are emitted/stored.
-    let orig_btc = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
-    let evil_btc = "bc1q9vza2e8x572nky63000000000000000000e2m9";
-    mock.configure(|s| {
-        s.clipboard_text = Some(orig_btc.to_string());
-    });
-    std::thread::sleep(Duration::from_millis(450));
+    std::thread::sleep(Duration::from_millis(500));
     mock.configure(|s| {
         s.clipboard_text = Some(evil_btc.to_string());
     });
     let mut alert_received = false;
-    for _ in 0..20 {
+    for _ in 0..30 {
         if !list_privacy_alerts_core(&state)
             .expect("list privacy alerts")
             .clipper_alerts
