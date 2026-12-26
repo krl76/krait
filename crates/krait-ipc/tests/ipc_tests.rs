@@ -790,19 +790,31 @@ fn test_authorized_peer_nested_daemon_dir_preserves_traversable_ancestor() {
         );
         assert_eq!(leaf_mode, 0o700, "leaf daemon dir starts at 0700");
 
-        // Binding with an allowed peer widens ONLY the leaf dir to 0711 while keeping ancestor 0755.
+        // Binding with an allowed peer widens ONLY the leaf dir to 0711 when running as root
+        // (and preserves 0700 when unprivileged) while always keeping the ancestor at 0755.
         let sock_path = daemon_dir.join("kraitd.sock");
         let server = IpcServer::bind_with_allowed_peer(
             sock_path.to_str().expect("utf8 sock"),
             Some(AllowedPeer::UnixUid(501)),
         )
         .expect("bind with allowed peer");
+        let ancestor_after = std::fs::symlink_metadata(&ancestor)
+            .expect("ancestor metadata after bind")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(ancestor_after, 0o755);
         let leaf_after = std::fs::symlink_metadata(&daemon_dir)
             .expect("daemon dir metadata after bind")
             .permissions()
             .mode()
             & 0o777;
-        assert_eq!(leaf_after, 0o711);
+        let expected_leaf_after = if krait_ipc::transport::current_user_allowed_peer().is_none() {
+            0o711
+        } else {
+            0o700
+        };
+        assert_eq!(leaf_after, expected_leaf_after);
         drop(server);
     }
 

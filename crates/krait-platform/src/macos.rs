@@ -207,10 +207,11 @@ impl StartupBackend for MacosStartupBackend {
         );
 
         let mut seen: HashSet<String> = out.iter().map(|e| e.id.clone()).collect();
-        if let Ok(output) = Command::new("sfltool").arg("dumpbtm").output()
-            && output.status.success()
+        // `sfltool dumpbtm` can block indefinitely on headless macOS or stalled BTM XPC sessions;
+        // enforce a strict wall-clock timeout and output cap so startup inspection never hangs.
+        if let Some(stdout) = read_command_stdout_bounded("sfltool", &["dumpbtm"], 2 * 1024 * 1024)
         {
-            let raw = String::from_utf8_lossy(&output.stdout);
+            let raw = String::from_utf8_lossy(stdout.as_slice());
             for entry in parse_btm_dump(&raw) {
                 if seen.insert(entry.id.clone()) {
                     out.push(entry);
@@ -910,11 +911,11 @@ impl NetworkBackend for MacosNetworkBackend {
 
         let mut findings = parse_scutil_proxy_and_dns(proxy_out.as_deref(), dns_out.as_deref());
 
-        if let Ok(out) = Command::new("security").arg("dump-trust-settings").output()
-            && out.status.success()
+        if let Some(stdout) =
+            read_command_stdout_bounded("security", &["dump-trust-settings"], 1024 * 1024)
         {
             let subjects =
-                parse_macos_trust_settings_subjects(&String::from_utf8_lossy(&out.stdout));
+                parse_macos_trust_settings_subjects(&String::from_utf8_lossy(stdout.as_slice()));
             findings.extend(parse_user_root_ca_names(
                 &subjects,
                 "macOS User Trust Settings",
