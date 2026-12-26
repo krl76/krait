@@ -656,16 +656,17 @@ impl SignatureBackend for LinuxSignatureBackend {
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
         let mut saw_manager = false;
-        for result in [
+        for status in [
             Self::try_dpkg(path, &canon),
             Self::try_rpm(path, &canon),
             Self::try_pacman(path, &canon),
-        ] {
-            if let Some(status) = result {
-                saw_manager = true;
-                if !matches!(status, SignatureStatus::Unsigned) {
-                    return Ok(status);
-                }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            saw_manager = true;
+            if !matches!(status, SignatureStatus::Unsigned) {
+                return Ok(status);
             }
         }
 
