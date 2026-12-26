@@ -143,6 +143,7 @@ impl QuarantineVault {
         }
 
         if let Err(err) = resolve_and_validate_path(path, &protected) {
+            #[cfg(not(unix))]
             drop(snapshot);
             let _ = store.delete_quarantine_entry(&id);
             let _ = fs::remove_file(&blob_path);
