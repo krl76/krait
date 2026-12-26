@@ -706,7 +706,7 @@ fn test_system_service_paths_and_authorized_peer_file_roundtrip() {
     use krait_ipc::transport::{
         AllowedPeer, candidate_ipc_endpoints, read_authorized_peer_file,
         remove_authorized_peer_file, system_service_data_dir, system_service_ipc_endpoint,
-        validate_windows_pipe_endpoint, write_authorized_peer_file,
+        write_authorized_peer_file,
     };
 
     let sys_dir = system_service_data_dir();
@@ -714,6 +714,7 @@ fn test_system_service_paths_and_authorized_peer_file_roundtrip() {
     let sys_ep = system_service_ipc_endpoint();
     #[cfg(windows)]
     {
+        use krait_ipc::transport::validate_windows_pipe_endpoint;
         assert_eq!(sys_ep, r"\\.\pipe\kraitd-system");
         assert!(validate_windows_pipe_endpoint(&sys_ep).is_ok());
     }
