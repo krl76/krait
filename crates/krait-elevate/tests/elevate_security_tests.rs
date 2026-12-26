@@ -445,7 +445,7 @@ fn test_elevate_dispatches_valid_requests_via_mock_platform_and_file_exchange() 
         assert!(run_file_exchange(&loose_req, &resp_path, &bundle).is_err());
 
         let loose_resp = dir.path().join("loose_response.json");
-        fs::write(&loose_resp, &[]).expect("write loose resp");
+        fs::write(&loose_resp, []).expect("write loose resp");
         fs::set_permissions(&loose_resp, fs::Permissions::from_mode(0o660)).expect("chmod 0660");
         assert!(run_file_exchange(&req_path, &loose_resp, &bundle).is_err());
 
